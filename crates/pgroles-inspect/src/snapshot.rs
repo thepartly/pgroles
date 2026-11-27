@@ -441,9 +441,19 @@ impl RawInspection {
 
         // Schemas and named relation targets first: every one is reported
         // together, and a routine in a missing schema surfaces as the schema.
-        self.targets.validate(config)?;
-        self.routines.validate(config)?;
-        let resolved_config = self.routines.resolve_public_scopes(config);
+        let mut deferred = self.targets.validate(config)?;
+        deferred.extend(self.routines.validate(config, |schema| {
+            self.targets.schema_available(config, schema)
+        })?);
+        deferred.sort();
+        let mut resolved_config = self.routines.resolve_public_scopes(config);
+        // A deferred wildcard in a missing schema has nothing to expand
+        // against. Expanding it anyway would record it as vacuously
+        // satisfied, and the diff would then revoke what the desired graph
+        // no longer holds.
+        resolved_config
+            .wildcard_grants
+            .retain(|pattern| !self.targets.schema_missing(config, &pattern.schema));
         let config = &resolved_config;
 
         let started = Instant::now();
@@ -691,6 +701,7 @@ impl RawInspection {
             graph,
             diagnostics,
             stats,
+            deferred,
         })
     }
 

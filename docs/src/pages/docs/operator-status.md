@@ -39,6 +39,12 @@ status:
     - "adopt mode transfers ownership of schema \"etl\" to \"pgloader_pg\""
 ```
 
+`deferred_targets` lists up to 20 rule targets that do not exist yet, on
+rules that set `when_missing: defer`, with each one's reason
+(`ObjectMissing` or `SchemaMissing`), grantees, near-match `hints`, and
+`since`, when the operator first saw it deferred. `deferred_target_count` is
+the total. Both are absent when nothing is deferred.
+
 `plan_warnings` lists advisory warnings from the last reconciliation's computed plan — an undeclared `default_owner`, or adopt-mode schema ownership transfers in observe-mode policies. The policy still reconciles; these are shapes worth reviewing, surfaced so they outlive the operator log window. Apply-mode adopt policies go further: schema-ownership transfers block reconciliation with an `OwnerTransferBlocked` condition unless `spec.allow_schema_owner_transfers: true`.
 
 An insufficient-privilege failure looks more like:
@@ -67,6 +73,7 @@ status:
 | `Degraded` | `True` when the last reconciliation failed (includes error detail) |
 | `Conflict` | `True` when another policy targets the same database with overlapping ownership |
 | `Paused` | `True` while `spec.suspend` stops reconciliation |
+| `Deferred` | `True` while rules wait for an object or schema that does not exist yet (`when_missing: defer`); `Ready` is unaffected |
 | `ApprovalUnset` | `True` while `spec.approval` is omitted and inferred from `spec.mode` (deprecated) |
 | `ApprovalIgnored` | `True` when a plan is approved but `spec.mode: observe` means it will never execute |
 
@@ -131,6 +138,8 @@ collection, tested alerts and dashboard queries.
 | `pgroles.apply.statements` | - | Reserved instrument; not currently recorded by production apply paths |
 | `pgroles.lock_contention.total` | - | Reconciles that lost the per-database lock |
 | `pgroles.policy.conflicts` | - | Overlapping-ownership conflicts detected |
+| `pgroles.deferred.targets` | - | Rule targets currently deferred across all policies (`when_missing: defer`) |
+| `pgroles.deferred.oldest_age` | - | Seconds since the longest-deferred target was first seen; alert on it to catch a misspelled name |
 | `pgroles.database.connection_failures` | - | Failed database connections |
 | `pgroles.invalid_spec.total` | - | Specs rejected as invalid |
 | `pgroles.deprecated.approval_unset` | `inferred` | Cumulative reconciliations relying on deprecated `spec.approval` inference, not distinct policies |
@@ -170,6 +179,7 @@ Status transitions:
 - `Suspended`
 - `Reconciled`, `Recovered`
 - `DriftDetected`, `PlanClean`
+- `TargetsDeferred`, `DeferredTargetsResolved`
 - `ApprovalUnset`, `ApprovalIgnored`
 - `AbsenceAssertionsIgnored`
 - `InvalidSpec`

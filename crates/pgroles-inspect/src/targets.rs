@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pgroles_core::manifest::{Ensure, ObjectType};
+use pgroles_core::manifest::{Ensure, ObjectType, WhenMissing};
 use pgroles_core::targets::{CatalogKind, TargetRef, Unresolved, UnresolvedTarget};
 use sqlx::PgPool;
 
@@ -24,6 +24,7 @@ pub(crate) struct TargetRule {
     /// The rule's grantee; `PUBLIC` is the pseudo-role.
     pub grantee: String,
     pub ensure: Ensure,
+    pub when_missing: WhenMissing,
 }
 
 impl TargetRule {
@@ -186,6 +187,11 @@ impl TargetCatalog {
             || config.declared_schemas.iter().any(|s| s == schema)
     }
 
+    /// Was `schema` read, found absent, and not created by this plan?
+    pub fn schema_missing(&self, config: &InspectConfig, schema: &str) -> bool {
+        self.schemas_read.contains(schema) && !self.schema_available(config, schema)
+    }
+
     /// Why `rule` does not resolve, or `None` when it does.
     fn resolve(&self, config: &InspectConfig, rule: &TargetRule) -> Option<Unresolved> {
         if let Some(schema) = rule.target.schema()
@@ -207,11 +213,16 @@ impl TargetCatalog {
     }
 
     /// Every rule target in `config` that does not resolve, grouped by
-    /// target and reason. A missing target satisfies an `ensure: absent`
-    /// rule; a wrong kind fails whatever the rule asserts, because the rule
-    /// is about an object other than the one that exists.
-    pub fn unresolved(&self, config: &InspectConfig) -> Vec<UnresolvedTarget> {
-        let mut grouped: BTreeMap<(TargetRef, Unresolved), BTreeSet<String>> = BTreeMap::new();
+    /// target and reason, split into failures and deferrals.
+    ///
+    /// A missing target satisfies an `ensure: absent` rule. A missing target
+    /// defers only when every rule addressing it says `when_missing: defer`;
+    /// one `fail` rule fails the target for all of them. A wrong kind fails
+    /// whatever the rules say, because they are about an object other than
+    /// the one that exists.
+    pub fn resolution(&self, config: &InspectConfig) -> Resolution {
+        let mut grouped: BTreeMap<(TargetRef, Unresolved), (BTreeSet<String>, bool)> =
+            BTreeMap::new();
         for rule in &config.target_rules {
             let Some(reason) = self.resolve(config, rule) else {
                 continue;
@@ -219,23 +230,26 @@ impl TargetCatalog {
             if reason.is_missing() && rule.ensure == Ensure::Absent {
                 continue;
             }
-            grouped
-                .entry((rule.target.clone(), reason))
-                .or_default()
-                .insert(rule.grantee.clone());
+            let (grantees, fails) = grouped.entry((rule.target.clone(), reason)).or_default();
+            grantees.insert(rule.grantee.clone());
+            *fails |= !reason.is_missing() || rule.when_missing.is_fail();
         }
-        grouped
-            .into_iter()
-            .map(|((target, reason), grantees)| {
-                let hints = self.hints(&target, reason);
-                UnresolvedTarget {
-                    target,
-                    reason,
-                    grantees,
-                    hints,
-                }
-            })
-            .collect()
+        let mut resolution = Resolution::default();
+        for ((target, reason), (grantees, fails)) in grouped {
+            let hints = self.hints(&target, reason);
+            let unresolved = UnresolvedTarget {
+                target,
+                reason,
+                grantees,
+                hints,
+            };
+            if fails {
+                resolution.failed.push(unresolved);
+            } else {
+                resolution.deferred.push(unresolved);
+            }
+        }
+        resolution
     }
 
     fn hints(&self, target: &TargetRef, reason: Unresolved) -> Vec<String> {
@@ -252,15 +266,25 @@ impl TargetCatalog {
         }
     }
 
-    /// Fail when any rule target does not resolve.
-    pub fn validate(&self, config: &InspectConfig) -> Result<(), InspectError> {
-        let unresolved = self.unresolved(config);
-        if unresolved.is_empty() {
-            Ok(())
+    /// Fail when any rule target does not resolve and is not deferred;
+    /// otherwise return the deferred targets.
+    pub fn validate(&self, config: &InspectConfig) -> Result<Vec<UnresolvedTarget>, InspectError> {
+        let resolution = self.resolution(config);
+        if resolution.failed.is_empty() {
+            Ok(resolution.deferred)
         } else {
-            Err(InspectError::UnresolvedTargets(unresolved))
+            Err(InspectError::UnresolvedTargets(resolution.failed))
         }
     }
+}
+
+/// The rule targets that did not resolve, split by what planning does next.
+#[derive(Debug, Default)]
+pub(crate) struct Resolution {
+    /// Targets that fail planning.
+    pub failed: Vec<UnresolvedTarget>,
+    /// Missing targets every addressing rule defers.
+    pub deferred: Vec<UnresolvedTarget>,
 }
 
 /// Relations and types whose names differ from a missing target's only in
@@ -347,6 +371,7 @@ mod tests {
             },
             grantee: "reader".to_string(),
             ensure,
+            when_missing: WhenMissing::Fail,
         }
     }
 
@@ -385,7 +410,7 @@ mod tests {
                 vec![rule(ObjectType::Table, Some("app"), "orders_v", ensure)],
                 &[],
             );
-            let unresolved = catalog.unresolved(&config);
+            let unresolved = catalog.resolution(&config).failed;
             assert_eq!(unresolved.len(), 1);
             assert_eq!(
                 unresolved[0].reason,
@@ -407,14 +432,14 @@ mod tests {
             &[],
         );
         assert_eq!(
-            catalog.unresolved(&present)[0].reason,
+            catalog.resolution(&present).failed[0].reason,
             Unresolved::ObjectMissing
         );
         let absent = config(
             vec![rule(ObjectType::Table, Some("app"), "gone", Ensure::Absent)],
             &[],
         );
-        assert!(catalog.unresolved(&absent).is_empty());
+        assert!(catalog.resolution(&absent).failed.is_empty());
     }
 
     #[test]
@@ -434,7 +459,7 @@ mod tests {
             ],
             &[],
         );
-        let unresolved = catalog.unresolved(&config);
+        let unresolved = catalog.resolution(&config).failed;
         assert_eq!(unresolved.len(), 3);
         assert!(
             unresolved
@@ -453,7 +478,7 @@ mod tests {
             ],
             &["app"],
         );
-        let unresolved = catalog.unresolved(&config);
+        let unresolved = catalog.resolution(&config).failed;
         assert_eq!(unresolved.len(), 1);
         assert_eq!(unresolved[0].reason, Unresolved::ObjectMissing);
     }
@@ -470,11 +495,96 @@ mod tests {
             ],
             &[],
         );
-        let unresolved = catalog.unresolved(&config);
+        let unresolved = catalog.resolution(&config).failed;
         assert_eq!(unresolved.len(), 1);
         assert_eq!(
             unresolved[0].grantees,
             ["PUBLIC".to_string(), "reader".to_string()].into()
+        );
+    }
+
+    fn deferring(mut rule: TargetRule) -> TargetRule {
+        rule.when_missing = WhenMissing::Defer;
+        rule
+    }
+
+    #[test]
+    fn a_missing_target_defers_when_every_rule_on_it_defers() {
+        let catalog = catalog(&["app"], &[]);
+        let mut public = deferring(rule(
+            ObjectType::Table,
+            Some("app"),
+            "later",
+            Ensure::Present,
+        ));
+        public.grantee = "PUBLIC".to_string();
+        let config = config(
+            vec![
+                deferring(rule(
+                    ObjectType::Table,
+                    Some("app"),
+                    "later",
+                    Ensure::Present,
+                )),
+                public,
+                deferring(rule(ObjectType::Schema, None, "reporting", Ensure::Present)),
+            ],
+            &[],
+        );
+        let resolution = catalog.resolution(&config);
+        assert!(resolution.failed.is_empty());
+        assert_eq!(resolution.deferred.len(), 2);
+        let reason = |reason: Unresolved| {
+            resolution
+                .deferred
+                .iter()
+                .find(|target| target.reason == reason)
+                .unwrap()
+        };
+        assert_eq!(reason(Unresolved::ObjectMissing).grantees.len(), 2);
+        assert_eq!(reason(Unresolved::SchemaMissing).grantees.len(), 1);
+    }
+
+    #[test]
+    fn one_failing_rule_fails_the_target_for_every_grantee() {
+        let catalog = catalog(&["app"], &[]);
+        let mut failing = rule(ObjectType::Table, Some("app"), "later", Ensure::Present);
+        failing.grantee = "writer".to_string();
+        let config = config(
+            vec![
+                deferring(rule(
+                    ObjectType::Table,
+                    Some("app"),
+                    "later",
+                    Ensure::Present,
+                )),
+                failing,
+            ],
+            &[],
+        );
+        let resolution = catalog.resolution(&config);
+        assert!(resolution.deferred.is_empty());
+        assert_eq!(resolution.failed.len(), 1);
+        assert_eq!(resolution.failed[0].grantees.len(), 2);
+    }
+
+    #[test]
+    fn a_wrong_kind_fails_even_when_deferred() {
+        let catalog = catalog(&["app"], &[("app", "orders_v", CatalogKind::View)]);
+        let config = config(
+            vec![deferring(rule(
+                ObjectType::Table,
+                Some("app"),
+                "orders_v",
+                Ensure::Present,
+            ))],
+            &[],
+        );
+        let resolution = catalog.resolution(&config);
+        assert!(resolution.deferred.is_empty());
+        assert_eq!(
+            resolution.failed[0].reason,
+            Unresolved::WrongKind(CatalogKind::View)
         );
     }
 }

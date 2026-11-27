@@ -94,7 +94,7 @@ spec:
       drop_owned: true
 ```
 
-Declared schemas can be created and have ownership converged by the operator. Schemas that are only referenced from top-level grants or default privileges must already exist in the database. Profile-generated roles also inherit the profile-level `login` and `inherit` attributes shown above.
+Declared schemas can be created and have ownership converged by the operator. Schemas that are only referenced from top-level grants or default privileges must already exist in the database, unless those rules set `when_missing: defer` ([policies that run ahead of migrations](/docs/grants#policies-that-run-ahead-of-migrations)). Profile-generated roles also inherit the profile-level `login` and `inherit` attributes shown above.
 
 ## Role passwords
 

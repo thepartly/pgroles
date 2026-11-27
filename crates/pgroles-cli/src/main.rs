@@ -31,6 +31,7 @@ use pgroles_core::review_artifact::{
     ReviewIdentity, ReviewManagedSchema, ReviewManagedScope, ReviewMode, ReviewProvenance,
     build_review_artifact,
 };
+use pgroles_core::targets::UnresolvedTarget;
 use pgroles_core::visual::{self, VisualManagedScope, VisualSource};
 use pgroles_inspect::InspectConfig;
 
@@ -113,6 +114,12 @@ enum Commands {
         /// Disable non-zero exit when drift is detected.
         #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "exit_code")]
         no_exit_code: bool,
+
+        /// Exit with code 2 when any rule is deferred (`when_missing: defer`)
+        /// because its object or schema does not exist yet. For a check that
+        /// runs after migrations, when every target should exist.
+        #[arg(long)]
+        fail_on_deferred: bool,
 
         /// Evaluate the plan as `apply --allow-schema-owner-transfers` would.
         /// Without it, an adopt-mode schema ownership transfer is reported as
@@ -477,6 +484,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             mode,
             exit_code,
             no_exit_code,
+            fail_on_deferred,
             allow_schema_owner_transfers,
             review_out,
             target_label,
@@ -492,7 +500,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     mode: mode.into(),
                     allow_schema_owner_transfers,
                 },
-                exit_code && !no_exit_code,
+                ExitSettings {
+                    drift: exit_code && !no_exit_code,
+                    deferred: fail_on_deferred,
+                },
                 DiffReviewOptions {
                     review_out: review_out.as_deref(),
                     target_label: target_label.as_deref(),
@@ -1072,6 +1083,7 @@ struct ReviewArtifactBuildInput<'a> {
     change_sources: Option<&'a [pgroles_core::report::BundleChangeOwner]>,
     sql_context: &'a pgroles_core::sql::SqlContext,
     guards: &'a pgroles_inspect::ExecutionGuardFindings,
+    deferred: &'a [UnresolvedTarget],
 }
 
 /// A grantor-less object revoke is checked only for the objects
@@ -1204,6 +1216,7 @@ fn build_cli_review_artifact(input: ReviewArtifactBuildInput<'_>) -> Result<Revi
         change_sources,
         sql_context,
         guards,
+        deferred,
     } = input;
     let authority_issues = &guards.authority;
     let drop_safety = &guards.drop_safety;
@@ -1349,6 +1362,7 @@ fn build_cli_review_artifact(input: ReviewArtifactBuildInput<'_>) -> Result<Revi
         current,
         changes,
         change_sources,
+        deferred,
         executor_facts: ExecutorFacts {
             role: intended_executor.to_string(),
             superuser: intended_is_inspector && inspector.superuser,
@@ -1573,13 +1587,28 @@ fn finish_diff(
     })
 }
 
+/// When `diff` exits with [`EXIT_DRIFT`].
+#[derive(Debug, Clone, Copy)]
+struct ExitSettings {
+    /// On structural drift (`--exit-code`, the default).
+    drift: bool,
+    /// On any deferred rule (`--fail-on-deferred`).
+    deferred: bool,
+}
+
+impl ExitSettings {
+    fn fails(self, summary: &PlanSummary, deferred: &[UnresolvedTarget]) -> bool {
+        (self.drift && summary.has_structural_changes()) || (self.deferred && !deferred.is_empty())
+    }
+}
+
 async fn cmd_diff(
     file: Option<&Path>,
     bundle: Option<&Path>,
     connection: &DatabaseArgs,
     format: &OutputFormat,
     apply: ApplySettings,
-    use_exit_code: bool,
+    exit: ExitSettings,
     review: DiffReviewOptions<'_>,
 ) -> Result<ExitCode> {
     let ApplySettings {
@@ -1599,13 +1628,22 @@ async fn cmd_diff(
         let validated = validate_bundle_file(bundle_path)?;
         let pool = connect_db(connection).await?;
         let inspect_config = inspect_config_for_bundle(&validated);
-        let current = inspect_current_for_plan_with_config(&pool, &inspect_config).await?;
+        let PlanInputs {
+            current,
+            desired,
+            deferred,
+        } = inspect_current_for_plan_with_config(
+            &pool,
+            &inspect_config,
+            &validated.composed.desired,
+        )
+        .await?;
         info!(%mode, "reconciliation mode");
-        warn_additive_absence_assertions(&validated.composed.desired, mode);
-        warn_unenforceable_absence_assertions(&current, &validated.composed.desired);
+        warn_additive_absence_assertions(&desired, mode);
+        warn_unenforceable_absence_assertions(&current, &desired);
         let changes = plan_changes(
             &current,
-            &validated.composed.desired,
+            &desired,
             &validated.composed.manifest,
             &validated.composed.expanded,
             mode,
@@ -1672,6 +1710,7 @@ async fn cmd_diff(
                             .as_ref()
                             .expect("review artifact requested SQL context"),
                         guards: &guards,
+                        deferred: &deferred,
                     })?;
                     write_review_artifact(review_path, &artifact)
                 }
@@ -1700,12 +1739,7 @@ async fn cmd_diff(
             },
             || format_bundle_plan_json(&changes, &validated.composed),
         )?;
-        return finish_diff(
-            report,
-            review_out,
-            export,
-            use_exit_code && summary.has_structural_changes(),
-        );
+        return finish_diff(report, review_out, export, exit.fails(&summary, &deferred));
     }
 
     let file_path = file.unwrap_or_else(|| Path::new("pgroles.yaml"));
@@ -1713,14 +1747,18 @@ async fn cmd_diff(
     let validated = validate_manifest(&yaml)?;
 
     let pool = connect_db(connection).await?;
-    let current = inspect_current_for_plan(&pool, &validated).await?;
+    let PlanInputs {
+        current,
+        desired,
+        deferred,
+    } = inspect_current_for_plan(&pool, &validated).await?;
 
     info!(%mode, "reconciliation mode");
-    warn_additive_absence_assertions(&validated.desired, mode);
-    warn_unenforceable_absence_assertions(&current, &validated.desired);
+    warn_additive_absence_assertions(&desired, mode);
+    warn_unenforceable_absence_assertions(&current, &desired);
     let changes = plan_changes(
         &current,
-        &validated.desired,
+        &desired,
         &validated.manifest,
         &validated.expanded,
         mode,
@@ -1770,6 +1808,7 @@ async fn cmd_diff(
                         .as_ref()
                         .expect("review artifact requested SQL context"),
                     guards: &guards,
+                    deferred: &deferred,
                 })?;
                 write_review_artifact(review_path, &artifact)
             }
@@ -1799,12 +1838,7 @@ async fn cmd_diff(
     )?;
     // Use structural changes for exit code — password-only changes don't
     // constitute drift because passwords can't be read back for comparison.
-    finish_diff(
-        report,
-        review_out,
-        export,
-        use_exit_code && summary.has_structural_changes(),
-    )
+    finish_diff(report, review_out, export, exit.fails(&summary, &deferred))
 }
 
 async fn cmd_apply(
@@ -1827,14 +1861,21 @@ async fn cmd_apply(
             .context("failed to detect privilege level")?;
         info!(level = %privilege_level, "detected privilege level");
 
-        let current = inspect_current_for_plan_with_config(&pool, &inspect_config).await?;
+        let PlanInputs {
+            current, desired, ..
+        } = inspect_current_for_plan_with_config(
+            &pool,
+            &inspect_config,
+            &validated.composed.desired,
+        )
+        .await?;
 
         info!(%mode, "reconciliation mode");
-        warn_additive_absence_assertions(&validated.composed.desired, mode);
-        warn_unenforceable_absence_assertions(&current, &validated.composed.desired);
+        warn_additive_absence_assertions(&desired, mode);
+        warn_unenforceable_absence_assertions(&current, &desired);
         let changes = plan_changes(
             &current,
-            &validated.composed.desired,
+            &desired,
             &validated.composed.manifest,
             &validated.composed.expanded,
             mode,
@@ -1932,14 +1973,16 @@ async fn cmd_apply(
         .context("failed to detect privilege level")?;
     info!(level = %privilege_level, "detected privilege level");
 
-    let current = inspect_current_for_plan(&pool, &validated).await?;
+    let PlanInputs {
+        current, desired, ..
+    } = inspect_current_for_plan(&pool, &validated).await?;
 
     info!(%mode, "reconciliation mode");
-    warn_additive_absence_assertions(&validated.desired, mode);
-    warn_unenforceable_absence_assertions(&current, &validated.desired);
+    warn_additive_absence_assertions(&desired, mode);
+    warn_unenforceable_absence_assertions(&current, &desired);
     let changes = plan_changes(
         &current,
-        &validated.desired,
+        &desired,
         &validated.manifest,
         &validated.expanded,
         mode,
@@ -2569,9 +2612,18 @@ fn inspect_config_for_manifest(validated: &pgroles_cli::ValidatedManifest) -> In
 async fn inspect_current_for_plan(
     pool: &PgPool,
     validated: &pgroles_cli::ValidatedManifest,
-) -> Result<pgroles_core::model::RoleGraph> {
+) -> Result<PlanInputs> {
     let config = inspect_config_for_manifest(validated);
-    inspect_current_for_plan_with_config(pool, &config).await
+    inspect_current_for_plan_with_config(pool, &config, &validated.desired).await
+}
+
+/// The two graphs a plan compares, after deferrals.
+struct PlanInputs {
+    current: pgroles_core::model::RoleGraph,
+    /// The declared desired graph without the rules on deferred targets.
+    desired: pgroles_core::model::RoleGraph,
+    /// Targets of `when_missing: defer` rules that do not exist yet.
+    deferred: Vec<UnresolvedTarget>,
 }
 
 fn inspect_config_for_bundle(validated: &pgroles_cli::ValidatedBundle) -> InspectConfig {
@@ -2612,7 +2664,8 @@ async fn inspect_current_with_config(
 async fn inspect_current_for_plan_with_config(
     pool: &PgPool,
     config: &InspectConfig,
-) -> Result<pgroles_core::model::RoleGraph> {
+    desired: &pgroles_core::model::RoleGraph,
+) -> Result<PlanInputs> {
     info!(
         managed_roles = config.managed_roles.len(),
         managed_schemas = config.managed_schemas.len(),
@@ -2633,7 +2686,29 @@ async fn inspect_current_for_plan_with_config(
     for diagnostic in &inspection.diagnostics.column_level_grants {
         eprintln!("Warning: {diagnostic}");
     }
-    Ok(inspection.graph)
+    report_deferred(&inspection.deferred);
+    let mut desired = desired.clone();
+    pgroles_core::targets::remove_deferred(&mut desired, &inspection.deferred);
+    Ok(PlanInputs {
+        current: inspection.graph,
+        desired,
+        deferred: inspection.deferred,
+    })
+}
+
+/// List deferred rules on stderr, so `--format json` output stays parseable.
+fn report_deferred(deferred: &[UnresolvedTarget]) {
+    if deferred.is_empty() {
+        return;
+    }
+    eprintln!(
+        "Deferred: {} rule target(s) do not exist yet and are left out of this plan \
+         (`when_missing: defer`):",
+        deferred.len()
+    );
+    for target in deferred {
+        eprintln!("  - {target}");
+    }
 }
 
 /// The apply guards, under the settings `pgroles apply` runs with.

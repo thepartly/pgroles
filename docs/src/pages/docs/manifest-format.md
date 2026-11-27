@@ -153,7 +153,7 @@ grants:
 In this example:
 
 - `app_managed` is declared under `schemas:`, so pgroles can create it and set its owner.
-- `existing_warehouse` is only referenced from a top-level grant, so it must already exist before `apply` runs.
+- `existing_warehouse` is only referenced from a top-level grant, so it must already exist before `apply` runs, unless the grant sets `when_missing: defer` ([policies that run ahead of migrations](/docs/grants#policies-that-run-ahead-of-migrations)).
 
 ## Wildcard grants and future objects
 

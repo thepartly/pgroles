@@ -9,8 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Apply the updated CRDs before upgrading the controller.** `PostgresPolicy` and `PostgresPolicyCandidate` add `when_missing` to grants, profile grants and default privileges, and `PostgresPolicy` status adds `deferred_targets` and `deferred_target_count`. Until the CRDs are updated, the API server prunes `when_missing`, and those rules fail on a missing target as before. (#257)
+- **Recorded reviews are format v4.** `pgroles diff --review-out` writes `pgroles.review-artifact.v4`, which adds `recorded.deferred`. The explorer still opens v3 and v2 files, and their fingerprints still verify. Tools that validate review files against the published JSON Schema need the regenerated schema. (#257)
 - **Grants on foreign tables now fail planning.** pgroles has no `foreign_table` kind. A named grant on a foreign table, declared as `table`, used to apply without ever converging. It now fails with `InvalidObjectTarget`. Remove the rule and manage that grant outside pgroles. (#257)
 - **`pgroles diff` and `apply` fail on a wildcard grant in a missing schema.** They used to plan nothing for it. The operator already rejected such policies, and both now report it the same way. Declare the schema under `schemas:` or create it first. (#257)
+
+### Added
+
+- `when_missing: defer` lets a policy run ahead of the migration that creates its objects. Set on a grant, a profile grant or a schema-scoped default-privileges entry, it leaves the rule out of the plan until its object or schema exists, while the rest of the policy applies. A wrong kind still fails, a target defers only when every rule on it defers, and deferral never revokes. `pgroles diff` and `apply` list deferred targets, and `diff --fail-on-deferred` exits 2 while any remain. The operator sets a `Deferred` condition, lists targets in `status.deferred_targets` with when each was first seen, emits `TargetsDeferred` and `DeferredTargetsResolved` events, and exports `pgroles.deferred.targets` and `pgroles.deferred.oldest_age`. See [policies that run ahead of migrations](https://thepartly.github.io/pgroles/docs/grants/#policies-that-run-ahead-of-migrations). (#257)
 
 ### Changed
 

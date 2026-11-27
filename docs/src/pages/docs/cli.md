@@ -63,6 +63,7 @@ pgroles diff --bundle path/to/pgroles.bundle.yaml --database-url postgres://loca
 | `--mode` | Reconciliation mode: `authoritative` (default), `additive`, or `adopt` |
 | `--exit-code` | Exit with code 2 when drift is detected (default: `true`) |
 | `--no-exit-code` | Suppress drift exit code 2; command failures still exit nonzero |
+| `--fail-on-deferred` | Also exit with code 2 when any rule is deferred because its object or schema does not exist yet ([`when_missing: defer`](/docs/grants#policies-that-run-ahead-of-migrations)) |
 | `--allow-schema-owner-transfers` | Evaluate the plan as `apply --allow-schema-owner-transfers` would. Without it, an adopt-mode schema ownership transfer is reported as one `apply` refuses |
 | `--review-out` | Write a sanitized recorded review artifact alongside normal output |
 | `--target-label` | Human-readable target label for `--review-out`, such as `staging`; a value containing `://` is rejected |

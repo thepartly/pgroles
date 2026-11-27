@@ -1,9 +1,15 @@
 const SCHEMA_VERSION = 'pgroles.explorer.v1'
-const REVIEW_SCHEMA_VERSION = 'pgroles.review-artifact.v3'
-// Version 2 is version 3 without the schema_owner_transfer check, so it opens
-// as a review that never recorded that check.
-const READABLE_REVIEW_SCHEMA_VERSIONS = [REVIEW_SCHEMA_VERSION, 'pgroles.review-artifact.v2']
+const REVIEW_SCHEMA_VERSION = 'pgroles.review-artifact.v4'
+// Each older version is the next one without what that version added: v3 has
+// no deferred targets, and v2 also lacks the schema_owner_transfer check. An
+// older file opens as a review that never recorded them.
+const READABLE_REVIEW_SCHEMA_VERSIONS = [
+  REVIEW_SCHEMA_VERSION,
+  'pgroles.review-artifact.v3',
+  'pgroles.review-artifact.v2',
+]
 const RETIRED_REVIEW_SCHEMA_VERSIONS = ['pgroles.review-artifact.v1']
+const DEFERRAL_REASONS = ['object_missing', 'schema_missing']
 export const MAX_SNAPSHOT_FILE_BYTES = 4_194_304
 export const DEFAULT_PG_MAJOR_VERSION = 16
 export const PG_MAJOR_VERSION_CHOICES = Object.freeze([15, 16, 17, 18])
@@ -203,7 +209,7 @@ export function describeChange(change) {
 }
 
 // ---------------------------------------------------------------------------
-// Recorded review artifacts (pgroles.review-artifact.v3; v2 still opens)
+// Recorded review artifacts (pgroles.review-artifact.v4; v3 and v2 still open)
 // ---------------------------------------------------------------------------
 
 const MODES = ['authoritative', 'additive', 'adopt']
@@ -296,6 +302,7 @@ export const REVIEW_ARTIFACT_SHAPE = fields({
     }),
     sql_preview: tagged('status', { available: keys('sql'), omitted: keys('reason', 'sensitive_change_indices') }),
     omissions: list(omissionShape),
+    deferred: list(fields(keys('target', 'reason', 'grantees', 'hints'))),
     review_fingerprint: scalar,
   }),
   exploration: tagged('status', { omitted: keys('reason') }),
@@ -608,6 +615,10 @@ export function reviewArtifactImport(value) {
   }
   if (value.recorded.omissions != null && (!Array.isArray(value.recorded.omissions) || !value.recorded.omissions.every((omission) => isObject(omission) && isString(omission.field) && isString(omission.reason)))) {
     throw new Error('review artifact omissions are malformed')
+  }
+  const isDeferred = (entry) => isObject(entry) && isString(entry.target) && isOneOf(entry.reason, DEFERRAL_REASONS) && isStringList(entry.grantees) && (entry.hints == null || isStringList(entry.hints))
+  if (value.recorded.deferred != null && (!Array.isArray(value.recorded.deferred) || !value.recorded.deferred.every(isDeferred))) {
+    throw new Error('review artifact deferred targets are malformed')
   }
   if (!isObject(preview) || !['available', 'omitted'].includes(preview.status)) {
     throw new Error('review artifact SQL preview is malformed')

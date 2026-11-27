@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use pgroles_core::bounds::*;
 use pgroles_core::manifest::{
     DefaultPrivilege, Ensure, Grant, Membership, ObjectType, Privilege, RoleRetirement,
-    SchemaBinding,
+    SchemaBinding, WhenMissing,
 };
 
 /// Valid PostgreSQL SSL modes for connection params.
@@ -836,6 +836,10 @@ pub struct ProfileGrantSpec {
     /// API server does not prune the value before that check can name it.
     #[serde(default, skip_serializing_if = "Ensure::is_present")]
     pub ensure: Ensure,
+    /// What planning does when the named object does not exist yet: `fail`
+    /// (the default) or `defer` until a migration creates it.
+    #[serde(default, skip_serializing_if = "WhenMissing::is_fail")]
+    pub when_missing: WhenMissing,
 }
 
 /// Object target within a profile.
@@ -1153,6 +1157,19 @@ pub struct PostgresPolicyStatus {
     /// `default_owner`. Populated even when the plan applied cleanly.
     #[serde(default)]
     pub plan_warnings: Vec<String>,
+
+    /// Rule targets that do not exist yet, on rules that say
+    /// `when_missing: defer`. Those rules are left out of the plan until the
+    /// object or schema exists. Holds at most
+    /// [`MAX_STATUS_DEFERRED_TARGETS`] entries; `deferred_target_count` is
+    /// the total.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_targets: Vec<DeferredTargetStatus>,
+
+    /// How many rule targets are deferred, including any beyond
+    /// `deferred_targets`.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub deferred_target_count: i64,
 
     /// The reconciliation mode used for the last successful reconcile.
     #[serde(default)]
@@ -2818,6 +2835,7 @@ fn build_policy_manifest<'a>(
                             name: g.object.name.clone(),
                         },
                         ensure: g.ensure,
+                        when_missing: g.when_missing,
                     })
                     .collect(),
                 default_privileges: spec
@@ -3192,6 +3210,107 @@ impl PostgresPolicyStatus {
         self.conditions
             .retain(|c| c.condition_type != new.condition_type);
         self.conditions.push(new);
+    }
+}
+
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
+}
+
+/// Most deferred targets listed in `status.deferred_targets`.
+pub const MAX_STATUS_DEFERRED_TARGETS: usize = 20;
+
+/// A rule target that does not exist yet, on rules that defer it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeferredTargetStatus {
+    /// The target, as messages name it, such as `table "app"."orders"`.
+    pub target: String,
+    /// `ObjectMissing` or `SchemaMissing`.
+    pub reason: String,
+    /// Grantees of the deferred rules. `PUBLIC` is the pseudo-role.
+    #[serde(default)]
+    pub grantees: Vec<String>,
+    /// Near matches worth checking for a typo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<String>,
+    /// When the operator first saw this target deferred (RFC 3339). Kept
+    /// across reconciles while the target stays deferred.
+    pub since: String,
+}
+
+/// Condition type set while any rule target is deferred.
+pub const CONDITION_DEFERRED: &str = "Deferred";
+
+/// Helper to create a `Deferred` condition.
+pub fn deferred_condition(message: &str) -> PolicyCondition {
+    PolicyCondition {
+        condition_type: CONDITION_DEFERRED.to_string(),
+        status: "True".to_string(),
+        reason: Some("TargetsMissing".to_string()),
+        message: Some(message.to_string()),
+        last_transition_time: Some(now_rfc3339()),
+    }
+}
+
+impl PostgresPolicyStatus {
+    /// Record the deferred targets of the latest inspection.
+    ///
+    /// Sets or clears the `Deferred` condition and keeps each listed
+    /// target's `since` while it stays deferred. `Ready` is left alone: a
+    /// deferral is not a failure.
+    pub fn record_deferred_targets(
+        &mut self,
+        deferred: &[pgroles_core::targets::UnresolvedTarget],
+        now: &str,
+    ) {
+        if deferred.is_empty() {
+            self.deferred_targets.clear();
+            self.deferred_target_count = 0;
+            self.conditions
+                .retain(|condition| condition.condition_type != CONDITION_DEFERRED);
+            return;
+        }
+        let previous: std::collections::BTreeMap<String, String> = self
+            .deferred_targets
+            .iter()
+            .map(|entry| (entry.target.clone(), entry.since.clone()))
+            .collect();
+        self.deferred_targets = deferred
+            .iter()
+            .take(MAX_STATUS_DEFERRED_TARGETS)
+            .map(|target| {
+                let name = target.target.to_string();
+                DeferredTargetStatus {
+                    since: previous
+                        .get(&name)
+                        .cloned()
+                        .unwrap_or_else(|| now.to_string()),
+                    reason: match target.reason {
+                        pgroles_core::targets::Unresolved::SchemaMissing => "SchemaMissing",
+                        _ => "ObjectMissing",
+                    }
+                    .to_string(),
+                    grantees: target.grantees.iter().cloned().collect(),
+                    hints: target.hints.clone(),
+                    target: name,
+                }
+            })
+            .collect();
+        self.deferred_target_count = deferred.len() as i64;
+        let mut named: Vec<String> = self
+            .deferred_targets
+            .iter()
+            .take(3)
+            .map(|entry| entry.target.clone())
+            .collect();
+        if deferred.len() > named.len() {
+            named.push(format!("and {} more", deferred.len() - named.len()));
+        }
+        self.set_condition(deferred_condition(&format!(
+            "{} rule target(s) do not exist yet and are left out of the plan: {}",
+            deferred.len(),
+            named.join(", ")
+        )));
     }
 }
 
@@ -4223,6 +4342,7 @@ mod tests {
             grants: vec![],
             // No `owner`, so the claim has to come from `default_owner`.
             default_privileges: vec![DefaultPrivilege {
+                when_missing: Default::default(),
                 owner: None,
                 schema: None,
                 scope: Some(pgroles_core::manifest::DefaultPrivilegeScopeSpec {
@@ -5442,6 +5562,7 @@ params:
             schemas: vec![],
             roles: vec![],
             grants: vec![Grant {
+                when_missing: Default::default(),
                 role: "PUBLIC".to_string(),
                 privileges: vec![pgroles_core::manifest::Privilege::Connect],
                 object: pgroles_core::manifest::ObjectTarget {

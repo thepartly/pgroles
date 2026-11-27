@@ -85,6 +85,20 @@ lists the input-type signatures to use instead. Review overloads and PUBLIC
 access using
 [the grants reference](../../docs/src/pages/docs/grants.md#function-signatures).
 
+## Missing Targets And Migrations
+
+Inspection resolves every rule before planning. A missing schema or named
+object, or an object declared as the wrong `type`, fails with one error listing
+every such rule. Fix a wrong kind by declaring the kind the error names.
+
+When the policy deploys before the migration that creates its objects, set
+`when_missing: defer` on the rules that address them, not on the whole policy.
+Deferred rules leave the plan until the target exists; a wrong kind still
+fails. Pair a deferred schema-scoped default privilege with a deferred wildcard
+grant, because defaults miss tables the same migration created. In CI after
+migrations, run `pgroles diff --fail-on-deferred`. See
+[policies that run ahead of migrations](../../docs/src/pages/docs/grants.md#policies-that-run-ahead-of-migrations).
+
 ## Reconciliation Modes
 
 The CLI `--mode` and operator `spec.reconciliation_mode` select which computed

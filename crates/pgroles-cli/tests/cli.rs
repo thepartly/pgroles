@@ -3035,7 +3035,7 @@ roles:
             .clone();
 
         let rendered = std::fs::read_to_string(artifact.path()).expect("read review artifact");
-        assert!(rendered.contains("pgroles.review-artifact.v3"));
+        assert!(rendered.contains("pgroles.review-artifact.v4"));
         assert!(rendered.contains("recorded_only_export"));
         assert!(rendered.contains("test-pg16"));
         assert!(rendered.contains("intended_executor"));
@@ -7116,6 +7116,172 @@ default_privileges:
             !query_role_exists(&owner),
             "preflight must reject a positive default before CREATE ROLE runs"
         );
+    }
+
+    fn has_table_privilege(role: &str, table: &str, privilege: &str) -> bool {
+        with_runtime(async {
+            let pool = PgPool::connect(&database_url())
+                .await
+                .expect("failed to connect to live test database");
+            sqlx::query("SELECT has_table_privilege($1, $2, $3)")
+                .bind(role)
+                .bind(table)
+                .bind(privilege)
+                .fetch_one(&pool)
+                .await
+                .expect("failed to query table privilege")
+                .get(0)
+        })
+    }
+
+    /// A policy that runs ahead of its migration: the deferred rules wait,
+    /// everything else applies, and once the migration runs the next apply
+    /// grants on the new schema and table.
+    #[test]
+    #[ignore]
+    fn deferred_rules_wait_for_the_migration_and_then_converge() {
+        let role = unique_name("deferred_reader");
+        let app = unique_name("deferred_app");
+        let reporting = unique_name("deferred_reporting");
+        let _cleanup = TestDbCleanup::new(format!(
+            r#"DROP SCHEMA IF EXISTS "{app}" CASCADE;
+               DROP SCHEMA IF EXISTS "{reporting}" CASCADE;
+               DROP ROLE IF EXISTS "{role}";"#
+        ));
+        execute_sql(&format!(
+            r#"CREATE SCHEMA "{app}"; CREATE TABLE "{app}".orders (id int);"#
+        ));
+        let manifest = write_temp_manifest(&format!(
+            r#"
+roles:
+  - name: {role}
+grants:
+  - role: {role}
+    privileges: [USAGE]
+    object: {{ type: schema, name: {app} }}
+  - role: {role}
+    privileges: [SELECT]
+    object: {{ type: table, schema: {app}, name: orders }}
+  - role: {role}
+    privileges: [SELECT]
+    object: {{ type: table, schema: {app}, name: orders_v2 }}
+    when_missing: defer
+  - role: {role}
+    privileges: [USAGE]
+    object: {{ type: schema, name: {reporting} }}
+    when_missing: defer
+  - role: {role}
+    privileges: [SELECT]
+    object: {{ type: table, schema: {reporting}, name: "*" }}
+    when_missing: defer
+default_privileges:
+  - owner: postgres
+    schema: {reporting}
+    when_missing: defer
+    grant:
+      - role: {role}
+        privileges: [SELECT]
+        on_type: table
+"#
+        ));
+        let path = manifest.path().to_str().unwrap().to_string();
+        let run = |command: &str, extra: &[&str]| {
+            let mut cmd = pgroles_cmd();
+            cmd.args([command, "--file", &path, "--database-url", &database_url()])
+                .args(extra);
+            cmd.assert()
+        };
+
+        // Before the migration: four deferred targets, the rest applies.
+        run("apply", &[])
+            .success()
+            .stderr(predicate::str::contains("Deferred: 4 rule target(s)"));
+        assert!(has_table_privilege(
+            &role,
+            &format!(r#""{app}".orders"#),
+            "SELECT"
+        ));
+        // Deferral alone is not drift, unless the caller asks for it to be.
+        run("diff", &[]).success();
+        run("diff", &["--fail-on-deferred"]).code(2);
+
+        // The migration creates the schema, its table and the new table.
+        execute_sql(&format!(
+            r#"CREATE TABLE "{app}".orders_v2 (id int);
+               CREATE SCHEMA "{reporting}";
+               CREATE TABLE "{reporting}".daily (id int);"#
+        ));
+        run("diff", &[]).code(2);
+        run("apply", &[])
+            .success()
+            .stderr(predicate::str::contains("Deferred").not());
+        assert!(has_table_privilege(
+            &role,
+            &format!(r#""{app}".orders_v2"#),
+            "SELECT"
+        ));
+        assert!(has_table_privilege(
+            &role,
+            &format!(r#""{reporting}".daily"#),
+            "SELECT"
+        ));
+        run("diff", &["--fail-on-deferred"]).success();
+
+        // A table created after the defaults landed is covered by them.
+        execute_sql(&format!(r#"CREATE TABLE "{reporting}".weekly (id int);"#));
+        assert!(has_table_privilege(
+            &role,
+            &format!(r#""{reporting}".weekly"#),
+            "SELECT"
+        ));
+        run("diff", &[]).success();
+    }
+
+    #[test]
+    #[ignore]
+    fn a_failing_rule_on_a_missing_target_lists_every_target() {
+        let role = unique_name("missing_reader");
+        let schema = unique_name("missing_app");
+        let _cleanup = TestDbCleanup::new(format!(
+            r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE; DROP ROLE IF EXISTS "{role}";"#
+        ));
+        execute_sql(&format!(
+            r#"CREATE SCHEMA "{schema}"; CREATE VIEW "{schema}".orders_v AS SELECT 1 AS id;"#
+        ));
+        let manifest = write_temp_manifest(&format!(
+            r#"
+roles:
+  - name: {role}
+grants:
+  - role: {role}
+    privileges: [SELECT]
+    object: {{ type: table, schema: {schema}, name: orders_v }}
+  - role: {role}
+    privileges: [SELECT]
+    object: {{ type: table, schema: {schema}, name: gone }}
+  - role: {role}
+    privileges: [SELECT]
+    object: {{ type: table, schema: {schema}_nope, name: "*" }}
+"#
+        ));
+        pgroles_cmd()
+            .args([
+                "diff",
+                "--file",
+                manifest.path().to_str().unwrap(),
+                "--database-url",
+                &database_url(),
+            ])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "3 rule targets cannot be resolved",
+            ))
+            .stderr(predicate::str::contains(
+                "exists as a view; declare `type: view`",
+            ))
+            .stderr(predicate::str::contains("does not exist"))
+            .stderr(predicate::str::contains("when_missing: defer"));
     }
 }
 

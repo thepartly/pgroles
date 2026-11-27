@@ -179,6 +179,8 @@ fn derive_status_events(
 ) -> Vec<Event> {
     let mut events = Vec::new();
 
+    events.extend(deferred_target_events(old_status, new_status));
+
     if transitioned_to_true(old_status, new_status, "Conflict") {
         let note = condition_message(new_status, "Conflict")
             .or_else(|| new_status.last_error.clone())
@@ -320,6 +322,71 @@ fn condition_reason<'a>(
 
 fn condition_message(status: &PostgresPolicyStatus, condition_type: &str) -> Option<String> {
     condition(status, condition_type).and_then(|condition| condition.message.clone())
+}
+
+/// Events for rule targets that became deferred or stopped being deferred.
+///
+/// The status lists at most [`crate::crd::MAX_STATUS_DEFERRED_TARGETS`]
+/// targets, so beyond that only the total is compared: a target moving into
+/// a full list is not news.
+fn deferred_target_events(
+    old_status: Option<&PostgresPolicyStatus>,
+    new_status: &PostgresPolicyStatus,
+) -> Vec<Event> {
+    use std::collections::BTreeSet;
+    let limit = crate::crd::MAX_STATUS_DEFERRED_TARGETS as i64;
+    let old_count = old_status.map_or(0, |status| status.deferred_target_count);
+    let new_count = new_status.deferred_target_count;
+    let names = |status: Option<&PostgresPolicyStatus>| -> BTreeSet<String> {
+        status
+            .map(|status| {
+                status
+                    .deferred_targets
+                    .iter()
+                    .map(|entry| entry.target.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (added, removed): (Vec<String>, Vec<String>) = if old_count <= limit && new_count <= limit {
+        let old_names = names(old_status);
+        let new_names = names(Some(new_status));
+        (
+            new_names.difference(&old_names).cloned().collect(),
+            old_names.difference(&new_names).cloned().collect(),
+        )
+    } else {
+        let delta = new_count - old_count;
+        let summary = |count: i64| vec![format!("{count} rule target(s)")];
+        if delta > 0 {
+            (summary(delta), Vec::new())
+        } else if delta < 0 {
+            (Vec::new(), summary(-delta))
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    };
+    let mut events = Vec::new();
+    if !added.is_empty() {
+        events.push(event(
+            EventType::Normal,
+            "TargetsDeferred",
+            "StatusTransition",
+            format!(
+                "Deferred until they exist (`when_missing: defer`): {}",
+                added.join(", ")
+            ),
+        ));
+    }
+    if !removed.is_empty() {
+        events.push(event(
+            EventType::Normal,
+            "DeferredTargetsResolved",
+            "StatusTransition",
+            format!("No longer deferred: {}", removed.join(", ")),
+        ));
+    }
+    events
 }
 
 fn condition_is_true(status: Option<&PostgresPolicyStatus>, condition_type: &str) -> bool {
@@ -636,5 +703,91 @@ mod tests {
 
         let events = derive_status_events(None, &status);
         assert_eq!(reasons(&events), vec!["PlanClean"]);
+    }
+
+    fn deferred(names: &[&str]) -> Vec<pgroles_core::targets::UnresolvedTarget> {
+        names
+            .iter()
+            .map(|name| pgroles_core::targets::UnresolvedTarget {
+                target: pgroles_core::targets::TargetRef::Grant {
+                    object_type: pgroles_core::manifest::ObjectType::Table,
+                    schema: Some("app".into()),
+                    name: Some(name.to_string()),
+                },
+                reason: pgroles_core::targets::Unresolved::ObjectMissing,
+                grantees: ["reader".to_string()].into(),
+                hints: Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn deferred_targets_keep_their_since_and_set_then_clear_the_condition() {
+        let mut status = PostgresPolicyStatus::default();
+        status.record_deferred_targets(&deferred(&["a", "b"]), "2026-01-01T00:00:00Z");
+        assert_eq!(status.deferred_target_count, 2);
+        assert!(condition_is_true(Some(&status), "Deferred"));
+
+        status.record_deferred_targets(&deferred(&["b", "c"]), "2026-01-02T00:00:00Z");
+        let since: Vec<(&str, &str)> = status
+            .deferred_targets
+            .iter()
+            .map(|entry| (entry.target.as_str(), entry.since.as_str()))
+            .collect();
+        assert_eq!(
+            since,
+            vec![
+                ("table \"app\".\"b\"", "2026-01-01T00:00:00Z"),
+                ("table \"app\".\"c\"", "2026-01-02T00:00:00Z"),
+            ]
+        );
+
+        status.record_deferred_targets(&[], "2026-01-03T00:00:00Z");
+        assert!(status.deferred_targets.is_empty());
+        assert_eq!(status.deferred_target_count, 0);
+        assert!(
+            !status
+                .conditions
+                .iter()
+                .any(|condition| condition.condition_type == "Deferred")
+        );
+    }
+
+    #[test]
+    fn the_status_lists_a_bounded_number_of_deferred_targets() {
+        let names: Vec<String> = (0..25).map(|index| format!("t{index:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut status = PostgresPolicyStatus::default();
+        status.record_deferred_targets(&deferred(&names), "2026-01-01T00:00:00Z");
+        assert_eq!(
+            status.deferred_targets.len(),
+            crate::crd::MAX_STATUS_DEFERRED_TARGETS
+        );
+        assert_eq!(status.deferred_target_count, 25);
+        assert!(
+            condition_message(&status, "Deferred")
+                .unwrap()
+                .contains("and 22 more")
+        );
+    }
+
+    #[test]
+    fn emits_events_as_targets_become_deferred_and_resolve() {
+        let mut old_status = PostgresPolicyStatus::default();
+        old_status.record_deferred_targets(&deferred(&["a", "b"]), "2026-01-01T00:00:00Z");
+        let events = derive_status_events(None, &old_status);
+        assert_eq!(reasons(&events), vec!["TargetsDeferred"]);
+
+        let mut new_status = old_status.clone();
+        new_status.record_deferred_targets(&deferred(&["b", "c"]), "2026-01-02T00:00:00Z");
+        let events = derive_status_events(Some(&old_status), &new_status);
+        assert_eq!(
+            reasons(&events),
+            vec!["TargetsDeferred", "DeferredTargetsResolved"]
+        );
+        assert!(events[1].note.as_deref().unwrap().contains("\"a\""));
+
+        let unchanged = derive_status_events(Some(&new_status), &new_status.clone());
+        assert!(unchanged.is_empty());
     }
 }

@@ -335,6 +335,10 @@ pub struct InspectionResult {
     pub graph: RoleGraph,
     pub diagnostics: InspectionDiagnostics,
     pub stats: InspectionStats,
+    /// Rule targets that do not exist yet, on rules that say
+    /// `when_missing: defer`. Remove them from the desired graph with
+    /// [`pgroles_core::targets::remove_deferred`] before diffing.
+    pub deferred: Vec<pgroles_core::targets::UnresolvedTarget>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -598,6 +602,7 @@ impl InspectConfig {
                 },
                 grantee: grant.role.clone(),
                 ensure: grant.ensure,
+                when_missing: grant.when_missing,
             });
         }
         for dp in &expanded.default_privileges {
@@ -616,6 +621,7 @@ impl InspectConfig {
                     },
                     grantee: grant.role.clone().unwrap_or_default(),
                     ensure: grant.ensure,
+                    when_missing: dp.when_missing,
                 });
             }
         }

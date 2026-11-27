@@ -882,6 +882,11 @@ async fn plan_against_target(
     if let Some(message) = inspection.diagnostics.blocking_message() {
         return Err(ReconcileError::UnsatisfiableWildcardGrant(message));
     }
+    // A preview plans exactly what the policy would: rules on deferred
+    // targets wait for their objects or schemas.
+    let mut deferred_desired = desired.clone();
+    pgroles_core::targets::remove_deferred(&mut deferred_desired, &inspection.deferred);
+    let desired = &deferred_desired;
     let current = inspection.graph;
 
     let reconciliation_mode: pgroles_core::diff::ReconciliationMode =

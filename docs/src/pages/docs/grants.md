@@ -178,7 +178,88 @@ names that differ only in case:
 2 rule targets cannot be resolved:
   - table "app"."orders_v" (for "reader"): exists as a view; declare `type: view`
   - every table in schema "reporting" (for "reader"): schema "reporting" does not exist
+If a later migration creates a missing schema or object, set `when_missing: defer` on the rules that address it.
 ```
+
+## Policies that run ahead of migrations
+
+When a policy and the migration that creates its objects ship together, the
+policy can reach the database first. By default a missing target fails the
+whole plan, holding back every unrelated change in it. `when_missing: defer`
+makes a rule wait instead:
+
+```yaml
+grants:
+  - role: reader
+    privileges: [USAGE]
+    object: { type: schema, name: reporting }
+    when_missing: defer
+  - role: reader
+    privileges: [SELECT]
+    object: { type: table, schema: reporting, name: "*" }
+    when_missing: defer
+  - role: reader
+    privileges: [SELECT]
+    object: { type: table, schema: app, name: orders_v2 }
+    when_missing: defer
+default_privileges:
+  - owner: migrator
+    schema: reporting
+    when_missing: defer
+    grant:
+      - role: reader
+        privileges: [SELECT]
+        on_type: table
+```
+
+A deferred rule is left out of the plan until its object or schema exists,
+then plans like any other rule. The rest of the policy applies as usual.
+
+- **Only missing defers.** A target that exists as another kind fails whatever
+  `when_missing` says.
+- **Each rule decides for itself.** Deferring `USAGE` on a schema does not
+  defer the rules inside it.
+- **One `fail` wins.** When several rules address one target, it defers only
+  if every one of them says `defer`.
+- **It never widens access.** A missing target has no privileges to revoke, so
+  deferral only holds a grant back.
+- **No state.** Each plan decides from the policy and the catalog. A target
+  dropped later goes back to deferred rather than failing.
+
+`when_missing` is not valid with `ensure: absent`, which a missing target
+already satisfies, on `database` targets, or on global default privileges.
+
+### Default privileges cover only later objects
+
+`ALTER DEFAULT PRIVILEGES` affects objects created after it runs. When one
+migration creates a schema and its tables, deferred schema-scoped defaults land
+only after those tables exist. Defer a wildcard grant as well: the next plan
+grants on the tables the migration created, and the defaults cover the tables
+from later migrations. A `global` default privilege for the migration owner
+needs no schema and covers the first migration too, but it applies in every
+schema that owner creates objects in.
+
+Two more things to check:
+
+- Leave a schema that migrations create out of `schemas:`, unless the
+  migration uses `CREATE SCHEMA IF NOT EXISTS`. Otherwise pgroles creates the
+  schema first and the migration fails.
+- A grant follows a name, not an object. Whoever creates a deferred object
+  first owns it and receives what the grantee writes. Limit `CREATE` on schemas
+  with deferred targets to the migration role.
+
+### Seeing what is deferred
+
+`diff` and `apply` list deferred targets on stderr. Deferral alone is not
+drift, so `diff --exit-code` passes; add `--fail-on-deferred` to a check that
+runs after migrations, when every target should exist. Recorded reviews list
+them under `recorded.deferred`.
+
+The operator sets a `Deferred` condition, lists the targets in
+`status.deferred_targets` with when each was first seen, and exports
+`pgroles.deferred.targets` and `pgroles.deferred.oldest_age`. `Ready` stays
+`True`: a deferral is not a failure. Alert on the oldest age to catch a
+misspelled name that would otherwise wait forever.
 
 ## Privilege merging
 

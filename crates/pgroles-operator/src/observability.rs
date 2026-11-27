@@ -28,9 +28,14 @@ pub struct OperatorObservability {
     logger_provider: Option<SdkLoggerProvider>,
 }
 
+/// Deferred rule targets per policy, read by the `pgroles.deferred.*`
+/// gauges: the count, and the earliest `since` as Unix seconds.
+type DeferredByPolicy = std::collections::BTreeMap<String, (u64, Option<u64>)>;
+
 struct Metrics {
     provider: SdkMeterProvider,
     watch_synced: Arc<AtomicU8>,
+    deferred: Arc<std::sync::Mutex<DeferredByPolicy>>,
     watch_events: Counter<u64>,
     controller_progress: Counter<u64>,
     reconcile_total: Counter<u64>,
@@ -194,6 +199,22 @@ impl OperatorObservability {
         }
         if let Some(metrics) = &self.metrics {
             metrics.plan_changes_total.add(changes as u64, &[]);
+        }
+    }
+
+    /// Record a policy's deferred targets for the `pgroles.deferred.*`
+    /// gauges. A count of zero removes the policy.
+    pub fn record_deferred_targets(&self, policy: &str, count: usize, oldest_since: Option<u64>) {
+        if let Some(metrics) = &self.metrics {
+            let mut deferred = metrics
+                .deferred
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if count == 0 {
+                deferred.remove(policy);
+            } else {
+                deferred.insert(policy.to_string(), (count as u64, oldest_since));
+            }
         }
     }
 
@@ -578,9 +599,44 @@ impl Metrics {
                 }
             })
             .build();
+        let deferred: Arc<std::sync::Mutex<DeferredByPolicy>> = Arc::default();
+        let observed_deferred = deferred.clone();
+        meter
+            .u64_observable_gauge("pgroles.deferred.targets")
+            .with_description(
+                "Rule targets that do not exist yet, on rules with `when_missing: defer`",
+            )
+            .with_callback(move |observer| {
+                let deferred = observed_deferred
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                observer.observe(deferred.values().map(|(count, _)| count).sum(), &[]);
+            })
+            .build();
+        let observed_age = deferred.clone();
+        meter
+            .u64_observable_gauge("pgroles.deferred.oldest_age")
+            .with_unit("s")
+            .with_description("Seconds since the longest-deferred rule target was first seen")
+            .with_callback(move |observer| {
+                let deferred = observed_age
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_secs())
+                    .unwrap_or_default();
+                let oldest = deferred.values().filter_map(|(_, since)| *since).min();
+                observer.observe(
+                    oldest.map(|since| now.saturating_sub(since)).unwrap_or(0),
+                    &[],
+                );
+            })
+            .build();
         Self {
             provider,
             watch_synced,
+            deferred,
             watch_events: meter
                 .u64_counter("pgroles.watch.events")
                 .with_description("Watch events and errors; silence alone is not a failure")

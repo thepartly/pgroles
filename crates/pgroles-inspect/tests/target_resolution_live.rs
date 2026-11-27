@@ -102,17 +102,20 @@ impl Fixture {
     }
 
     async fn cleanup(self) {
-        let mut sql = format!(
+        // Extra schemas first: they can hold grants and default privileges
+        // that depend on the role.
+        let mut sql = String::new();
+        for extra in &self.extra_schemas {
+            sql.push_str(&format!(r#"DROP SCHEMA IF EXISTS "{extra}" CASCADE;"#));
+        }
+        sql.push_str(&format!(
             r#"DROP SCHEMA "{schema}" CASCADE;
                DROP SERVER "{schema}_srv" CASCADE;
                DROP FOREIGN DATA WRAPPER "{schema}_fdw" CASCADE;
                DROP ROLE "{role}";"#,
             schema = self.schema,
             role = self.role
-        );
-        for extra in &self.extra_schemas {
-            sql.push_str(&format!(r#"DROP SCHEMA IF EXISTS "{extra}" CASCADE;"#));
-        }
+        ));
         self.pool.execute(sql.as_str()).await.unwrap();
         self.pool.close().await;
     }
@@ -389,6 +392,165 @@ async fn a_shared_snapshot_resolves_each_policys_targets() {
     assert!(matches!(
         snapshot.derive(&fixture.pool, &unread).await,
         Err(InspectError::ScopeNotCovered(_))
+    ));
+    fixture.cleanup().await;
+}
+
+/// Inspect, drop the deferred rules from the desired graph, and return the
+/// deferred targets and the plan that remains.
+async fn plan_with_deferrals(
+    pool: &PgPool,
+    desired: &RoleGraph,
+    config: &InspectConfig,
+) -> (Vec<UnresolvedTarget>, Vec<pgroles_core::diff::Change>) {
+    let inspection = pgroles_inspect::inspect_with_diagnostics(pool, config)
+        .await
+        .unwrap();
+    let mut desired = desired.clone();
+    pgroles_core::targets::remove_deferred(&mut desired, &inspection.deferred);
+    let changes = diff(&inspection.graph, &desired);
+    (inspection.deferred, changes)
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL"]
+async fn deferred_rules_leave_the_plan_until_their_targets_exist() {
+    let mut fixture = Fixture::new().await;
+    let reporting = format!("{}_reporting", fixture.schema);
+    fixture.extra_schemas.push(reporting.clone());
+    let (desired, config) = fixture.policy_with(json!({
+        "roles": [{"name": fixture.role}],
+        "grants": [
+            {"role": fixture.role, "privileges": ["SELECT"],
+             "object": {"type": "table", "schema": fixture.schema, "name": "orders"}},
+            {"role": fixture.role, "privileges": ["SELECT"], "when_missing": "defer",
+             "object": {"type": "table", "schema": fixture.schema, "name": "later"}},
+            {"role": fixture.role, "privileges": ["USAGE"], "when_missing": "defer",
+             "object": {"type": "schema", "name": reporting}},
+            {"role": fixture.role, "privileges": ["SELECT"], "when_missing": "defer",
+             "object": {"type": "table", "schema": reporting, "name": "*"}},
+        ],
+        "default_privileges": [{
+            "owner": "postgres", "schema": reporting, "when_missing": "defer",
+            "grant": [{"role": fixture.role, "privileges": ["SELECT"], "on_type": "table"}]
+        }]
+    }));
+
+    let (deferred, changes) = plan_with_deferrals(&fixture.pool, &desired, &config).await;
+    assert_eq!(deferred.len(), 4, "{deferred:?}");
+    assert_eq!(
+        deferred
+            .iter()
+            .filter(|target| target.reason == Unresolved::SchemaMissing)
+            .count(),
+        3
+    );
+    // Only the resolvable grant is planned; nothing about the deferred
+    // targets, and in particular no revoke for the missing schema's wildcard.
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    converge_deferred(&fixture.pool, &desired, &config).await;
+
+    fixture
+        .pool
+        .execute(
+            format!(
+                r#"CREATE TABLE "{schema}".later (id int);
+                   CREATE SCHEMA "{reporting}";
+                   CREATE TABLE "{reporting}".daily (id int);"#,
+                schema = fixture.schema
+            )
+            .as_str(),
+        )
+        .await
+        .unwrap();
+    let (deferred, changes) = plan_with_deferrals(&fixture.pool, &desired, &config).await;
+    assert!(deferred.is_empty(), "{deferred:?}");
+    assert!(!changes.is_empty());
+    converge(&fixture.pool, &desired, &config).await;
+    fixture.cleanup().await;
+}
+
+/// Apply the plan that remains after deferrals and require it to converge.
+async fn converge_deferred(pool: &PgPool, desired: &RoleGraph, config: &InspectConfig) {
+    let (_, changes) = plan_with_deferrals(pool, desired, config).await;
+    let mut transaction = pool.begin().await.unwrap();
+    for change in changes {
+        for statement in render_statements(&change).unwrap() {
+            transaction.execute(statement.as_str()).await.unwrap();
+        }
+    }
+    transaction.commit().await.unwrap();
+    let (_, changes) = plan_with_deferrals(pool, desired, config).await;
+    assert!(changes.is_empty(), "{changes:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL"]
+async fn one_failing_rule_fails_a_target_others_defer() {
+    let fixture = Fixture::new().await;
+    let (_, config) = fixture.policy_with(json!({
+        "roles": [{"name": fixture.role}, {"name": format!("{}_w", fixture.role)}],
+        "grants": [
+            {"role": fixture.role, "privileges": ["SELECT"], "when_missing": "defer",
+             "object": {"type": "table", "schema": fixture.schema, "name": "later"}},
+            {"role": format!("{}_w", fixture.role), "privileges": ["INSERT"],
+             "object": {"type": "table", "schema": fixture.schema, "name": "later"}},
+        ]
+    }));
+    let unresolved = fixture.unresolved(&config).await;
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(unresolved[0].grantees.len(), 2);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL"]
+async fn a_wrong_kind_fails_even_when_deferred() {
+    let fixture = Fixture::new().await;
+    let (_, config) = fixture.policy_with(json!({
+        "roles": [{"name": fixture.role}],
+        "grants": [{"role": fixture.role, "privileges": ["SELECT"], "when_missing": "defer",
+                    "object": {"type": "table", "schema": fixture.schema, "name": "orders_v"}}]
+    }));
+    let unresolved = fixture.unresolved(&config).await;
+    assert_eq!(
+        unresolved[0].reason,
+        Unresolved::WrongKind(CatalogKind::View)
+    );
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL"]
+async fn a_missing_routine_signature_defers_but_an_ambiguous_name_fails() {
+    let fixture = Fixture::new().await;
+    fixture
+        .pool
+        .execute(
+            format!(
+                r#"CREATE FUNCTION "{schema}".bump(integer) RETURNS integer LANGUAGE sql AS 'SELECT 1';
+                   CREATE FUNCTION "{schema}".bump(bigint) RETURNS bigint LANGUAGE sql AS 'SELECT 1';"#,
+                schema = fixture.schema
+            )
+            .as_str(),
+        )
+        .await
+        .unwrap();
+    let routine = |name: &str| {
+        json!({"role": fixture.role, "privileges": ["EXECUTE"], "when_missing": "defer",
+               "object": {"type": "function", "schema": fixture.schema, "name": name}})
+    };
+    let (desired, config) = fixture.policy(vec![routine("bump(smallint)")]);
+    let (deferred, changes) = plan_with_deferrals(&fixture.pool, &desired, &config).await;
+    assert!(changes.is_empty(), "{changes:?}");
+    assert_eq!(deferred.len(), 1);
+    assert_eq!(deferred[0].reason, Unresolved::ObjectMissing);
+    assert_eq!(deferred[0].hints.len(), 2, "{:?}", deferred[0].hints);
+
+    let (_, ambiguous) = fixture.policy(vec![routine("bump")]);
+    assert!(matches!(
+        inspect(&fixture.pool, &ambiguous).await,
+        Err(InspectError::UnresolvedRoutine { .. })
     ));
     fixture.cleanup().await;
 }

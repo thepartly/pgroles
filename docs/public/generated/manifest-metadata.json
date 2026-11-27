@@ -270,6 +270,10 @@
                 "type": "null"
               }
             ]
+          },
+          "when_missing": {
+            "description": "What planning does when the schema does not exist yet: `fail` (the\ndefault) or `defer` until a migration creates it. Applies to the\nentry's present grants. Not valid with global scope.",
+            "$ref": "#/$defs/WhenMissing"
           }
         },
         "required": [
@@ -391,6 +395,10 @@
             "type": "string",
             "maxLength": 63,
             "minLength": 1
+          },
+          "when_missing": {
+            "description": "What planning does when the object or its schema does not exist yet:\n`fail` (the default) or `defer` until a migration creates it. Not\nvalid with `ensure: absent` or on database targets.",
+            "$ref": "#/$defs/WhenMissing"
           }
         },
         "required": [
@@ -604,6 +612,10 @@
             "items": {
               "$ref": "#/$defs/Privilege"
             }
+          },
+          "when_missing": {
+            "description": "What planning does when the named object does not exist yet: `fail`\n(the default) or `defer` until a migration creates it.",
+            "$ref": "#/$defs/WhenMissing"
           }
         },
         "required": [
@@ -820,6 +832,21 @@
         },
         "required": [
           "name"
+        ]
+      },
+      "WhenMissing": {
+        "description": "What planning does when the object or schema a rule addresses does not\nexist yet.\n\n`defer` lets a policy reach the database before the migration that\ncreates its objects. The rule is left out of the plan and reported as\ndeferred until the object or schema exists; it never widens access. A\ntarget that exists as a different kind fails whatever this says.",
+        "oneOf": [
+          {
+            "description": "Fail planning, listing every rule that does not resolve.",
+            "type": "string",
+            "const": "fail"
+          },
+          {
+            "description": "Leave the rule out of the plan, and report it as deferred, until the\nobject or schema exists.",
+            "type": "string",
+            "const": "defer"
+          }
         ]
       }
     }
@@ -1430,6 +1457,10 @@
                   "type": "null"
                 }
               ]
+            },
+            "when_missing": {
+              "description": "What planning does when the schema does not exist yet: `fail` (the\ndefault) or `defer` until a migration creates it. Applies to the\nentry's present grants. Not valid with global scope.",
+              "$ref": "#/$defs/WhenMissing"
             }
           },
           "required": [
@@ -1718,6 +1749,10 @@
               "type": "string",
               "maxLength": 63,
               "minLength": 1
+            },
+            "when_missing": {
+              "description": "What planning does when the object or its schema does not exist yet:\n`fail` (the default) or `defer` until a migration creates it. Not\nvalid with `ensure: absent` or on database targets.",
+              "$ref": "#/$defs/WhenMissing"
             }
           },
           "required": [
@@ -2066,6 +2101,10 @@
               "items": {
                 "$ref": "#/$defs/Privilege"
               }
+            },
+            "when_missing": {
+              "description": "What planning does when the named object does not exist yet: `fail`\n(the default) or `defer` until a migration creates it.",
+              "$ref": "#/$defs/WhenMissing"
             }
           },
           "required": [
@@ -2307,6 +2346,21 @@
           "required": [
             "startByte",
             "endByte"
+          ]
+        },
+        "WhenMissing": {
+          "description": "What planning does when the object or schema a rule addresses does not\nexist yet.\n\n`defer` lets a policy reach the database before the migration that\ncreates its objects. The rule is left out of the plan and reported as\ndeferred until the object or schema exists; it never widens access. A\ntarget that exists as a different kind fails whatever this says.",
+          "oneOf": [
+            {
+              "description": "Fail planning, listing every rule that does not resolve.",
+              "type": "string",
+              "const": "fail"
+            },
+            {
+              "description": "Leave the rule out of the plan, and report it as deferred, until the\nobject or schema exists.",
+              "type": "string",
+              "const": "defer"
+            }
           ]
         }
       }

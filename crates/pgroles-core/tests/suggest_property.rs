@@ -209,6 +209,7 @@ fn random_manifest(rng: &mut Rng) -> PolicyManifest {
                     },
                 };
                 grants.push(Grant {
+                    when_missing: Default::default(),
                     role: role_name.clone(),
                     privileges: privs.clone(),
                     object,
@@ -232,6 +233,7 @@ fn random_manifest(rng: &mut Rng) -> PolicyManifest {
     let default_privileges: Vec<DefaultPrivilege> = dp_groups
         .into_iter()
         .map(|((owner, schema), grant)| DefaultPrivilege {
+            when_missing: Default::default(),
             owner: Some(owner),
             schema: Some(schema),
             scope: None,

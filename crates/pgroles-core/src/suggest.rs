@@ -635,6 +635,7 @@ pub fn suggest_profiles(input: &PolicyManifest, opts: &SuggestOptions) -> Sugges
                     schema: dp.schema.clone(),
                     scope: dp.scope.clone(),
                     grant: kept,
+                    when_missing: dp.when_missing,
                 })
             }
         })
@@ -843,6 +844,7 @@ fn collapse_full_coverage_grants(grants: &mut Vec<Grant>, inventory: &Inventory)
             role,
             privileges: first_privs.into_iter().collect(),
             ensure: crate::manifest::Ensure::Present,
+            when_missing: Default::default(),
             object: ObjectTarget {
                 object_type,
                 schema: Some(schema),
@@ -1076,6 +1078,7 @@ fn build_profile(
                 privileges: privs,
                 object,
                 ensure: crate::manifest::Ensure::Present,
+                when_missing: g.when_missing,
             }
         })
         .collect();
@@ -1176,6 +1179,7 @@ fn expand_wildcards_in_place(grants: &mut Vec<Grant>, inventory: &Inventory) {
                     role: g.role.clone(),
                     privileges: g.privileges.clone(),
                     ensure: g.ensure,
+                    when_missing: g.when_missing,
                     object: ObjectTarget {
                         object_type: g.object.object_type,
                         schema: g.object.schema.clone(),

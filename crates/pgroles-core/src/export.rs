@@ -115,6 +115,7 @@ pub fn role_graph_to_manifest(graph: &RoleGraph) -> PolicyManifest {
                 name: key.name.clone(),
             },
             ensure: Ensure::Present,
+            when_missing: Default::default(),
         })
         .collect();
 
@@ -166,6 +167,7 @@ pub fn role_graph_to_manifest(graph: &RoleGraph) -> PolicyManifest {
                 schema,
                 scope,
                 grant,
+                when_missing: Default::default(),
             }
         })
         .collect();

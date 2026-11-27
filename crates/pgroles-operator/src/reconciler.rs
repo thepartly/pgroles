@@ -1506,6 +1506,11 @@ async fn apply_under_lock(
             "detected column-level grant pgroles does not manage"
         );
     }
+    // Rules waiting for a migration to create their object or schema leave
+    // the plan, so the plan neither grants on them nor counts them as drift.
+    // Ownership claims and conflict detection still read the declared policy.
+    pgroles_core::targets::remove_deferred(&mut effective_desired, &inspection.deferred);
+    record_deferred_targets(ctx, resource, &inspection.deferred).await?;
     let current = inspection.graph;
 
     // 7. Compute diff, filter by reconciliation mode, then inject password
@@ -3143,6 +3148,8 @@ async fn reconcile_cleanup(
     let namespace = resource.namespace().ok_or(ReconcileError::NoNamespace)?;
 
     info!(name, namespace, "cleaning up (resource deleted)");
+    ctx.observability
+        .record_deferred_targets(&policy_metric_key(resource), 0, None);
 
     // A target policy must remain addressable until every attached access
     // policy has run its own finalizer and revoked its active requests. This
@@ -3562,6 +3569,46 @@ fn apply_mode_deprecation_condition(resource: &PostgresPolicy, status: &mut Post
         return;
     }
     status.set_condition(crate::crd::mode_value_deprecated_condition());
+}
+
+/// Record the deferred targets of this reconcile's inspection in the policy's
+/// status and in the `pgroles.deferred.*` gauges.
+async fn record_deferred_targets(
+    ctx: &OperatorContext,
+    resource: &PostgresPolicy,
+    deferred: &[pgroles_core::targets::UnresolvedTarget],
+) -> Result<(), ReconcileError> {
+    if !deferred.is_empty() {
+        tracing::info!(
+            name = %resource.name_any(),
+            deferred = deferred.len(),
+            "rule targets deferred until they exist"
+        );
+    }
+    let mut oldest_since = None;
+    update_status(ctx, resource, |status| {
+        status.record_deferred_targets(deferred, &crate::crd::now_rfc3339());
+        oldest_since = status
+            .deferred_targets
+            .iter()
+            .filter_map(|entry| parse_rfc3339_to_epoch_secs(&entry.since))
+            .min();
+    })
+    .await?;
+    ctx.observability.record_deferred_targets(
+        &policy_metric_key(resource),
+        deferred.len(),
+        oldest_since,
+    );
+    Ok(())
+}
+
+fn policy_metric_key(resource: &PostgresPolicy) -> String {
+    format!(
+        "{}/{}",
+        resource.namespace().unwrap_or_default(),
+        resource.name_any()
+    )
 }
 
 /// Keep additive mode's ignored security assertions visible on every status
@@ -4286,6 +4333,7 @@ mod tests {
         let mut policy = valid_role_policy("p", "app", "s");
         policy.spec.reconciliation_mode = crate::crd::CrdReconciliationMode::Additive;
         policy.spec.grants.push(pgroles_core::manifest::Grant {
+            when_missing: Default::default(),
             role: "PUBLIC".to_string(),
             privileges: vec![pgroles_core::manifest::Privilege::Execute],
             object: pgroles_core::manifest::ObjectTarget {

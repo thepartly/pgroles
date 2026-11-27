@@ -183,6 +183,14 @@
                                   "rule": "has(self.schema) == (self.type == 'schema')"
                                 }
                               ]
+                            },
+                            "when_missing": {
+                              "description": "What planning does when the schema does not exist yet: `fail` (the\ndefault) or `defer` until a migration creates it. Applies to the\nentry's present grants. Not valid with global scope.",
+                              "enum": [
+                                "fail",
+                                "defer"
+                              ],
+                              "type": "string"
                             }
                           },
                           "required": [
@@ -283,6 +291,14 @@
                               "description": "The grantee. The exact-uppercase value `PUBLIC` means the PostgreSQL\nPUBLIC pseudo-role; any other value is an ordinary role name.",
                               "maxLength": 63,
                               "minLength": 1,
+                              "type": "string"
+                            },
+                            "when_missing": {
+                              "description": "What planning does when the object or its schema does not exist yet:\n`fail` (the default) or `defer` until a migration creates it. Not\nvalid with `ensure: absent` or on database targets.",
+                              "enum": [
+                                "fail",
+                                "defer"
+                              ],
                               "type": "string"
                             }
                           },
@@ -499,6 +515,14 @@
                                     "maxItems": 16,
                                     "minItems": 1,
                                     "type": "array"
+                                  },
+                                  "when_missing": {
+                                    "description": "What planning does when the named object does not exist yet: `fail`\n(the default) or `defer` until a migration creates it.",
+                                    "enum": [
+                                      "fail",
+                                      "defer"
+                                    ],
+                                    "type": "string"
                                   }
                                 },
                                 "required": [

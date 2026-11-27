@@ -31,14 +31,20 @@ use crate::visual::{
     VisualSource,
 };
 
-/// Version 3 adds the `schema_owner_transfer` preflight check; version 2
-/// records each phase's executor reachability as a delta from the previous
-/// phase (see [`RecordedPhase`]); version 1 repeated every role in every phase.
-pub const REVIEW_ARTIFACT_SCHEMA_VERSION: &str = "pgroles.review-artifact.v3";
-/// Older versions this reader still opens. Version 2 is version 3 without the
-/// ownership check, so a version 2 file reads as one that never recorded it.
-pub const READABLE_REVIEW_ARTIFACT_SCHEMA_VERSIONS: &[&str] =
-    &[REVIEW_ARTIFACT_SCHEMA_VERSION, "pgroles.review-artifact.v2"];
+/// Version 4 adds `recorded.deferred`, the rules left out of the plan
+/// because their targets do not exist yet; version 3 adds the
+/// `schema_owner_transfer` preflight check; version 2 records each phase's
+/// executor reachability as a delta from the previous phase (see
+/// [`RecordedPhase`]); version 1 repeated every role in every phase.
+pub const REVIEW_ARTIFACT_SCHEMA_VERSION: &str = "pgroles.review-artifact.v4";
+/// Older versions this reader still opens. Each is the next version without
+/// what that version added, so an older file reads as one that never
+/// recorded it.
+pub const READABLE_REVIEW_ARTIFACT_SCHEMA_VERSIONS: &[&str] = &[
+    REVIEW_ARTIFACT_SCHEMA_VERSION,
+    "pgroles.review-artifact.v3",
+    "pgroles.review-artifact.v2",
+];
 pub const MAX_REVIEW_ARTIFACT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -53,6 +59,8 @@ pub struct ReviewArtifactInput<'a> {
     pub executor_facts: ExecutorFacts,
     pub sql_context: &'a SqlContext,
     pub exploration: ReviewExploration,
+    /// Rule targets left out of the plan because they do not exist yet.
+    pub deferred: &'a [crate::targets::UnresolvedTarget],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -258,7 +266,49 @@ pub struct RecordedReview {
     pub sql_preview: SqlPreview,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omissions: Vec<ReviewOmission>,
+    /// Rules left out of the plan because their object or schema does not
+    /// exist yet (`when_missing: defer`). They plan nothing, so they are not
+    /// changes; a reviewer still sees what will apply once they exist.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred: Vec<ReviewDeferredTarget>,
     pub review_fingerprint: String,
+}
+
+/// A rule target that does not exist yet, on rules that defer it.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewDeferredTarget {
+    /// The target, such as `table "app"."orders"`.
+    pub target: String,
+    pub reason: ReviewDeferralReason,
+    /// Grantees of the deferred rules. `PUBLIC` is the pseudo-role.
+    pub grantees: Vec<String>,
+    /// Near matches worth checking for a typo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDeferralReason {
+    /// The schema exists but the named object does not.
+    ObjectMissing,
+    /// The schema does not exist and the plan does not create it.
+    SchemaMissing,
+}
+
+impl From<&crate::targets::UnresolvedTarget> for ReviewDeferredTarget {
+    fn from(target: &crate::targets::UnresolvedTarget) -> Self {
+        Self {
+            target: target.target.to_string(),
+            reason: match target.reason {
+                crate::targets::Unresolved::SchemaMissing => ReviewDeferralReason::SchemaMissing,
+                _ => ReviewDeferralReason::ObjectMissing,
+            },
+            grantees: target.grantees.iter().cloned().collect(),
+            hints: target.hints.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -845,6 +895,7 @@ pub fn build_review_artifact(
             visual,
             sql_preview,
             omissions,
+            deferred: input.deferred.iter().map(Into::into).collect(),
             review_fingerprint: String::new(),
         },
         exploration: input.exploration,
@@ -867,9 +918,11 @@ impl ReviewArtifact {
     /// label, PostgreSQL major version, context, preflight evidence, and every
     /// recorded field except the fingerprint itself. Tool version and capture
     /// time are excluded, so identical plans captured at different times match.
+    /// Deferred targets join the digest only when there are some, so a file
+    /// written before they existed keeps its fingerprint.
     pub fn computed_review_fingerprint(&self) -> Result<String, ReviewArtifactError> {
         let recorded = &self.recorded;
-        let bytes = serde_json::to_vec(&(
+        let fields = (
             &self.schema_version,
             &self.provenance.policy,
             &self.provenance.target_label,
@@ -882,7 +935,12 @@ impl ReviewArtifact {
             &recorded.visual,
             &recorded.sql_preview,
             &recorded.omissions,
-        ))?;
+        );
+        let bytes = if recorded.deferred.is_empty() {
+            serde_json::to_vec(&fields)?
+        } else {
+            serde_json::to_vec(&(fields, &recorded.deferred))?
+        };
         Ok(format!(
             "sha256:{}",
             hex_digest(Sha256::digest(bytes).as_slice())
@@ -1496,6 +1554,7 @@ mod tests {
             change_sources: None,
             executor_facts: executor("deployer"),
             sql_context,
+            deferred: &[],
             exploration: ReviewExploration::Omitted {
                 reason: ExplorationOmissionReason::RecordedOnlyExport,
             },
@@ -1574,6 +1633,48 @@ mod tests {
                 .iter()
                 .any(|item| item.field == "visual.nodes[].comment")
         );
+    }
+
+    #[test]
+    fn records_deferred_targets_and_covers_them_with_the_fingerprint() {
+        let deferred = [crate::targets::UnresolvedTarget {
+            target: crate::targets::TargetRef::Grant {
+                object_type: ObjectType::Schema,
+                schema: None,
+                name: Some("reporting".into()),
+            },
+            reason: crate::targets::Unresolved::SchemaMissing,
+            grantees: BTreeSet::from(["reader".to_string()]),
+            hints: Vec::new(),
+        }];
+        let sql_context = SqlContext::default();
+        let mut with_deferred = input(RoleGraph::default(), &[], &sql_context);
+        with_deferred.deferred = &deferred;
+        let artifact = build_review_artifact(with_deferred).unwrap();
+        assert_eq!(artifact.schema_version, "pgroles.review-artifact.v4");
+        let json = serde_json::to_value(&artifact).unwrap();
+        assert_eq!(
+            json["recorded"]["deferred"],
+            serde_json::json!([{
+                "target": "schema \"reporting\"",
+                "reason": "schema_missing",
+                "grantees": ["reader"],
+            }])
+        );
+        parse_review_artifact(&serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let mut edited = json.clone();
+        edited["recorded"]["deferred"][0]["grantees"] = serde_json::json!(["writer"]);
+        assert!(matches!(
+            parse_review_artifact(&serde_json::to_vec(&edited).unwrap()),
+            Err(ReviewArtifactError::FingerprintMismatch { .. })
+        ));
+
+        // Without deferrals the section is absent and the fingerprint is the
+        // one an older writer computed.
+        let plain = build_review_artifact(input(RoleGraph::default(), &[], &sql_context)).unwrap();
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json["recorded"].get("deferred").is_none());
     }
 
     #[test]
@@ -1821,6 +1922,17 @@ mod tests {
         );
         let folded = artifact.recorded.phase_reachability().unwrap();
         assert_eq!(folded.len(), artifact.recorded.phases.len());
+    }
+
+    #[test]
+    fn a_version_3_review_still_opens() {
+        // Exported by 0.15.0. Version 4 only adds deferred targets, so the
+        // older file reads as one with none, and keeps its fingerprint.
+        let fixture = include_str!("../../../docs/tests/fixtures/recorded-review-v3.json");
+        let artifact = parse_review_artifact(fixture.as_bytes())
+            .expect("a version 3 review artifact still opens");
+        assert_eq!(artifact.schema_version, "pgroles.review-artifact.v3");
+        assert!(artifact.recorded.deferred.is_empty());
     }
 
     #[test]

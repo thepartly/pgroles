@@ -162,6 +162,17 @@ fn diagnostic_from_manifest_error(yaml: &str, error: ManifestError) -> PolicyDia
             Some("default_privileges"),
             None,
         ),
+        ManifestError::WhenMissingOnAbsentGrant { .. } => {
+            ("when_missing_on_absent_grant", Some("grants"), None)
+        }
+        ManifestError::WhenMissingOnDatabaseGrant { .. } => {
+            ("when_missing_on_database_grant", Some("grants"), None)
+        }
+        ManifestError::WhenMissingOnGlobalDefaultPrivileges => (
+            "when_missing_on_global_default_privileges",
+            Some("default_privileges"),
+            None,
+        ),
         ManifestError::DuplicateRetirement(_) => {
             ("duplicate_retirement", Some("retirements"), None)
         }

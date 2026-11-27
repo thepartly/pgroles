@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use pgroles_core::manifest::{Ensure, ObjectType};
+use pgroles_core::manifest::{Ensure, ObjectType, WhenMissing};
 use pgroles_core::sql::{qualified_function_name, routine_base_name};
+use pgroles_core::targets::{TargetRef, Unresolved, UnresolvedTarget};
 use sqlx::PgPool;
 
 use crate::{InspectConfig, InspectError, RoutineResolutionFailure};
@@ -146,22 +147,43 @@ impl RoutineCatalog {
         resolved
     }
 
-    pub fn validate(&self, config: &InspectConfig) -> Result<(), InspectError> {
+    /// Fail on the first routine rule that does not resolve; otherwise
+    /// return the missing routines that every rule naming them defers.
+    ///
+    /// Rules whose schema is unavailable are left to
+    /// [`crate::targets::TargetCatalog`], which reports the schema instead.
+    pub fn validate(
+        &self,
+        config: &InspectConfig,
+        schema_available: impl Fn(&str) -> bool,
+    ) -> Result<Vec<UnresolvedTarget>, InspectError> {
         let mut assertions = BTreeMap::new();
+        let mut deferred: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
         for grant in &config.routine_grants {
             let (Some(schema), Some(name)) = (&grant.object.schema, &grant.object.name) else {
                 continue;
             };
-            if let Some(unresolved) = self.unresolved.get(&(schema.clone(), name.clone()))
-                && (unresolved.failure != RoutineResolutionFailure::Missing
-                    || grant.ensure == Ensure::Present)
-            {
-                return Err(InspectError::UnresolvedRoutine {
-                    schema: schema.clone(),
-                    name: name.clone(),
-                    failure: unresolved.failure,
-                    candidates: unresolved.candidates.clone(),
-                });
+            if !schema_available(schema) {
+                continue;
+            }
+            if let Some(unresolved) = self.unresolved.get(&(schema.clone(), name.clone())) {
+                let missing = unresolved.failure == RoutineResolutionFailure::Missing;
+                if missing && grant.ensure == Ensure::Absent {
+                    // A missing routine already satisfies an absence assertion.
+                } else if missing && grant.when_missing == WhenMissing::Defer {
+                    deferred
+                        .entry((schema.clone(), name.clone()))
+                        .or_default()
+                        .insert(grant.role.clone());
+                    continue;
+                } else {
+                    return Err(InspectError::UnresolvedRoutine {
+                        schema: schema.clone(),
+                        name: name.clone(),
+                        failure: unresolved.failure,
+                        candidates: unresolved.candidates.clone(),
+                    });
+                }
             }
             let name = self.canonical_name(schema, name);
             for privilege in &grant.privileges {
@@ -177,7 +199,32 @@ impl RoutineCatalog {
                 }
             }
         }
-        Ok(())
+        Ok(deferred
+            .into_iter()
+            .map(|((schema, name), grantees)| {
+                let hints = self
+                    .unresolved
+                    .get(&(schema.clone(), name.clone()))
+                    .map(|unresolved| {
+                        unresolved
+                            .candidates
+                            .iter()
+                            .map(|candidate| format!("\"{schema}\".{candidate}"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                UnresolvedTarget {
+                    target: TargetRef::Grant {
+                        object_type: ObjectType::Function,
+                        schema: Some(schema),
+                        name: Some(name),
+                    },
+                    reason: Unresolved::ObjectMissing,
+                    grantees,
+                    hints,
+                }
+            })
+            .collect())
     }
 }
 

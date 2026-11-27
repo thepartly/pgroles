@@ -393,6 +393,14 @@
                     "rule": "has(self.schema) == (self.type == 'schema')"
                   }
                 ]
+              },
+              "when_missing": {
+                "description": "What planning does when the schema does not exist yet: `fail` (the\ndefault) or `defer` until a migration creates it. Applies to the\nentry's present grants. Not valid with global scope.",
+                "enum": [
+                  "fail",
+                  "defer"
+                ],
+                "type": "string"
               }
             },
             "required": [
@@ -494,6 +502,14 @@
                 "description": "The grantee. The exact-uppercase value `PUBLIC` means the PostgreSQL\nPUBLIC pseudo-role; any other value is an ordinary role name.",
                 "maxLength": 63,
                 "minLength": 1,
+                "type": "string"
+              },
+              "when_missing": {
+                "description": "What planning does when the object or its schema does not exist yet:\n`fail` (the default) or `defer` until a migration creates it. Not\nvalid with `ensure: absent` or on database targets.",
+                "enum": [
+                  "fail",
+                  "defer"
+                ],
                 "type": "string"
               }
             },
@@ -728,6 +744,14 @@
                       "maxItems": 16,
                       "minItems": 1,
                       "type": "array"
+                    },
+                    "when_missing": {
+                      "description": "What planning does when the named object does not exist yet: `fail`\n(the default) or `defer` until a migration creates it.",
+                      "enum": [
+                        "fail",
+                        "defer"
+                      ],
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -1198,6 +1222,53 @@
             "name"
           ],
           "type": "object"
+        },
+        "deferred_target_count": {
+          "description": "How many rule targets are deferred, including any beyond\n`deferred_targets`.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "deferred_targets": {
+          "description": "Rule targets that do not exist yet, on rules that say\n`when_missing: defer`. Those rules are left out of the plan until the\nobject or schema exists. Holds at most\n[`MAX_STATUS_DEFERRED_TARGETS`] entries; `deferred_target_count` is\nthe total.",
+          "items": {
+            "description": "A rule target that does not exist yet, on rules that defer it.",
+            "properties": {
+              "grantees": {
+                "default": [],
+                "description": "Grantees of the deferred rules. `PUBLIC` is the pseudo-role.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "hints": {
+                "description": "Near matches worth checking for a typo.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "description": "`ObjectMissing` or `SchemaMissing`.",
+                "type": "string"
+              },
+              "since": {
+                "description": "When the operator first saw this target deferred (RFC 3339). Kept\nacross reconciles while the target stays deferred.",
+                "type": "string"
+              },
+              "target": {
+                "description": "The target, as messages name it, such as `table \"app\".\"orders\"`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "since",
+              "target"
+            ],
+            "type": "object"
+          },
+          "type": "array"
         },
         "lastAttemptedReconcileAt": {
           "description": "Last force-reconcile annotation value whose reconcile ran, whatever its\noutcome — including a refusal or failure. Lock contention does not\ncount: that reconcile has not evaluated the policy yet.",

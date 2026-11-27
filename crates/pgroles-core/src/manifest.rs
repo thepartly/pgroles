@@ -32,6 +32,24 @@ pub enum ManifestError {
     #[error("top-level default privilege for {scope} must specify grant.role")]
     MissingDefaultPrivilegeRole { scope: String },
 
+    #[error(
+        "grant on {target} sets `when_missing` with `ensure: absent`; a missing target already \
+         satisfies an absence assertion, so remove `when_missing`"
+    )]
+    WhenMissingOnAbsentGrant { target: String },
+
+    #[error(
+        "grant on {target} sets `when_missing`; a database target is always the connected \
+         database, so it is never missing"
+    )]
+    WhenMissingOnDatabaseGrant { target: String },
+
+    #[error(
+        "global default privileges set `when_missing`; only a schema-scoped entry can miss its \
+         schema"
+    )]
+    WhenMissingOnGlobalDefaultPrivileges,
+
     #[error("duplicate retirement entry for role: \"{0}\"")]
     DuplicateRetirement(String),
 
@@ -275,6 +293,43 @@ impl Ensure {
     }
 }
 
+/// What planning does when the object or schema a rule addresses does not
+/// exist yet.
+///
+/// `defer` lets a policy reach the database before the migration that
+/// creates its objects. The rule is left out of the plan and reported as
+/// deferred until the object or schema exists; it never widens access. A
+/// target that exists as a different kind fails whatever this says.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum WhenMissing {
+    /// Fail planning, listing every rule that does not resolve.
+    #[default]
+    Fail,
+    /// Leave the rule out of the plan, and report it as deferred, until the
+    /// object or schema exists.
+    Defer,
+}
+
+impl WhenMissing {
+    pub fn is_fail(&self) -> bool {
+        matches!(self, WhenMissing::Fail)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // YAML manifest types
 // ---------------------------------------------------------------------------
@@ -426,6 +481,10 @@ pub struct ProfileGrant {
     /// opposite.
     #[serde(default, skip_serializing_if = "Ensure::is_present")]
     pub ensure: Ensure,
+    /// What planning does when the named object does not exist yet: `fail`
+    /// (the default) or `defer` until a migration creates it.
+    #[serde(default, skip_serializing_if = "WhenMissing::is_fail")]
+    pub when_missing: WhenMissing,
 }
 
 /// Object target within a profile — schema is omitted (filled during expansion).
@@ -691,6 +750,11 @@ pub struct Grant {
     #[serde(default, skip_serializing_if = "Ensure::is_present")]
     /// Desired object privilege state: present grants it; absent explicitly revokes it.
     pub ensure: Ensure,
+    #[serde(default, skip_serializing_if = "WhenMissing::is_fail")]
+    /// What planning does when the object or its schema does not exist yet:
+    /// `fail` (the default) or `defer` until a migration creates it. Not
+    /// valid with `ensure: absent` or on database targets.
+    pub when_missing: WhenMissing,
 }
 
 /// Target object for a grant.
@@ -746,6 +810,12 @@ pub struct DefaultPrivilege {
     #[schemars(length(max = MAX_DEFAULT_PRIVILEGE_GRANTS))]
     /// Grantee, privileges, and future object kind to reconcile.
     pub grant: Vec<DefaultPrivilegeGrant>,
+
+    #[serde(default, skip_serializing_if = "WhenMissing::is_fail")]
+    /// What planning does when the schema does not exist yet: `fail` (the
+    /// default) or `defer` until a migration creates it. Applies to the
+    /// entry's present grants. Not valid with global scope.
+    pub when_missing: WhenMissing,
 }
 
 /// Scope selector for a default-privileges entry.
@@ -1201,6 +1271,16 @@ pub fn parse_manifest(yaml: &str) -> Result<PolicyManifest, ManifestError> {
 /// Expand a `PolicyManifest` by resolving all `profiles × schemas` into concrete
 /// roles, grants, and default privileges. Merges with one-off definitions.
 /// Validates no duplicate role names.
+/// A grant target as messages name it, such as `table "app"."orders"`.
+fn describe_grant_target(object: &ObjectTarget) -> String {
+    crate::targets::TargetRef::Grant {
+        object_type: object.object_type,
+        schema: object.schema.clone(),
+        name: object.name.clone(),
+    }
+    .to_string()
+}
+
 pub fn expand_manifest(manifest: &PolicyManifest) -> Result<ExpandedManifest, ManifestError> {
     validate_bounds(manifest)?;
 
@@ -1352,6 +1432,7 @@ pub fn expand_manifest(manifest: &PolicyManifest) -> Result<ExpandedManifest, Ma
                     privileges: profile_grant.privileges.clone(),
                     object: object_target,
                     ensure: Ensure::Present,
+                    when_missing: profile_grant.when_missing,
                 });
             }
 
@@ -1385,6 +1466,7 @@ pub fn expand_manifest(manifest: &PolicyManifest) -> Result<ExpandedManifest, Ma
                     schema: Some(schema_binding.name.clone()),
                     scope: None,
                     grant: expanded_grants,
+                    when_missing: WhenMissing::Fail,
                 });
             }
         }
@@ -1392,12 +1474,29 @@ pub fn expand_manifest(manifest: &PolicyManifest) -> Result<ExpandedManifest, Ma
 
     // Top-level default privileges must always identify the grantee role.
     for default_priv in &manifest.default_privileges {
+        if !default_priv.when_missing.is_fail() && default_priv.resolved_scope()?.schema().is_none()
+        {
+            return Err(ManifestError::WhenMissingOnGlobalDefaultPrivileges);
+        }
         for grant in &default_priv.grant {
             if grant.role.is_none() {
                 return Err(ManifestError::MissingDefaultPrivilegeRole {
                     scope: default_priv.resolved_scope()?.to_string(),
                 });
             }
+        }
+    }
+
+    for grant in &manifest.grants {
+        if grant.when_missing.is_fail() {
+            continue;
+        }
+        let target = describe_grant_target(&grant.object);
+        if grant.ensure == Ensure::Absent {
+            return Err(ManifestError::WhenMissingOnAbsentGrant { target });
+        }
+        if grant.object.object_type == ObjectType::Database {
+            return Err(ManifestError::WhenMissingOnDatabaseGrant { target });
         }
     }
 
@@ -3458,5 +3557,143 @@ schemas:
             matches!(result, Err(ManifestError::ProfileAbsentGrant { .. })),
             "a profile grant asserting absence must be rejected, got: {result:?}"
         );
+    }
+
+    #[test]
+    fn when_missing_defaults_to_fail_and_profiles_carry_it_into_each_schema() {
+        let expanded = expand(
+            r#"
+profiles:
+  reader:
+    grants:
+      - privileges: [SELECT]
+        object: { type: table, name: later }
+        when_missing: defer
+      - privileges: [SELECT]
+        object: { type: table, name: orders }
+schemas:
+  - name: app
+    profiles: [reader]
+  - name: billing
+    profiles: [reader]
+"#,
+        )
+        .unwrap();
+        let deferred: Vec<(&str, &str)> = expanded
+            .grants
+            .iter()
+            .filter(|grant| grant.when_missing == WhenMissing::Defer)
+            .map(|grant| {
+                (
+                    grant.object.schema.as_deref().unwrap(),
+                    grant.object.name.as_deref().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(deferred, vec![("app", "later"), ("billing", "later")]);
+        assert!(
+            expanded
+                .grants
+                .iter()
+                .filter(|grant| grant.object.name.as_deref() == Some("orders"))
+                .all(|grant| grant.when_missing == WhenMissing::Fail)
+        );
+    }
+
+    #[test]
+    fn when_missing_serializes_only_when_deferring() {
+        let manifest = parse_manifest(
+            r#"
+grants:
+  - role: reader
+    privileges: [SELECT]
+    object: { type: table, schema: app, name: later }
+    when_missing: defer
+  - role: reader
+    privileges: [SELECT]
+    object: { type: table, schema: app, name: orders }
+default_privileges:
+  - owner: migrator
+    schema: reporting
+    when_missing: defer
+    grant:
+      - role: reader
+        privileges: [SELECT]
+        on_type: table
+"#,
+        )
+        .unwrap();
+        let yaml = serde_yaml::to_string(&manifest).unwrap();
+        assert_eq!(yaml.matches("when_missing: defer").count(), 2, "{yaml}");
+        assert!(!yaml.contains("when_missing: fail"), "{yaml}");
+    }
+
+    #[test]
+    fn when_missing_is_rejected_where_nothing_can_be_missing() {
+        let absent = expand(
+            r#"
+grants:
+  - role: reader
+    privileges: [SELECT]
+    ensure: absent
+    when_missing: defer
+    object: { type: table, schema: app, name: later }
+"#,
+        );
+        assert!(
+            matches!(absent, Err(ManifestError::WhenMissingOnAbsentGrant { .. })),
+            "{absent:?}"
+        );
+
+        let database = expand(
+            r#"
+grants:
+  - role: reader
+    privileges: [CONNECT]
+    when_missing: defer
+    object: { type: database, name: app }
+"#,
+        );
+        assert!(
+            matches!(
+                database,
+                Err(ManifestError::WhenMissingOnDatabaseGrant { .. })
+            ),
+            "{database:?}"
+        );
+
+        let global = expand(
+            r#"
+default_privileges:
+  - owner: migrator
+    scope: { type: global }
+    when_missing: defer
+    grant:
+      - role: reader
+        privileges: [SELECT]
+        on_type: table
+"#,
+        );
+        assert!(
+            matches!(
+                global,
+                Err(ManifestError::WhenMissingOnGlobalDefaultPrivileges)
+            ),
+            "{global:?}"
+        );
+    }
+
+    #[test]
+    fn when_missing_rejects_unknown_values() {
+        let result = parse_manifest(
+            r#"
+grants:
+  - role: reader
+    privileges: [SELECT]
+    when_missing: skip
+    object: { type: table, schema: app, name: later }
+"#,
+        );
+        assert!(result.is_err());
     }
 }

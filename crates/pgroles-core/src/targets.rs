@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::ObjectType;
+use crate::model::RoleGraph;
 
 /// The object or schema a rule addresses.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -262,7 +263,38 @@ pub fn describe_unresolved(targets: &[UnresolvedTarget]) -> String {
         message.push_str("\n  - ");
         message.push_str(&target.to_string());
     }
+    if targets.iter().any(|target| target.reason.is_missing()) {
+        message.push_str(
+            "\nIf a later migration creates a missing schema or object, set \
+             `when_missing: defer` on the rules that address it.",
+        );
+    }
     message
+}
+
+/// Remove the rules on `deferred` targets from a desired graph, so the plan
+/// neither grants on them nor revokes anything for them.
+///
+/// Inspection defers a target only when every rule addressing it defers, so
+/// every present grant or default privilege on the target goes. Absence
+/// assertions stay: a missing target already satisfies them.
+pub fn remove_deferred(graph: &mut RoleGraph, deferred: &[UnresolvedTarget]) {
+    for target in deferred {
+        match &target.target {
+            TargetRef::Grant {
+                object_type,
+                schema,
+                name,
+            } => graph.grants.retain(|key, _| {
+                !(key.object_type == *object_type && key.schema == *schema && key.name == *name)
+            }),
+            TargetRef::DefaultPrivileges { owner, schema } => {
+                graph.default_privileges.retain(|key, _| {
+                    !(key.owner == *owner && key.scope.schema() == Some(schema.as_str()))
+                })
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -328,6 +360,76 @@ mod tests {
     }
 
     #[test]
+    fn removing_deferred_targets_leaves_every_other_rule() {
+        use crate::manifest::{expand_manifest, parse_manifest};
+        let manifest = parse_manifest(
+            r#"
+roles:
+  - name: reader
+grants:
+  - role: reader
+    privileges: [SELECT]
+    object: { type: table, schema: app, name: later }
+    when_missing: defer
+  - role: PUBLIC
+    privileges: [SELECT]
+    object: { type: table, schema: app, name: later }
+    when_missing: defer
+  - role: reader
+    privileges: [SELECT]
+    object: { type: table, schema: app, name: orders }
+  - role: reader
+    privileges: [USAGE]
+    object: { type: schema, name: reporting }
+    when_missing: defer
+default_privileges:
+  - owner: migrator
+    schema: reporting
+    when_missing: defer
+    grant:
+      - role: reader
+        privileges: [SELECT]
+        on_type: table
+  - owner: migrator
+    schema: app
+    grant:
+      - role: reader
+        privileges: [SELECT]
+        on_type: table
+"#,
+        )
+        .unwrap();
+        let expanded = expand_manifest(&manifest).unwrap();
+        let mut graph = RoleGraph::from_expanded(&expanded, None).unwrap();
+        let deferred = |target: TargetRef| UnresolvedTarget {
+            target,
+            reason: Unresolved::SchemaMissing,
+            grantees: BTreeSet::new(),
+            hints: Vec::new(),
+        };
+        remove_deferred(
+            &mut graph,
+            &[
+                deferred(grant(ObjectType::Table, Some("app"), Some("later"))),
+                deferred(grant(ObjectType::Schema, None, Some("reporting"))),
+                deferred(TargetRef::DefaultPrivileges {
+                    owner: "migrator".into(),
+                    schema: "reporting".into(),
+                }),
+            ],
+        );
+        let names: Vec<Option<&str>> = graph.grants.keys().map(|key| key.name.as_deref()).collect();
+        assert_eq!(names, vec![Some("orders")]);
+        assert_eq!(graph.default_privileges.len(), 1);
+        assert!(
+            graph
+                .default_privileges
+                .keys()
+                .all(|key| key.scope.schema() == Some("app"))
+        );
+    }
+
+    #[test]
     fn the_message_names_every_target_and_how_to_fix_it() {
         let message = describe_unresolved(&[
             UnresolvedTarget {
@@ -354,7 +456,8 @@ mod tests {
             "3 rule targets cannot be resolved:\n  \
              - table \"app\".\"orders_v\" (for \"reader\"): exists as a view; declare `type: view`\n  \
              - table \"app\".\"idx\" (for \"reader\"): exists as an index; pgroles does not manage grants on an index\n  \
-             - schema \"reporting\" (for \"PUBLIC\", \"reader\"): schema \"reporting\" does not exist (did you mean \"Reporting\"?)"
+             - schema \"reporting\" (for \"PUBLIC\", \"reader\"): schema \"reporting\" does not exist (did you mean \"Reporting\"?)\n\
+             If a later migration creates a missing schema or object, set `when_missing: defer` on the rules that address it."
         );
     }
 }

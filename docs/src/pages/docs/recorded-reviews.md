@@ -67,8 +67,13 @@ role. Live preflight failures remain separate from that modelled uncertainty.
 
 ## File format
 
-Recorded reviews use schema `pgroles.review-artifact.v3`, described by the
-generated [JSON Schema](/generated/review-artifact.schema.json). Version 3
+Recorded reviews use schema `pgroles.review-artifact.v4`, described by the
+generated [JSON Schema](/generated/review-artifact.schema.json). Version 4
+adds `recorded.deferred`: rules left out of the plan because their object or
+schema does not exist yet ([`when_missing: defer`](/docs/grants#policies-that-run-ahead-of-migrations)).
+They plan nothing, so they are not changes, but the reviewer sees what will
+apply once they exist. Version 3 files, written by pgroles 0.15, still open as
+reviews with no deferred rules. Version 3
 adds the `schema_owner_transfer` preflight check: `failed`, with one issue per
 schema, when `apply` would refuse an adopt-mode ownership transfer that the
 run did not allow with `--allow-schema-owner-transfers`. Version 2 files,

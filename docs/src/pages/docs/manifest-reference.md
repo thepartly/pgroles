@@ -133,6 +133,8 @@ profiles:
 
 A profile is an additive template, so neither `grants` nor `default_privileges` may set `ensure: absent`. Validation rejects the manifest and names the profile. Declare the absence as a top-level `grants` or `default_privileges` entry instead.
 
+A profile grant may set `when_missing: defer` for a named object a later migration creates. Profiles bind to declared schemas, which pgroles creates, so only the object can be missing.
+
 The generated role attributes apply only to roles created from `schema x profile` expansion. One-off roles under `roles:` still declare their own attributes directly.
 
 ## schemas
@@ -300,6 +302,7 @@ Each entry also accepts `ensure`:
 |---|---|---|
 | `role` | required | Grantee. The exact value `PUBLIC` means the PostgreSQL pseudo-role |
 | `ensure` | `present` | `present` grants the privileges; `absent` revokes them where held |
+| `when_missing` | `fail` | `defer` leaves the rule out of the plan until its object or schema exists. Not valid with `ensure: absent` or on `database` targets. See [policies that run ahead of migrations](/docs/grants#policies-that-run-ahead-of-migrations) |
 
 In `additive` reconciliation, `absent` assertions are ignored with a warning
 because that mode never revokes. `adopt` and `authoritative` enforce them.
@@ -343,6 +346,7 @@ If `owner` is omitted, the top-level `default_owner` is used.
 | `scope` | — | `{type: schema, schema: NAME}` or `{type: global}`. Set exactly one of `schema` and `scope` |
 | `grant[].role` | required | Grantee; `PUBLIC` means the pseudo-role |
 | `grant[].ensure` | `present` | `absent` revokes the default where it exists |
+| `when_missing` | `fail` | `defer` leaves the entry's present grants out of the plan until the schema exists. Not valid with global scope |
 | `grant[].on_type` | required | `table`, `sequence`, `function`, `type`, or `schema` (global scope only) |
 
 Global scope omits the `IN SCHEMA` clause and applies to every schema in the database:

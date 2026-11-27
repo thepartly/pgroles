@@ -22,7 +22,7 @@
       "$ref": "#/$defs/RecordedReview"
     },
     "schema_version": {
-      "const": "pgroles.review-artifact.v3"
+      "const": "pgroles.review-artifact.v4"
     }
   },
   "additionalProperties": false,
@@ -462,6 +462,13 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/RecordedChange"
+          }
+        },
+        "deferred": {
+          "description": "Rules left out of the plan because their object or schema does not\nexist yet (`when_missing: defer`). They plan nothing, so they are not\nchanges; a reviewer still sees what will apply once they exist.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReviewDeferredTarget"
           }
         },
         "findings": {
@@ -1084,6 +1091,53 @@
             "schema"
           ]
         }
+      ]
+    },
+    "ReviewDeferralReason": {
+      "oneOf": [
+        {
+          "description": "The schema exists but the named object does not.",
+          "type": "string",
+          "const": "object_missing"
+        },
+        {
+          "description": "The schema does not exist and the plan does not create it.",
+          "type": "string",
+          "const": "schema_missing"
+        }
+      ]
+    },
+    "ReviewDeferredTarget": {
+      "description": "A rule target that does not exist yet, on rules that defer it.",
+      "type": "object",
+      "properties": {
+        "grantees": {
+          "description": "Grantees of the deferred rules. `PUBLIC` is the pseudo-role.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hints": {
+          "description": "Near matches worth checking for a typo.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reason": {
+          "$ref": "#/$defs/ReviewDeferralReason"
+        },
+        "target": {
+          "description": "The target, such as `table \"app\".\"orders\"`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "reason",
+        "grantees"
       ]
     },
     "ReviewEdgeKind": {
