@@ -192,7 +192,7 @@ Ephemeral access requests carry their own Events, recorded on the
 request's history lives, not `kubectl describe pgr`.
 
 Not every failure becomes an Event. `InvalidDatabaseTarget`,
-`MissingDatabaseObject`, `InvalidConnectionParams`, and `UnsatisfiableWildcardGrant` are condition
+`MissingDatabaseObject`, `InvalidObjectTarget`, `InvalidConnectionParams`, and `UnsatisfiableWildcardGrant` are condition
 *reasons* only — they appear in `status.conditions[].reason` and never as an
 Event, so alert on the condition rather than watching for an Event that will
 not arrive.

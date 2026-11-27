@@ -150,6 +150,36 @@ grants:
 
 Generates: `GRANT SELECT ON TABLE "public"."users" TO "analytics";`
 
+The `type` must match the object's kind. Partitioned tables are `table`, and a
+standalone composite, enum, domain or range type is `type`. A table's row type
+is not a `type` target. pgroles does not manage grants on indexes or foreign
+tables.
+
+## Missing and mismatched targets
+
+Before planning, `diff`, `apply` and the operator resolve every rule against
+the catalog:
+
+| Rule | Fails when |
+|---|---|
+| named `table`, `view`, `materialized_view`, `sequence`, `type` | the object or its schema does not exist, or the object is another kind |
+| named `function` | the routine or its schema does not exist, or the name is ambiguous ([function signatures](#function-signatures)) |
+| wildcard (`name: "*"`), `schema` target, schema-scoped default privileges | the schema does not exist |
+
+A schema declared under `schemas:` counts as present, because the plan creates
+it. A schema that exists but holds no matching objects is not missing: its
+wildcards are already satisfied. An `ensure: absent` rule on a missing target
+is satisfied too, but a wrong kind fails whatever the rule asserts.
+
+The error lists every rule that does not resolve, with its grantees and any
+names that differ only in case:
+
+```text
+2 rule targets cannot be resolved:
+  - table "app"."orders_v" (for "reader"): exists as a view; declare `type: view`
+  - every table in schema "reporting" (for "reader"): schema "reporting" does not exist
+```
+
 ## Privilege merging
 
 If multiple grant entries target the same role and object, their privileges are merged:

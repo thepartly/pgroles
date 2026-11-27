@@ -63,7 +63,8 @@ release or namespace names.
 | `InvalidRoutineTarget` | A function or procedure grant names a routine PostgreSQL cannot resolve. The message lists the input-type signatures to use. [Check database objects](#missing-database-objects). |
 | `InsufficientPrivileges` | The executor can connect but cannot inspect or apply an operation. [Check executor privileges](#executor-privileges). |
 | `ExecutorAuthority` | The authority preflight found a statement the executor cannot run, before any SQL executed. [Resolve the authority gap](#executor-authority-blocks-execution). |
-| `MissingDatabaseObject` | An external object referenced by the policy is absent. [Check database objects](#missing-database-objects). |
+| `MissingDatabaseObject` | A schema or named object the policy addresses does not exist. [Check database objects](#missing-database-objects). |
+| `InvalidObjectTarget` | A grant declares the wrong kind of object, such as a view declared as `table`. [Check database objects](#missing-database-objects). |
 | `UnsatisfiableWildcardGrant` | A wildcard matched objects the executor cannot grant on. [Check wildcard grants](#wildcard-grants). |
 | `ConflictingPolicy` | Another policy on the same database or server can undo this one's work. [Resolve the conflict](#policy-conflicts). |
 | `UnsafeRoleDrops` | A role drop is blocked by owned objects or other dependencies. [Plan a safe retirement](#unsafe-role-drops). |
@@ -209,19 +210,30 @@ the input-type signatures of routines with that name in the schema. Name the
 routine by one of them, such as `process(integer)`. See
 [function signatures](/docs/grants#function-signatures).
 
-Before issuing DDL, the operator checks external schema references. Schemas
-declared in `spec.schemas` are excluded because the operator can create them;
-schemas referenced only by grants or default privileges must already exist.
+Before planning, inspection resolves every rule against the catalog: the
+schema each grant and schema-scoped default privilege addresses, and the kind
+of each named table, view, materialized view, sequence and type. Schemas
+declared in `spec.schemas` count as present because the plan creates them.
+`ensure: absent` rules on a missing target are already satisfied. The
+condition message lists every rule that does not resolve, not just the first.
 
-`MissingDatabaseObject` therefore usually means one of three things:
+`MissingDatabaseObject` means every unresolved rule addresses a schema or
+object that does not exist. It usually means one of three things:
 
-- the policy references a misspelled or not-yet-migrated schema
+- the policy references a misspelled or not-yet-migrated schema or object;
+  the message suggests names that differ only in case
 - the operator should own the schema, but it is not declared in `spec.schemas`
 - the connection points at the wrong PostgreSQL database
 
-The same reason can classify PostgreSQL undefined-object errors that pass the
-preflight. Read `last_error`, then create or declare the object, remove the
-reference, or correct the database connection.
+`InvalidObjectTarget` means at least one grant names an object that exists as
+a different kind: a view declared as `table`, a table declared as `sequence`,
+an index, or a foreign table. The message names the `type` to declare. pgroles
+does not manage grants on indexes or foreign tables.
+
+The same reasons classify PostgreSQL errors from DDL that ran between
+inspection and apply: undefined objects (SQLSTATE 3F000, 42P01, 42883, 42704)
+and wrong object types (42809). Read `last_error`, then create or declare the
+object, correct the reference, or correct the database connection.
 
 ## Wildcard grants
 

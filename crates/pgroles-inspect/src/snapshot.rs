@@ -80,6 +80,7 @@ async fn bounded_cpu<T: Send + 'static>(
 pub struct RawInspection {
     scope: InspectConfig,
     routines: crate::routines::RoutineCatalog,
+    targets: crate::targets::TargetCatalog,
     roles: Vec<RoleRow>,
     memberships: Vec<MembershipRow>,
     schemas: Vec<SchemaRow>,
@@ -127,6 +128,10 @@ impl RawInspection {
         let routines = crate::routines::RoutineCatalog::read(pool, scope).await?;
         record("routine_targets", started);
         let resolved_scope = routines.resolve_public_scopes(scope);
+
+        let started = Instant::now();
+        let targets = crate::targets::TargetCatalog::read(pool, scope).await?;
+        record("rule_targets", started);
 
         let role_refs: Vec<&str> = scope.managed_roles.iter().map(String::as_str).collect();
         let schema_refs: Vec<&str> = scope.managed_schemas.iter().map(String::as_str).collect();
@@ -234,6 +239,7 @@ impl RawInspection {
         Ok(Self {
             scope: scope.clone(),
             routines,
+            targets,
             roles,
             memberships,
             schemas,
@@ -272,6 +278,9 @@ impl RawInspection {
     fn uncovered_axis(&self, config: &InspectConfig) -> Option<String> {
         if let Some((schema, name)) = self.routines.missing_target(config) {
             return Some(format!("routine {schema}.{name} was not resolved"));
+        }
+        if let Some(axis) = self.targets.uncovered(config) {
+            return Some(axis);
         }
         let roles: BTreeSet<&str> = self
             .scope
@@ -430,6 +439,9 @@ impl RawInspection {
             return Err(InspectError::ScopeNotCovered(axis));
         }
 
+        // Schemas and named relation targets first: every one is reported
+        // together, and a routine in a missing schema surfaces as the schema.
+        self.targets.validate(config)?;
         self.routines.validate(config)?;
         let resolved_config = self.routines.resolve_public_scopes(config);
         let config = &resolved_config;
@@ -874,6 +886,8 @@ mod tests {
     ) -> InspectConfig {
         InspectConfig {
             routine_grants: Vec::new(),
+            target_rules: Vec::new(),
+            declared_schemas: Vec::new(),
             managed_roles: roles.iter().map(|r| r.to_string()).collect(),
             membership_grantors: Vec::new(),
             managed_schemas: schemas.iter().map(|s| s.to_string()).collect(),
@@ -968,6 +982,7 @@ mod tests {
 
         RawInspection {
             routines: crate::routines::RoutineCatalog::default(),
+            targets: crate::targets::TargetCatalog::default(),
             scope,
             roles: vec![role_row("alice"), role_row("bob")],
             memberships: vec![
@@ -1375,6 +1390,7 @@ mod tests {
         // proving the union config contains both members proves coverage.
         let snapshot = RawInspection {
             routines: crate::routines::RoutineCatalog::default(),
+            targets: crate::targets::TargetCatalog::default(),
             scope: union,
             roles: Vec::new(),
             memberships: Vec::new(),

@@ -2927,6 +2927,8 @@ mod tests {
     fn live_config(schema: &str, role: &str) -> crate::InspectConfig {
         crate::InspectConfig {
             routine_grants: Vec::new(),
+            target_rules: Vec::new(),
+            declared_schemas: Vec::new(),
             membership_grantors: Vec::new(),
             managed_roles: vec![role.to_string()],
             managed_schemas: vec![],
@@ -3109,6 +3111,8 @@ mod inherent_tests {
 
             let config = InspectConfig {
                 routine_grants: Vec::new(),
+                target_rules: Vec::new(),
+                declared_schemas: Vec::new(),
                 managed_roles: vec!["inh_owner".to_string()],
                 managed_schemas: vec!["inh_schema".to_string()],
                 privilege_schemas: vec!["inh_schema".to_string()],

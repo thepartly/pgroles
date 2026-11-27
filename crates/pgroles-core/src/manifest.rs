@@ -248,7 +248,20 @@ impl std::fmt::Display for Privilege {
 /// `absent` asserts one ACL edge only. It plans a REVOKE when the privilege is
 /// found live, and it says nothing about access the grantee may still have
 /// through role membership or ownership.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Ensure {
     #[default]

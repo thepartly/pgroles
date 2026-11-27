@@ -20,6 +20,7 @@ mod roles;
 mod routines;
 mod safety;
 mod snapshot;
+mod targets;
 mod version;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -96,6 +97,25 @@ pub enum InspectError {
          pgroles reconciles database ACLs only for the connected database"
     )]
     DatabaseTargetMismatch { target: String, connected: String },
+    /// Rules whose schema or named object does not exist, or whose named
+    /// object exists as a different kind. Lists every one, not just the
+    /// first.
+    #[error("{}", pgroles_core::targets::describe_unresolved(.0))]
+    UnresolvedTargets(Vec<pgroles_core::targets::UnresolvedTarget>),
+}
+
+impl InspectError {
+    /// True when every unresolved target is missing rather than the wrong
+    /// kind: the database lacks something the policy names, as opposed to
+    /// the policy naming something incorrectly.
+    pub fn only_missing_targets(&self) -> bool {
+        match self {
+            InspectError::UnresolvedTargets(targets) => {
+                targets.iter().all(|target| target.reason.is_missing())
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,6 +421,12 @@ pub(crate) struct DefaultPrivScopePattern {
 pub struct InspectConfig {
     /// Routine rules to resolve by catalog identity before planning.
     pub(crate) routine_grants: Vec<pgroles_core::manifest::Grant>,
+    /// Every grant and schema-scoped default-privilege rule, resolved
+    /// against the catalog before planning.
+    pub(crate) target_rules: Vec<targets::TargetRule>,
+    /// Schemas the manifest declares. The plan creates any that are missing,
+    /// so a rule addressing one never fails for want of its schema.
+    pub(crate) declared_schemas: Vec<String>,
     /// The role names that the manifest manages (created by pgroles).
     /// Privileges and memberships are filtered to only include these roles.
     pub managed_roles: Vec<String>,
@@ -559,7 +585,50 @@ impl InspectConfig {
             managed_schemas.insert(schema.name.clone());
         }
 
+        let mut target_rules: BTreeSet<targets::TargetRule> = BTreeSet::new();
+        for grant in &expanded.grants {
+            if grant.object.object_type == ObjectType::Database {
+                continue;
+            }
+            target_rules.insert(targets::TargetRule {
+                target: pgroles_core::targets::TargetRef::Grant {
+                    object_type: grant.object.object_type,
+                    schema: grant.object.schema.clone(),
+                    name: grant.object.name.clone(),
+                },
+                grantee: grant.role.clone(),
+                ensure: grant.ensure,
+            });
+        }
+        for dp in &expanded.default_privileges {
+            let Ok(scope) = dp.resolved_scope() else {
+                continue;
+            };
+            let Some(schema) = scope.schema() else {
+                continue;
+            };
+            let owner = dp.owner.clone().unwrap_or_else(|| "postgres".to_string());
+            for grant in &dp.grant {
+                target_rules.insert(targets::TargetRule {
+                    target: pgroles_core::targets::TargetRef::DefaultPrivileges {
+                        owner: owner.clone(),
+                        schema: schema.to_string(),
+                    },
+                    grantee: grant.role.clone().unwrap_or_default(),
+                    ensure: grant.ensure,
+                });
+            }
+        }
+
         Self {
+            target_rules: target_rules.into_iter().collect(),
+            declared_schemas: expanded
+                .schemas
+                .iter()
+                .map(|schema| schema.name.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
             routine_grants: expanded
                 .grants
                 .iter()
@@ -631,6 +700,12 @@ impl InspectConfig {
                 .into_iter()
                 .filter(|grant| grant.object.schema.as_deref().is_some_and(has_bindings))
                 .collect(),
+            target_rules: base
+                .target_rules
+                .into_iter()
+                .filter(|rule| rule.target.schema().is_none_or(has_bindings))
+                .collect(),
+            declared_schemas: base.declared_schemas,
             managed_roles: scope.roles.iter().cloned().collect(),
             membership_grantors: base.membership_grantors.clone(),
             managed_schemas: scope.schemas.keys().cloned().collect(),
@@ -702,6 +777,8 @@ impl InspectConfig {
         I: IntoIterator<Item = &'a InspectConfig>,
     {
         let mut routine_grants = Vec::new();
+        let mut target_rules: BTreeSet<targets::TargetRule> = BTreeSet::new();
+        let mut declared_schemas: BTreeSet<String> = BTreeSet::new();
         let mut managed_roles: BTreeSet<String> = BTreeSet::new();
         let mut managed_schemas: BTreeSet<String> = BTreeSet::new();
         let mut privilege_schemas: BTreeSet<String> = BTreeSet::new();
@@ -724,6 +801,8 @@ impl InspectConfig {
 
         for config in configs {
             routine_grants.extend(config.routine_grants.iter().cloned());
+            target_rules.extend(config.target_rules.iter().cloned());
+            declared_schemas.extend(config.declared_schemas.iter().cloned());
             managed_roles.extend(config.managed_roles.iter().cloned());
             membership_grantors.extend(config.membership_grantors.iter().cloned());
             managed_schemas.extend(config.managed_schemas.iter().cloned());
@@ -755,6 +834,8 @@ impl InspectConfig {
 
         Self {
             routine_grants,
+            target_rules: target_rules.into_iter().collect(),
+            declared_schemas: declared_schemas.into_iter().collect(),
             managed_roles: managed_roles.into_iter().collect(),
             membership_grantors: membership_grantors.into_iter().collect(),
             managed_schemas: managed_schemas.into_iter().collect(),

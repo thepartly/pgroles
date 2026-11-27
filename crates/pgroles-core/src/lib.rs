@@ -19,4 +19,5 @@ pub mod review_artifact;
 pub mod scram;
 pub mod sql;
 pub mod suggest;
+pub mod targets;
 pub mod visual;
