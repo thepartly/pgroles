@@ -86,7 +86,7 @@ jobs:
           cache-dependency-path: docs/package-lock.json
           registry-url: https://registry.npmjs.org
 
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: dtolnay/rust-toolchain@1.100
 
       - name: Install active toolchain WASM target
         run: rustup target add wasm32-unknown-unknown
