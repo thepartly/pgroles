@@ -11,7 +11,7 @@ categories.workspace = true
 readme = "README.md"
 
 [features]
-azure = ["dep:reqwest", "dep:rustls"]
+azure = ["dep:reqwest", "dep:rustls", "dep:rustls-platform-verifier"]
 
 [dependencies]
 pgroles-core = { workspace = true }
@@ -21,6 +21,7 @@ tracing = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
+rustls-platform-verifier = { workspace = true, optional = true }
 serde = { workspace = true }
 
 [dev-dependencies]

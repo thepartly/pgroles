@@ -437,6 +437,8 @@ impl From<CliReconciliationMode> for ReconciliationMode {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     // Initialise tracing (respects RUST_LOG env var, defaults to info).
     tracing_subscriber::fmt()
         .with_env_filter(

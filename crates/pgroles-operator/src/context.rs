@@ -191,7 +191,6 @@ struct MetadataGcpTokenSource {
 
 impl Default for MetadataGcpTokenSource {
     fn default() -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         Self {
             client: reqwest::Client::builder()
                 .no_proxy()
@@ -1095,6 +1094,7 @@ mod tests {
     }
 
     fn context_with_provider(provider: Arc<dyn ConnectionTokenProvider>) -> OperatorContext {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client =
             kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
                 .unwrap();
