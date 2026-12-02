@@ -50,9 +50,11 @@ impl Drop for Cleanup {
             if let Ok(pool) = PgPool::connect(&database_url()).await {
                 let _ = pool.execute("DROP TABLE IF EXISTS gtr_t").await;
                 for role in ROLES {
-                    let _ = pool.execute(format!("DROP OWNED BY {role}").as_str()).await;
                     let _ = pool
-                        .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                        .execute(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role}")))
+                        .await;
+                    let _ = pool
+                        .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                         .await;
                 }
             }
@@ -104,7 +106,7 @@ async fn apply(pool: &PgPool, changes: &[Change]) {
     let mut tx = conn.begin().await.expect("transaction should begin");
     for change in changes {
         for statement in render_statements(change).unwrap() {
-            tx.execute(statement.as_str())
+            tx.execute(sqlx::AssertSqlSafe(statement.clone()))
                 .await
                 .unwrap_or_else(|error| panic!("failed `{statement}`: {error}"));
         }
@@ -133,7 +135,7 @@ fn grantor_targeted_revokes_converge_for_a_non_superuser_executor() {
         let _ = pool.execute("DROP TABLE IF EXISTS gtr_t").await;
         for role in ROLES {
             let _ = pool
-                .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                 .await;
         }
         // The tangle no plain revoke can clean up:
@@ -239,9 +241,11 @@ impl Drop for SreCleanup {
             if let Ok(pool) = PgPool::connect(&database_url()).await {
                 let _ = pool.execute("DROP TABLE IF EXISTS sre_t").await;
                 for role in SRE_ROLES {
-                    let _ = pool.execute(format!("DROP OWNED BY {role}").as_str()).await;
                     let _ = pool
-                        .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                        .execute(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role}")))
+                        .await;
+                    let _ = pool
+                        .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                         .await;
                 }
             }
@@ -274,7 +278,7 @@ fn grantor_revoke_restores_the_configured_execution_role() {
         let _ = admin_pool.execute("DROP TABLE IF EXISTS sre_t").await;
         for role in SRE_ROLES {
             let _ = admin_pool
-                .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                 .await;
         }
         // sre_exec is the login role; sre_admin is the configured setRole
@@ -336,7 +340,7 @@ fn grantor_revoke_restores_the_configured_execution_role() {
             .expect("connection should acquire");
         let mut tx = conn.begin().await.expect("transaction should begin");
         for statement in pgroles_core::sql::render_statements_with_context(&change, &ctx).unwrap() {
-            sqlx::Executor::execute(&mut *tx, statement.as_str())
+            sqlx::Executor::execute(&mut *tx, sqlx::AssertSqlSafe(statement.clone()))
                 .await
                 .unwrap_or_else(|error| panic!("failed `{statement}`: {error}"));
         }
@@ -378,11 +382,15 @@ impl Drop for DfpCleanup {
             if let Ok(pool) = PgPool::connect(&database_url()).await {
                 for role in DFP_ROLES {
                     let _ = pool
-                        .execute(format!("ALTER DEFAULT PRIVILEGES FOR ROLE {role} REVOKE SELECT ON TABLES FROM dfp_alice").as_str())
+                        .execute(sqlx::AssertSqlSafe(format!(
+                            "ALTER DEFAULT PRIVILEGES FOR ROLE {role} REVOKE SELECT ON TABLES FROM dfp_alice"
+                        )))
                         .await;
-                    let _ = pool.execute(format!("DROP OWNED BY {role}").as_str()).await;
                     let _ = pool
-                        .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                        .execute(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role}")))
+                        .await;
+                    let _ = pool
+                        .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                         .await;
                 }
             }
@@ -448,9 +456,11 @@ fn additions_restore_grantor_authority_within_one_plan() {
             return;
         }
         for role in DFP_ROLES {
-            let _ = pool.execute(format!("DROP OWNED BY {role}").as_str()).await;
             let _ = pool
-                .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                .execute(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role}")))
+                .await;
+            let _ = pool
+                .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                 .await;
         }
         // Current state: the executor inherits dfp_owner only through
@@ -541,9 +551,11 @@ impl Drop for PadCleanup {
                     )
                     .await;
                 for role in PAD_ROLES {
-                    let _ = pool.execute(format!("DROP OWNED BY {role}").as_str()).await;
                     let _ = pool
-                        .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                        .execute(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role}")))
+                        .await;
+                    let _ = pool
+                        .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                         .await;
                 }
             }
@@ -601,9 +613,11 @@ fn pure_addition_acquires_defaults_owner_authority() {
             return;
         }
         for role in PAD_ROLES {
-            let _ = pool.execute(format!("DROP OWNED BY {role}").as_str()).await;
             let _ = pool
-                .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                .execute(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role}")))
+                .await;
+            let _ = pool
+                .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                 .await;
         }
         pool.execute(

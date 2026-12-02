@@ -191,6 +191,7 @@ struct MetadataGcpTokenSource {
 
 impl Default for MetadataGcpTokenSource {
     fn default() -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         Self {
             client: reqwest::Client::builder()
                 .no_proxy()
@@ -839,7 +840,7 @@ impl OperatorContext {
                 Box::pin(async move {
                     if let Some(role) = set_role {
                         let stmt = build_set_role_stmt(&role);
-                        sqlx::Executor::execute(&mut *conn, stmt.as_str())
+                        sqlx::Executor::execute(&mut *conn, sqlx::AssertSqlSafe(stmt))
                             .await
                             .map_err(|err| wrap_set_role_failure(&role, err))?;
                     }

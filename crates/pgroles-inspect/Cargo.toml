@@ -6,13 +6,12 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
 
 [features]
-azure = ["dep:reqwest"]
+azure = ["dep:reqwest", "dep:rustls"]
 
 [dependencies]
 pgroles-core = { workspace = true }
@@ -21,6 +20,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
 serde = { workspace = true }
 
 [dev-dependencies]

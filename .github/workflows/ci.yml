@@ -148,7 +148,7 @@ jobs:
       # repository, so a newly published advisory must not stop the drift and
       # skill checks above from reporting on the change under review.
       - name: Install cargo-deny
-        run: cargo install cargo-deny@0.19.0 --locked
+        run: cargo install cargo-deny@0.22.2 --locked
 
       - name: Check dependencies
         run: cargo deny check
@@ -201,7 +201,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
 

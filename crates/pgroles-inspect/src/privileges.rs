@@ -2902,7 +2902,7 @@ mod tests {
             let pool = PgPool::connect(&database_url())
                 .await
                 .expect("failed to connect to live test database");
-            pool.execute(sql)
+            pool.execute(sqlx::AssertSqlSafe(sql.to_owned()))
                 .await
                 .expect("failed to execute setup SQL");
         });
@@ -3091,7 +3091,9 @@ mod inherent_tests {
     }
 
     async fn exec(pool: &PgPool, sql: &str) {
-        pool.execute(sql).await.unwrap();
+        pool.execute(sqlx::AssertSqlSafe(sql.to_owned()))
+            .await
+            .unwrap();
     }
 
     #[test]

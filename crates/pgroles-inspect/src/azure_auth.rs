@@ -135,6 +135,7 @@ pub struct AzureTokenSource {
 
 impl AzureTokenSource {
     pub fn new(config: WorkloadIdentityConfig) -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut endpoint = config.authority.clone();
         endpoint.set_path(&format!("/{}/oauth2/v2.0/token", config.tenant_id));
         Self {
@@ -237,6 +238,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_projected_token_is_non_transient() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let token_file = std::env::temp_dir().join(format!(
             "pgroles-azure-missing-{}/token",
             std::process::id()

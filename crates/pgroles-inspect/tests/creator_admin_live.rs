@@ -63,7 +63,7 @@ memberships:
         assert!(issues.is_empty(), "inherit {inherit}: {issues:?}");
         let mut tx = pool.begin().await.unwrap();
         for statement in render_batch_with_context(&changes, &SqlContext::default()).unwrap() {
-            tx.execute(statement.sql.as_str())
+            tx.execute(sqlx::AssertSqlSafe(statement.sql.clone()))
                 .await
                 .unwrap_or_else(|error| panic!("inherit {inherit}: {}: {error}", statement.sql));
         }
@@ -120,7 +120,7 @@ async fn membership_declared_after_creation_lets_the_executor_create_schemas() {
                     .await
                     .unwrap();
             if exists {
-                root.execute(format!("DROP OWNED BY {role}").as_str())
+                root.execute(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role}")))
                     .await
                     .unwrap();
             }
@@ -131,9 +131,11 @@ async fn membership_declared_after_creation_lets_the_executor_create_schemas() {
         )
         .await
         .unwrap();
-        root.execute(format!("GRANT CREATE ON DATABASE {database} TO cl_executor").as_str())
-            .await
-            .unwrap();
+        root.execute(sqlx::AssertSqlSafe(format!(
+            "GRANT CREATE ON DATABASE {database} TO cl_executor"
+        )))
+        .await
+        .unwrap();
         let options = PgConnectOptions::from_str(&url)
             .unwrap()
             .username("cl_executor")
@@ -183,7 +185,7 @@ memberships:
         assert!(issues.is_empty(), "{case}: {issues:?}");
         let mut tx = pool.begin().await.unwrap();
         for statement in render_batch_with_context(&changes, &SqlContext::default()).unwrap() {
-            tx.execute(statement.sql.as_str())
+            tx.execute(sqlx::AssertSqlSafe(statement.sql.clone()))
                 .await
                 .unwrap_or_else(|error| panic!("{case}: {}: {error}", statement.sql));
         }

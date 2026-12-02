@@ -86,7 +86,7 @@ jobs:
           cache-dependency-path: docs/package-lock.json
           registry-url: https://registry.npmjs.org
 
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Install active toolchain WASM target
         run: rustup target add wasm32-unknown-unknown
@@ -101,7 +101,7 @@ jobs:
         working-directory: ${{ github.workspace }}
 
       - name: Install wasm-pack
-        run: cargo install wasm-pack --version 0.13.1 --locked
+        run: cargo install wasm-pack --version 0.15.1 --locked
         working-directory: ${{ github.workspace }}
 
       - name: Build browser analyzer

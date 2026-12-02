@@ -39,7 +39,10 @@ impl Drop for Cleanup {
                     .execute("DROP TABLE IF EXISTS public.mop_option_table")
                     .await;
                 let _ = pool
-                    .execute(format!("DROP ROLE IF EXISTS {}", ROLES.join(",")).as_str())
+                    .execute(sqlx::AssertSqlSafe(format!(
+                        "DROP ROLE IF EXISTS {}",
+                        ROLES.join(",")
+                    )))
                     .await;
                 pool.close().await;
             }
@@ -50,17 +53,22 @@ async fn reset(root: &PgPool) {
     root.execute("DROP TABLE IF EXISTS public.mop_option_table")
         .await
         .unwrap();
-    root.execute(format!("DROP ROLE IF EXISTS {}", ROLES.join(",")).as_str())
-        .await
-        .unwrap();
+    root.execute(sqlx::AssertSqlSafe(format!(
+        "DROP ROLE IF EXISTS {}",
+        ROLES.join(",")
+    )))
+    .await
+    .unwrap();
     for role in ROLES {
-        root.execute(format!("CREATE ROLE {role}").as_str())
+        root.execute(sqlx::AssertSqlSafe(format!("CREATE ROLE {role}")))
             .await
             .unwrap();
     }
-    root.execute(format!("ALTER ROLE mop_exec LOGIN PASSWORD '{PASSWORD}'").as_str())
-        .await
-        .unwrap();
+    root.execute(sqlx::AssertSqlSafe(format!(
+        "ALTER ROLE mop_exec LOGIN PASSWORD '{PASSWORD}'"
+    )))
+    .await
+    .unwrap();
     root.execute("CREATE TABLE public.mop_option_table(id integer); GRANT SELECT ON public.mop_option_table TO mop_role").await.unwrap();
 }
 async fn ordinary_executor() -> PgPool {
@@ -110,7 +118,7 @@ async fn apply(pool: &PgPool, changes: &[Change]) -> Result<(), sqlx::Error> {
     let statements = render_batch_with_context(changes, &SqlContext::default()).unwrap();
     let mut tx = pool.begin().await?;
     for statement in statements {
-        tx.execute(statement.sql.as_str()).await?;
+        tx.execute(sqlx::AssertSqlSafe(statement.sql)).await?;
     }
     tx.commit().await
 }
@@ -147,9 +155,9 @@ fn ordinary_executor_option_changes_preserve_attribution_and_fail_closed() {
                 for (inherit, admin) in [(true, false), (false, true), (true, true)] {
                     reset(&root).await;
                     root.execute("GRANT mop_role TO mop_alloydbadmin, mop_exec WITH ADMIN TRUE, INHERIT FALSE, SET FALSE").await.unwrap();
-                    root.execute(format!("GRANT mop_role TO mop_member WITH INHERIT FALSE, ADMIN FALSE, SET {} GRANTED BY mop_alloydbadmin",if foreign_set {"TRUE"} else {"FALSE"}).as_str()).await.unwrap();
+                    root.execute(sqlx::AssertSqlSafe(format!("GRANT mop_role TO mop_member WITH INHERIT FALSE, ADMIN FALSE, SET {} GRANTED BY mop_alloydbadmin",if foreign_set {"TRUE"} else {"FALSE"}))).await.unwrap();
                     if let Some(set) = own_set {
-                        root.execute(format!("GRANT mop_role TO mop_member WITH INHERIT FALSE, ADMIN FALSE, SET {} GRANTED BY mop_exec",if set {"TRUE"} else {"FALSE"}).as_str()).await.unwrap();
+                        root.execute(sqlx::AssertSqlSafe(format!("GRANT mop_role TO mop_member WITH INHERIT FALSE, ADMIN FALSE, SET {} GRANTED BY mop_exec",if set {"TRUE"} else {"FALSE"}))).await.unwrap();
                     }
                     let executor = ordinary_executor().await;
                     let before = current(&executor).await;

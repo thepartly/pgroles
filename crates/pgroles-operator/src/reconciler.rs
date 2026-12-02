@@ -3739,7 +3739,7 @@ async fn detect_policy_conflict(
         identity,
         resolved_target,
         ownership,
-        policies.into_iter(),
+        policies,
     ))
 }
 
@@ -5803,6 +5803,7 @@ mod tests {
 
     #[tokio::test]
     async fn retry_classifies_gcp_auth_http_error_as_transient() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let source = reqwest::Client::new()
             .get("http://")
             .send()
@@ -6863,15 +6864,21 @@ mod tests {
         // Keep cleanup outside the assertion future so panic unwinding also
         // releases sessions and removes only this fixture's unique objects.
         let result = AssertUnwindSafe(async {
-            pool.execute(format!("CREATE ROLE {role} LOGIN PASSWORD 'fixture-password'").as_str())
-                .await
-                .unwrap();
-            pool.execute(format!("CREATE SCHEMA {space} AUTHORIZATION {role}").as_str())
-                .await
-                .unwrap();
-            pool.execute(format!("CREATE DATABASE {other_database}").as_str())
-                .await
-                .unwrap();
+            pool.execute(sqlx::AssertSqlSafe(format!(
+                "CREATE ROLE {role} LOGIN PASSWORD 'fixture-password'"
+            )))
+            .await
+            .unwrap();
+            pool.execute(sqlx::AssertSqlSafe(format!(
+                "CREATE SCHEMA {space} AUTHORIZATION {role}"
+            )))
+            .await
+            .unwrap();
+            pool.execute(sqlx::AssertSqlSafe(format!(
+                "CREATE DATABASE {other_database}"
+            )))
+            .await
+            .unwrap();
             let other_pool = PgPoolOptions::new()
                 .max_connections(1)
                 .connect_with(options.clone().database(&other_database))
@@ -6883,7 +6890,9 @@ mod tests {
             .await
             .unwrap();
             session
-                .execute(format!("CREATE TABLE {space}.records (id int)").as_str())
+                .execute(sqlx::AssertSqlSafe(format!(
+                    "CREATE TABLE {space}.records (id int)"
+                )))
                 .await
                 .unwrap();
             let changes = vec![Change::DropRole { name: role.clone() }];
@@ -6972,7 +6981,7 @@ mod tests {
             format!("DROP SCHEMA IF EXISTS {space} CASCADE"),
             format!("DROP ROLE IF EXISTS {role}"),
         ] {
-            if let Err(error) = pool.execute(statement.as_str()).await {
+            if let Err(error) = pool.execute(sqlx::AssertSqlSafe(statement)).await {
                 cleanup_errors.push(error.to_string());
             }
         }

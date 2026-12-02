@@ -39,7 +39,7 @@ async fn apply_until_converged(
         assert!(issues.is_empty(), "round {round}: {issues:?}");
         let mut tx = pool.begin().await.unwrap();
         for statement in render_batch_with_context(&changes, &SqlContext::default()).unwrap() {
-            tx.execute(statement.sql.as_str())
+            tx.execute(sqlx::AssertSqlSafe(statement.sql.clone()))
                 .await
                 .unwrap_or_else(|error| panic!("{}: {error}", statement.sql));
         }
@@ -110,9 +110,12 @@ default_privileges:
                 .await
                 .unwrap();
         if exists {
-            root.execute(format!("DROP OWNED BY {}", quote_ident(role)).as_str())
-                .await
-                .unwrap();
+            root.execute(sqlx::AssertSqlSafe(format!(
+                "DROP OWNED BY {}",
+                quote_ident(role)
+            )))
+            .await
+            .unwrap();
         }
     }
     root.execute(
@@ -121,13 +124,10 @@ default_privileges:
     )
     .await
     .unwrap();
-    root.execute(
-        format!(
-            "GRANT CREATE ON DATABASE {} TO sbo_executor",
-            quote_ident(&database)
-        )
-        .as_str(),
-    )
+    root.execute(sqlx::AssertSqlSafe(format!(
+        "GRANT CREATE ON DATABASE {} TO sbo_executor",
+        quote_ident(&database)
+    )))
     .await
     .unwrap();
     let options = PgConnectOptions::from_str(&url)
@@ -156,9 +156,12 @@ default_privileges:
         .await
         .unwrap();
     for role in ["sbo_owner", "sbo_defaults_owner", "sbo_executor"] {
-        root.execute(format!("DROP OWNED BY {}", quote_ident(role)).as_str())
-            .await
-            .unwrap();
+        root.execute(sqlx::AssertSqlSafe(format!(
+            "DROP OWNED BY {}",
+            quote_ident(role)
+        )))
+        .await
+        .unwrap();
     }
     root.execute("DROP ROLE sbo_owner, sbo_defaults_owner, sbo_executor")
         .await
@@ -328,13 +331,10 @@ async fn preflight_agrees_with_postgres_for_self_grants_and_pg_prefixed_owners()
     )
     .await
     .unwrap();
-    root.execute(
-        format!(
-            "GRANT CREATE ON DATABASE {} TO sbs_executor",
-            quote_ident(&database)
-        )
-        .as_str(),
-    )
+    root.execute(sqlx::AssertSqlSafe(format!(
+        "GRANT CREATE ON DATABASE {} TO sbs_executor",
+        quote_ident(&database)
+    )))
     .await
     .unwrap();
     let current = RoleGraph::default();
@@ -452,7 +452,11 @@ async fn preflight_agrees_with_postgres_for_self_grants_and_pg_prefixed_owners()
         let mut tx = pool.begin().await.unwrap();
         let mut failed = false;
         for statement in render_batch_with_context(&changes, &SqlContext::default()).unwrap() {
-            if tx.execute(statement.sql.as_str()).await.is_err() {
+            if tx
+                .execute(sqlx::AssertSqlSafe(statement.sql))
+                .await
+                .is_err()
+            {
                 failed = true;
                 break;
             }
@@ -491,9 +495,12 @@ async fn new_membership_in_existing_owner_precedes_its_schema_and_defaults() {
                 .await
                 .unwrap();
         if exists {
-            root.execute(format!("DROP OWNED BY {}", quote_ident(role)).as_str())
-                .await
-                .unwrap();
+            root.execute(sqlx::AssertSqlSafe(format!(
+                "DROP OWNED BY {}",
+                quote_ident(role)
+            )))
+            .await
+            .unwrap();
         }
     }
     // The owner already exists and the executor has no membership in it. The
@@ -508,13 +515,10 @@ async fn new_membership_in_existing_owner_precedes_its_schema_and_defaults() {
     )
     .await
     .unwrap();
-    root.execute(
-        format!(
-            "GRANT CREATE ON DATABASE {} TO sbe_executor",
-            quote_ident(&database)
-        )
-        .as_str(),
-    )
+    root.execute(sqlx::AssertSqlSafe(format!(
+        "GRANT CREATE ON DATABASE {} TO sbe_executor",
+        quote_ident(&database)
+    )))
     .await
     .unwrap();
     let policy = pgroles_core::authoring::prepare_policy(
@@ -568,9 +572,12 @@ default_privileges:
         .await
         .unwrap();
     for role in ["sbe_owner", "sbe_executor"] {
-        root.execute(format!("DROP OWNED BY {}", quote_ident(role)).as_str())
-            .await
-            .unwrap();
+        root.execute(sqlx::AssertSqlSafe(format!(
+            "DROP OWNED BY {}",
+            quote_ident(role)
+        )))
+        .await
+        .unwrap();
     }
     root.execute("DROP ROLE sbe_owner, sbe_admins, sbe_executor")
         .await

@@ -1481,7 +1481,7 @@ mod live_db {
             let pool = PgPool::connect(&database_url())
                 .await
                 .expect("failed to connect to live test database");
-            pool.execute(sql)
+            pool.execute(sqlx::AssertSqlSafe(sql.to_owned()))
                 .await
                 .expect("failed to execute setup SQL");
         });
