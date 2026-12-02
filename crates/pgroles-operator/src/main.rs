@@ -112,6 +112,8 @@ fn policy_trigger_hash(policy: &PostgresPolicy) -> Option<u64> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     // Initialize structured stdout logs and, when configured, export the same
     // events through OTLP. Lifecycle audit events therefore survive outside
     // the cluster without making Kubernetes objects the system of record.

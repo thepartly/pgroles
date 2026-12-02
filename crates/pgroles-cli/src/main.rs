@@ -437,6 +437,8 @@ impl From<CliReconciliationMode> for ReconciliationMode {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     // Initialise tracing (respects RUST_LOG env var, defaults to info).
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -2475,7 +2477,7 @@ async fn execute_changes(
 
     for statement in pgroles_core::sql::render_batch_with_context(changes, sql_ctx)? {
         info!(sql = %statement.redacted_sql, "executing");
-        if let Err(error) = sqlx::query(&statement.sql)
+        if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(statement.sql.clone()))
             .execute(transaction.as_mut())
             .await
         {

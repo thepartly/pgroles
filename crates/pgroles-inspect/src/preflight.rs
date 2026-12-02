@@ -546,13 +546,14 @@ pub async fn preflight_authority_issues(
         // membership suffices for SET ROLE. 'USAGE' is "has the privileges
         // of", which is what GRANTED BY requires. Superusers pass both.
         let set_mode = if server_major >= 16 { "SET" } else { "MEMBER" };
-        let rows: Vec<(String, bool, bool)> = sqlx::query_as(&format!(
+        let rows: Vec<(String, bool, bool)> = sqlx::query_as(
             "SELECT r.rolname::text, \
                     pg_has_role(current_user, r.oid, 'USAGE'), \
-                    pg_has_role(current_user, r.oid, '{set_mode}') \
-             FROM pg_roles r WHERE r.rolname = ANY($1)"
-        ))
+                    pg_has_role(current_user, r.oid, $2) \
+             FROM pg_roles r WHERE r.rolname = ANY($1)",
+        )
         .bind(&all)
+        .bind(set_mode)
         .fetch_all(pool)
         .await?;
         let usage: BTreeSet<&str> = rows

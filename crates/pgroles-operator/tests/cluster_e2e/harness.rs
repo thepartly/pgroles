@@ -120,21 +120,21 @@ impl Scenario {
     /// Run SQL as the superuser. Every role and schema it creates must be
     /// named in `owns_roles`/`owns_schemas` so cleanup removes it.
     pub async fn sql(&self, statements: &str) {
-        sqlx::raw_sql(statements)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(statements.to_owned()))
             .execute(&self.db)
             .await
             .unwrap_or_else(|error| panic!("SQL failed: {error}\n{statements}"));
     }
 
     pub async fn query_bool(&self, query: &str) -> bool {
-        sqlx::query_scalar(query)
+        sqlx::query_scalar(sqlx::AssertSqlSafe(query.to_owned()))
             .fetch_one(&self.db)
             .await
             .unwrap_or_else(|error| panic!("query failed: {error}\n{query}"))
     }
 
     pub async fn query_text(&self, query: &str) -> String {
-        sqlx::query_scalar(query)
+        sqlx::query_scalar(sqlx::AssertSqlSafe(query.to_owned()))
             .fetch_one(&self.db)
             .await
             .unwrap_or_else(|error| panic!("query failed: {error}\n{query}"))
@@ -505,16 +505,18 @@ impl Scenario {
         }
         let schemas = self.schemas.lock().unwrap().clone();
         for schema in schemas {
-            let _ = sqlx::raw_sql(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
-                .execute(&self.db)
-                .await;
+            let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"
+            )))
+            .execute(&self.db)
+            .await;
         }
         let roles = self.roles.lock().unwrap().clone();
         for role in roles {
-            let _ = sqlx::raw_sql(&format!(
+            let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                 "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN \
                  EXECUTE 'DROP OWNED BY \"{role}\"'; EXECUTE 'DROP ROLE \"{role}\"'; END IF; END $$"
-            ))
+            )))
             .execute(&self.db)
             .await;
         }

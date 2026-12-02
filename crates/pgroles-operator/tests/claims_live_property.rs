@@ -426,7 +426,7 @@ async fn plan(pool: &PgPool, policy: &Policy) -> Result<(Vec<Change>, String), S
 
 async fn execute(pool: &PgPool, sql: &str) -> Result<(), String> {
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-    sqlx::raw_sql(sql)
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
@@ -611,14 +611,16 @@ async fn with_universe<T>(
     body: impl std::future::Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
     for statement in universe.cleanup_sql().iter().chain(&universe.setup_sql()) {
-        sqlx::raw_sql(statement)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(statement.clone()))
             .execute(pool)
             .await
             .map_err(|e| format!("setup `{statement}`: {e}"))?;
     }
     let result = body.await;
     for statement in universe.cleanup_sql() {
-        let _ = sqlx::raw_sql(&statement).execute(pool).await;
+        let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+            .execute(pool)
+            .await;
     }
     result
 }
@@ -784,7 +786,7 @@ async fn peer_database(pool: &PgPool) -> Result<PgPool, String> {
             .await
             .map_err(|e| e.to_string())?;
     if !exists {
-        sqlx::raw_sql(&format!("CREATE DATABASE \"{peer}\""))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{peer}\"")))
             .execute(pool)
             .await
             .map_err(|e| e.to_string())?;
@@ -805,10 +807,14 @@ async fn with_universe_on_two<T>(
 ) -> Result<T, String> {
     let cleanup = async {
         for statement in universe.object_cleanup_sql() {
-            let _ = sqlx::raw_sql(&statement).execute(pool_b).await;
+            let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+                .execute(pool_b)
+                .await;
         }
         for statement in universe.cleanup_sql() {
-            let _ = sqlx::raw_sql(&statement).execute(pool_a).await;
+            let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+                .execute(pool_a)
+                .await;
         }
     };
     cleanup.await;
@@ -824,17 +830,21 @@ async fn with_universe_on_two<T>(
                 .map(|statement| (pool_b, statement)),
         );
     for (pool, statement) in setup {
-        sqlx::raw_sql(&statement)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(statement.clone()))
             .execute(pool)
             .await
             .map_err(|e| format!("setup `{statement}`: {e}"))?;
     }
     let result = body.await;
     for statement in universe.object_cleanup_sql() {
-        let _ = sqlx::raw_sql(&statement).execute(pool_b).await;
+        let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+            .execute(pool_b)
+            .await;
     }
     for statement in universe.cleanup_sql() {
-        let _ = sqlx::raw_sql(&statement).execute(pool_a).await;
+        let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+            .execute(pool_a)
+            .await;
     }
     result
 }

@@ -133,6 +133,26 @@ pub struct AzureTokenSource {
     client: reqwest::Client,
 }
 
+fn build_http_client() -> reqwest::Client {
+    use rustls_platform_verifier::BuilderVerifierExt;
+
+    // Build an explicit ring-backed rustls ClientConfig instead of installing a
+    // process-global CryptoProvider from a library constructor.
+    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("ring supports default TLS protocol versions")
+    .with_platform_verifier()
+    .expect("platform TLS verifier should initialize")
+    .with_no_client_auth();
+
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .build()
+        .expect("Azure auth HTTP client should build")
+}
+
 impl AzureTokenSource {
     pub fn new(config: WorkloadIdentityConfig) -> Self {
         let mut endpoint = config.authority.clone();
@@ -140,7 +160,7 @@ impl AzureTokenSource {
         Self {
             config,
             endpoint,
-            client: reqwest::Client::new(),
+            client: build_http_client(),
         }
     }
 
@@ -242,7 +262,7 @@ mod tests {
             std::process::id()
         ));
         let error = fetch_token(
-            &reqwest::Client::new(),
+            &build_http_client(),
             "http://unused",
             "client-id",
             &token_file,

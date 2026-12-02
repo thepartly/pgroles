@@ -839,7 +839,7 @@ impl OperatorContext {
                 Box::pin(async move {
                     if let Some(role) = set_role {
                         let stmt = build_set_role_stmt(&role);
-                        sqlx::Executor::execute(&mut *conn, stmt.as_str())
+                        sqlx::Executor::execute(&mut *conn, sqlx::AssertSqlSafe(stmt))
                             .await
                             .map_err(|err| wrap_set_role_failure(&role, err))?;
                     }
@@ -1094,6 +1094,7 @@ mod tests {
     }
 
     fn context_with_provider(provider: Arc<dyn ConnectionTokenProvider>) -> OperatorContext {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client =
             kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
                 .unwrap();
