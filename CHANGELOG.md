@@ -7,23 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-02
+
+### Highlights
+
+- **Conflict detection follows the database a policy reaches.** The operator compares policies by the database and server their connections actually reach, as the server reports them, across every namespace it watches. Policies conflict only where one can undo the other's work, so granting to a role, or naming a schema in a grant, no longer claims it. (#263, #265)
+- **Executor memberships converge in one apply on PostgreSQL 16+.** pgroles grants a declared executor membership before the schemas, grants and default privileges that depend on it, and without the `ADMIN` option that `CREATE ROLE` already gave the creator. The authority preflight reports schema ownership changes the executor cannot make before the apply starts, so they no longer fail partway through. (#268, #270, #272)
+- **Dependency and security refresh.** kube 5.2, k8s-openapi 0.29, sqlx 0.9, reqwest 0.13, OpenTelemetry 0.33 and Rust 1.100, resolving `RUSTSEC-2026-0600` and `RUSTSEC-2026-0592`. (#274)
+
+### Upgrade notes
+
+- **Apply the 0.16 CRDs before upgrading the controller.** `PostgresPolicy` adds `status.resolved_database_target`. Until the CRDs are updated, the API server prunes the field and conflict detection falls back to comparing connections, as in 0.15. Chart values are unchanged. See [Upgrading the operator](https://thepartly.github.io/pgroles/docs/operator-upgrades/). (#263)
+- **Some policies newly report `ConflictingPolicy`.** Policies that reach one database or server through different Secrets or namespaces are now compared. If several policies declare one role, keep the full declaration in the policy that creates it and set `external: true` in the others. `status.owned_roles` now lists only the roles a policy manages. (#263, #265)
+- **`inherit: false` executor memberships need `inherit: true` where the policy sets default privileges for that role.** The declared grant now runs first and replaces the inheriting edge `createrole_self_grant` gave the executor. (#268)
+- **Azure workload identity trusts the OS certificate store.** Published images already ship a CA bundle. A CLI binary run on a host or container without `/etc/ssl/certs` needs a CA bundle installed to reach Microsoft Entra. (#274)
+- **Building from source needs Rust 1.95 or newer.** (#274)
+
+### Security
+
+- Upgraded `kube` (`5.2.0`), `k8s-openapi` (`0.29.0`), `sqlx` (`0.9.1`), `reqwest` (`0.13.5`), `opentelemetry` (`0.33.1`), and transitive Rust/docs dependencies, resolving `RUSTSEC-2026-0600` (`kube-client`) and `RUSTSEC-2026-0592` (`url`). (#274)
+
 ### Changed
 
-- Policy conflict detection separates the roles a policy manages from the roles it only grants to. Granting to a role, naming a schema in a grant, or adding a role as a member no longer claims it. Two policies conflict where one can undo the other's work, judged by what each inspects: an `adopt` or `authoritative` policy revokes a declared role's privileges only in the schemas it names, and removes members only from roles it creates or lists `exclusive`. The `ConflictingPolicy` message says which rule applied. `status.owned_roles` now lists only the roles a policy manages.
-- Policies in `observe` mode and suspended policies no longer block other policies, since they cannot execute. They still report their own conflicts.
+- Policy conflict detection separates the roles a policy manages from the roles it only grants to. Granting to a role, naming a schema in a grant, or adding a role as a member no longer claims it. Two policies conflict where one can undo the other's work, judged by what each inspects: an `adopt` or `authoritative` policy revokes a declared role's privileges only in the schemas it names, and removes members only from roles it creates or lists `exclusive`. The `ConflictingPolicy` message says which rule applied. `status.owned_roles` now lists only the roles a policy manages. (#265)
+- Policies in `observe` mode and suspended policies no longer block other policies, since they cannot execute. They still report their own conflicts. (#265)
 - Azure Entra Workload Identity HTTPS token exchange now verifies certificates against the host OS trust store (via `reqwest 0.13` / `rustls-platform-verifier`) instead of bundled Mozilla roots. Published `chainguard/static` images already ship a CA bundle, and corporate or custom system CAs are now trusted; minimal hosts or `scratch` containers without `/etc/ssl/certs` need a CA bundle installed when using Azure workload identity. (#274)
 - Building from source now requires Rust 1.95 or newer (required by `kube` 5.2). (#274)
 
 ### Fixed
 
-- Upgraded `kube` (`5.2.0`), `k8s-openapi` (`0.29.0`), `sqlx` (`0.9.1`), `reqwest` (`0.13.5`), `opentelemetry` (`0.33.1`), and transitive Rust/docs dependencies, resolving `RUSTSEC-2026-0600` (`kube-client`) and `RUSTSEC-2026-0592` (`url`). (#274)
-
 - A policy that creates a role and gives the executor `admin: true` membership in it no longer fails on PostgreSQL 16+ with "ADMIN option cannot be granted back to your own grantor". `CREATE ROLE` already gives a non-superuser creator ADMIN on the new role, so pgroles now grants the executor's membership without ADMIN. (#270)
 - The operator now detects ownership conflicts between policies that reach the same database through different Secrets or from different namespaces. Policies are compared across every namespace the operator watches. Each policy records the database its connection reached, as reported by the server, in `status.resolved_database_target`, and policies compare those records. Previously only policies sharing a namespace and Secret were compared, so overlapping policies elsewhere could revoke each other's grants on every reconcile. Roles and memberships are server-wide, so policies on different databases of one server are compared too, on the rules about roles, memberships and retirement. **Upgrade note:** such policies now report `ConflictingPolicy` when they can undo each other's work, for example when both manage the same role, one removes members another adds, one grants what the other declares `ensure: absent` on the same database, or an `adopt` or `authoritative` policy can revoke privileges another grants in a schema both name. Policies that only grant to the same role in different schemas do not conflict. If several policies declare one role, keep the full declaration in the policy that creates it and set `external: true` in the others. Apply the updated CRDs: until then the API server prunes the new status field and detection falls back to comparing connections, as before.
-- The bundle examples in the bundle composition guide and manifest reference failed composition: a shared `default_owner` made the bindings-only fragment claim schema ownership. The examples now set `owner` explicitly in the owning fragment, the reference explains the rule, and a test composes every bundle in the docs.
+- The bundle examples in the bundle composition guide and manifest reference failed composition: a shared `default_owner` made the bindings-only fragment claim schema ownership. The examples now set `owner` explicitly in the owning fragment, the reference explains the rule, and a test composes every bundle in the docs. (#263)
 - A policy that declares the executor's membership in a role no longer fails when the same apply creates a schema owned by that role, transfers a schema to it, or sets its default privileges. pgroles now grants a membership that has no existing edge right after creating and altering roles, before schemas, grants and default privileges, whatever the membership's options and whether the plan creates the role or it already exists. PostgreSQL 16+ gives the creating role only `ADMIN` unless its session sets `createrole_self_grant`, so the declared membership used to arrive too late. Option changes and removals keep their place in the plan. **Upgrade note:** Policies that declare the executor's membership in a role they create as `inherit: false`, and set default privileges for that role, now need `inherit: true`: the declared grant now runs first and replaces the inheriting edge `createrole_self_grant` gave the executor. (#268)
 - The authority preflight reports schema ownership changes that used to fail partway through an apply. `SchemaOwnerSet` means the executor cannot `SET ROLE` to the schema's new owner at the point where the plan creates or transfers the schema ("must be able to SET ROLE"). `SchemaCurrentOwner` means the executor does not inherit the privileges of the schema's current owner when the plan transfers it ("must be owner of schema"). `CREATE` on the database is not checked. The preflight also reports `DefaultPrivilegeOwner` when a declared `inherit: false` membership replaces the inheriting access that `createrole_self_grant` gave the executor before a default-privilege change for that owner. (#268)
 - An executor that created a role in an earlier apply can now create schemas for it once the policy declares its membership. On PostgreSQL 16+, `CREATE ROLE` leaves a non-superuser executor an ADMIN-only edge, and pgroles used to plan the declared membership as an option increase with `SET FALSE`, so `CREATE SCHEMA ... AUTHORIZATION` stayed blocked by `SchemaOwnerSet` on every reconcile. When that edge is the executor's only edge into the role and the declaration differs from it, the membership is now granted as a new one, with PostgreSQL's default SET and without ADMIN, before the statements that use it. (#272)
+
+### For library users
+
+- `pgroles-inspect` is built on sqlx 0.9, so callers that pass a `PgPool` to `inspect()` or the preflight functions must use sqlx 0.9 too. With the `azure` feature it builds its HTTP client with an explicit ring-backed rustls configuration and installs no process-wide crypto provider. (#274)
+- `pgroles_inspect::detect_server_endpoint` returns a `ServerEndpoint` with the database, address and port the server reports for the connection. (#263)
+- `pgroles_core::manifest::validate_ensure_conflicts` is public, so two policies on one database can be checked against each other with the rules one policy is checked against. (#265)
+- `pgroles_core::membership_options::omit_creator_admin_grants` drops the `ADMIN` option from executor membership grants that PostgreSQL 16+ already gave the creator, and `RoleGraph::holds_only_creator_admin` reports whether a member's only edge into a role is that creation edge. (#270, #272)
 
 ## [0.15.0] - 2026-10-19
 
