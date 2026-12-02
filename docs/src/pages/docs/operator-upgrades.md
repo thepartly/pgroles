@@ -11,10 +11,10 @@ Read the target release's upgrade notes. Save your current chart version, values
 and policy manifests in your deployment repository. Keep database recovery
 procedures separate: rolling back a controller does not reverse committed SQL.
 
-Set the exact release you reviewed, for example `VERSION=0.15.0`. Render and review its resources using your existing values:
+Set the exact release you reviewed, for example `VERSION=0.16.0`. Render and review its resources using your existing values:
 
 ```bash
-VERSION=0.15.0
+VERSION=0.16.0
 helm template pgroles-operator oci://ghcr.io/thepartly/charts/pgroles-operator \
   --version "$VERSION" --namespace pgroles-system --include-crds \
   --values values.yaml > operator-rendered.yaml
@@ -44,6 +44,13 @@ kubectl apply --server-side -f operator-crds.yaml
 helm upgrade pgroles-operator oci://ghcr.io/thepartly/charts/pgroles-operator \
   --version "$VERSION" --namespace pgroles-system --values values.yaml --wait
 ```
+
+## Moving from 0.15 to 0.16
+
+- The `PostgresPolicy` CRD adds the `status.resolved_database_target` status field. Apply the version-matched CRDs before the controller; until then the API server prunes the field and conflict detection compares connections, as in 0.15. Chart values are unchanged.
+- Policies are compared by the database and server their connections reach, across every watched namespace, so policies that reach one database through different Secrets or namespaces can now report `ConflictingPolicy`. If several policies declare one role, keep the full declaration in the policy that creates it and set `external: true` in the others. `status.owned_roles` lists only the roles a policy manages, and `observe`-mode or suspended policies no longer block others.
+- On PostgreSQL 16+, a declared executor membership is granted before the schemas, grants and default privileges that use it. A policy that declares that membership as `inherit: false` and sets default privileges for the role needs `inherit: true`.
+- The Azure workload identity token exchange trusts the operating system's certificate store. The published images include a CA bundle; a CLI binary on a host without one needs a CA bundle installed.
 
 ## Moving from 0.14 to 0.15
 

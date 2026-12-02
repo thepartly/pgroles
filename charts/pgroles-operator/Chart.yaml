@@ -5,8 +5,8 @@ description: >-
   Define roles, memberships, grants, and default privileges in YAML
   and let the operator converge your database to the desired state.
 type: application
-version: 0.15.0
-appVersion: "0.15.0"
+version: 0.16.0
+appVersion: "0.16.0"
 icon: https://raw.githubusercontent.com/thepartly/pgroles/main/docs/public/logo.svg
 sources:
   - https://github.com/thepartly/pgroles
@@ -16,12 +16,14 @@ maintainers:
     url: https://hardbyte.nz
 annotations:
   artifacthub.io/changes: |
-    - kind: added
-      description: 'Azure Database for PostgreSQL Flexible Server authentication through Microsoft Entra Workload Identity (connection.params.auth.type azure_workload_identity), with the operator.podLabels chart value for AKS Workload Identity.'
-    - kind: fixed
-      description: 'On PostgreSQL 16+, a non-superuser executor no longer plans to revoke its own ADMIN memberships, such as the one PostgreSQL gives it on roles it creates, which blocked policies with UnsatisfiableRevoke.'
     - kind: changed
-      description: 'The PostgresPolicy CRD adds the azure_workload_identity auth type; apply the 0.15 CRDs before the controller. Other chart values are unchanged from 0.14.0.'
+      description: 'Conflict detection compares policies by the database and server their connections reach, across every watched namespace, and only where one policy can undo the other''s work. Some policies newly report ConflictingPolicy; status.owned_roles lists only managed roles.'
+    - kind: fixed
+      description: 'On PostgreSQL 16+, declared executor memberships are granted before the schemas, grants and default privileges that use them, without the ADMIN option CREATE ROLE already gave, and the preflight reports schema ownership authority gaps before apply.'
+    - kind: security
+      description: 'Upgraded kube 5.2, sqlx 0.9, reqwest 0.13 and OpenTelemetry 0.33, resolving RUSTSEC-2026-0600 and RUSTSEC-2026-0592.'
+    - kind: changed
+      description: 'The PostgresPolicy CRD adds status.resolved_database_target; apply the 0.16 CRDs before the controller. Chart values are unchanged from 0.15.0.'
   artifacthub.io/category: database
   artifacthub.io/operator: "true"
   artifacthub.io/prerelease: "false"
