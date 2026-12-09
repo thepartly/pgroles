@@ -135,6 +135,9 @@ schemas:
 Declared schemas can be created and have their owner converged by pgroles. Referenced-only schemas must already exist:
 
 ```yaml
+roles:
+  - name: reporting
+
 schemas:
   - name: app_managed
     owner: app_owner
