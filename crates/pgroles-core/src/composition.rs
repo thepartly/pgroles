@@ -254,12 +254,11 @@ pub fn compose_bundle(
         validate_document_scope(bundle, document)?;
 
         let document_manifest = document_manifest(bundle, &document.fragment);
-        let expanded = expand_manifest(&document_manifest).map_err(|error| {
-            CompositionError::InvalidDocument {
+        let expanded = crate::manifest::expand_manifest_unchecked_grantees(&document_manifest)
+            .map_err(|error| CompositionError::InvalidDocument {
                 document: document.label().to_string(),
                 error,
-            }
-        })?;
+            })?;
         let desired =
             RoleGraph::from_expanded(&expanded, document_manifest.default_owner.as_deref())
                 .map_err(|error| CompositionError::InvalidDocument {
@@ -1230,6 +1229,75 @@ default_privileges:
         assert!(matches!(
             error,
             CompositionError::GlobalDefaultPrivilegeOutOfScope { owner, .. } if owner == "api_owner"
+        ));
+    }
+
+    #[test]
+    fn fragments_may_grant_to_roles_declared_in_another_fragment() {
+        let bundle = PolicyBundle {
+            shared: SharedPolicy::default(),
+            sources: vec![
+                BundleSource {
+                    file: "a.yaml".to_string(),
+                },
+                BundleSource {
+                    file: "b.yaml".to_string(),
+                },
+            ],
+        };
+        let declares = document(
+            "a.yaml",
+            r#"
+policy:
+  name: identities
+scope:
+  roles: [reporting]
+roles:
+  - name: reporting
+"#,
+        );
+        let grants = document(
+            "b.yaml",
+            r#"
+policy:
+  name: analytics
+scope:
+  schemas:
+    - name: analytics
+      facets: [bindings]
+grants:
+  - role: reporting
+    privileges: [USAGE]
+    object: { type: schema, name: analytics }
+"#,
+        );
+        compose_bundle(&bundle, &[declares, grants])
+            .expect("a role declared in a sibling fragment is a declared grantee");
+    }
+
+    #[test]
+    fn compose_bundle_rejects_grantees_no_fragment_declares() {
+        let fragment = document(
+            "api.yaml",
+            r#"
+policy:
+  name: api
+scope:
+  schemas:
+    - name: api
+      facets: [bindings]
+grants:
+  - role: reporting
+    privileges: [USAGE]
+    object: { type: schema, name: api }
+"#,
+        );
+        let error = compose_bundle(&single_source_bundle("api.yaml"), &[fragment])
+            .expect_err("an undeclared grantee should be rejected");
+        assert!(matches!(
+            error,
+            CompositionError::InvalidComposedManifest(ManifestError::UndeclaredGrantee { role, .. })
+                if role == "reporting"
         ));
     }
 

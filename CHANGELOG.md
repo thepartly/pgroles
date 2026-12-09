@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Upgraded `serde_json` to `1.0.157`, resolving `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650` and `RUSTSEC-2026-0659`.
+
+### Fixed
+
+- Validation now rejects a grant or default privilege whose grantee is not `PUBLIC` and not declared under `roles:`. pgroles inspects privileges only for declared roles, so such a rule could never converge: a grant or default privilege was re-planned on every run, an `ensure: absent` rule planned nothing while the privilege stayed, and a grantee that did not exist failed partway through `apply`. The CLI, the operator, bundles and the docs explorer all report the error. In a bundle, a role declared in any fragment counts. **Upgrade note:** a manifest or `PostgresPolicy` that grants to an undeclared role now fails validation; declare the role, with `external: true` if another system manages it. (#276)
+
 ## [0.16.0] - 2026-12-02
 
 ### Highlights

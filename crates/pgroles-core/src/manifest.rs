@@ -135,6 +135,20 @@ pub enum ManifestError {
         "membership for \"{role}\" sets `exclusive: true`, but exclusive membership is only supported for predefined (`pg_*`) and `external: true` roles — ordinary managed roles are already reconciled exhaustively"
     )]
     ExclusiveMembershipOnManagedRole { role: String },
+
+    // Inspection reads privileges only for declared roles, so a rule whose
+    // grantee is undeclared would replan forever (present) or never revoke
+    // (absent). `target` is preformatted for the same size reason as the
+    // conflict variants above.
+    #[error(
+        "grant {target}: \"{role}\" is not declared under roles, so pgroles cannot inspect its privileges and the grant would never converge — declare it, or add it with `external: true` if another system manages it"
+    )]
+    UndeclaredGrantee { target: String, role: String },
+
+    #[error(
+        "default privileges {target}: \"{role}\" is not declared under roles, so pgroles cannot inspect its default privileges and the rule would never converge — declare it, or add it with `external: true` if another system manages it"
+    )]
+    UndeclaredDefaultPrivilegeGrantee { target: String, role: String },
 }
 
 /// Whether a role name belongs to PostgreSQL's predefined (built-in) roles.
@@ -1187,8 +1201,22 @@ pub fn parse_manifest(yaml: &str) -> Result<PolicyManifest, ManifestError> {
 
 /// Expand a `PolicyManifest` by resolving all `profiles × schemas` into concrete
 /// roles, grants, and default privileges. Merges with one-off definitions.
-/// Validates no duplicate role names.
+/// Validates no duplicate role names, and that every grantee is declared.
 pub fn expand_manifest(manifest: &PolicyManifest) -> Result<ExpandedManifest, ManifestError> {
+    let expanded = expand_manifest_unchecked_grantees(manifest)?;
+    validate_grantees_declared(&expanded)?;
+    Ok(expanded)
+}
+
+/// [`expand_manifest`] without the declared-grantee check.
+///
+/// Bundle composition expands each fragment on its own before merging, and a
+/// fragment may grant to a role another fragment declares. Those fragments
+/// skip the check here; the composed manifest goes through
+/// [`expand_manifest`], which checks against every fragment's roles.
+pub(crate) fn expand_manifest_unchecked_grantees(
+    manifest: &PolicyManifest,
+) -> Result<ExpandedManifest, ManifestError> {
     validate_bounds(manifest)?;
 
     // Predefined (`pg_*`) roles can be referenced but never lifecycle-managed:
@@ -1514,6 +1542,57 @@ pub fn expand_manifest(manifest: &PolicyManifest) -> Result<ExpandedManifest, Ma
 // ---------------------------------------------------------------------------
 // Validation helpers
 // ---------------------------------------------------------------------------
+
+/// Every grantee must be `PUBLIC` or a declared role.
+///
+/// Inspection scopes privilege reads to declared roles (see
+/// `InspectConfig::from_expanded` in pgroles-inspect), so the live ACL of an
+/// undeclared grantee is never read. A present rule for one would be
+/// replanned on every run, and an absent rule would plan nothing while the
+/// privilege stays. Widening inspection instead would silently make such
+/// roles managed; `external: true` is the explicit way to ask for that.
+fn validate_grantees_declared(expanded: &ExpandedManifest) -> Result<(), ManifestError> {
+    let declared: HashSet<&str> = expanded
+        .roles
+        .iter()
+        .map(|role| role.name.as_str())
+        .collect();
+    let is_known = |role: &str| role == "PUBLIC" || declared.contains(role);
+
+    for grant in &expanded.grants {
+        if !is_known(&grant.role) {
+            return Err(ManifestError::UndeclaredGrantee {
+                target: format!(
+                    "to \"{}\" on {}",
+                    grant.role,
+                    describe_object_target(&grant.object)
+                ),
+                role: grant.role.clone(),
+            });
+        }
+    }
+
+    for default_priv in &expanded.default_privileges {
+        let scope = default_priv.resolved_scope()?;
+        for grant in &default_priv.grant {
+            let Some(grantee) = grant.role.as_deref() else {
+                continue;
+            };
+            if !is_known(grantee) {
+                let owner = default_priv.owner.as_deref().unwrap_or("postgres");
+                return Err(ManifestError::UndeclaredDefaultPrivilegeGrantee {
+                    target: format!(
+                        "for owner \"{owner}\" ({scope}, {} to \"{grantee}\")",
+                        grant.on_type
+                    ),
+                    role: grantee.to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
 
 /// The exact-uppercase `PUBLIC` is reserved for the PostgreSQL pseudo-role.
 /// It may appear as a grantee, but nowhere that names a real role.
@@ -3087,6 +3166,8 @@ spec:
     fn legacy_manifest_defaults_to_present_and_schema_scope() {
         let expanded = expand(
             r#"
+roles:
+  - name: reader
 grants:
   - role: reader
     privileges: [SELECT]
@@ -3273,6 +3354,8 @@ default_privileges:
         let dp = |scope: &str, on_type: &str| {
             expand(&format!(
                 r#"
+roles:
+  - name: r
 default_privileges:
   - owner: o
     {scope}
@@ -3353,6 +3436,8 @@ default_privileges:
     fn disjoint_privileges_on_one_target_may_mix_present_and_absent() {
         expand(
             r#"
+roles:
+  - name: reader
 grants:
   - role: reader
     privileges: [SELECT]
@@ -3364,6 +3449,141 @@ grants:
 "#,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn grants_to_undeclared_roles_are_rejected() {
+        for ensure in ["present", "absent"] {
+            let result = expand(&format!(
+                r#"
+roles:
+  - name: app
+grants:
+  - role: reader
+    ensure: {ensure}
+    privileges: [SELECT]
+    object: {{ type: table, schema: s, name: t }}
+"#
+            ));
+            let error = result.expect_err("undeclared grantee should be rejected");
+            assert!(
+                matches!(&error, ManifestError::UndeclaredGrantee { role, .. } if role == "reader"),
+                "unexpected error for ensure {ensure}: {error:?}"
+            );
+            let message = error.to_string();
+            assert!(message.contains(r#"on table "s"."t""#), "{message}");
+            assert!(message.contains("external: true"), "{message}");
+        }
+    }
+
+    #[test]
+    fn default_privileges_to_undeclared_roles_are_rejected() {
+        for ensure in ["present", "absent"] {
+            let result = expand(&format!(
+                r#"
+roles:
+  - name: app_owner
+default_privileges:
+  - owner: app_owner
+    schema: app
+    grant:
+      - role: reader
+        ensure: {ensure}
+        privileges: [SELECT]
+        on_type: table
+"#
+            ));
+            assert!(
+                matches!(
+                    &result,
+                    Err(ManifestError::UndeclaredDefaultPrivilegeGrantee { role, .. })
+                        if role == "reader"
+                ),
+                "unexpected result for ensure {ensure}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn undeclared_default_privilege_owner_is_still_allowed() {
+        // The owner side is warned about by the CLI, not rejected: inspection
+        // reads default ACLs by owner, so an undeclared owner still converges
+        // once its grantee is declared.
+        expand(
+            r#"
+roles:
+  - name: reader
+default_privileges:
+  - owner: app_owner
+    schema: app
+    grant:
+      - role: reader
+        privileges: [SELECT]
+        on_type: table
+"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn public_external_predefined_and_generated_grantees_are_accepted() {
+        expand(
+            r#"
+profiles:
+  viewer:
+    grants:
+      - privileges: [USAGE]
+        object: { type: schema }
+    default_privileges:
+      - privileges: [SELECT]
+        on_type: table
+schemas:
+  - name: app
+    owner: app_owner
+    profiles: [viewer]
+roles:
+  - name: app_owner
+  - name: reporting
+    external: true
+  - name: pg_read_all_data
+    external: true
+grants:
+  - role: PUBLIC
+    ensure: absent
+    privileges: [CREATE]
+    object: { type: schema, name: public }
+  - role: reporting
+    privileges: [SELECT]
+    object: { type: table, schema: app, name: "*" }
+  - role: pg_read_all_data
+    privileges: [USAGE]
+    object: { type: schema, name: app }
+default_privileges:
+  - owner: app_owner
+    schema: app
+    grant:
+      - role: reporting
+        privileges: [SELECT]
+        on_type: table
+"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn predefined_grantees_must_be_declared_too() {
+        let result = expand(
+            r#"
+grants:
+  - role: pg_read_all_data
+    privileges: [USAGE]
+    object: { type: schema, name: app }
+"#,
+        );
+        assert!(matches!(
+            result,
+            Err(ManifestError::UndeclaredGrantee { role, .. }) if role == "pg_read_all_data"
+        ));
     }
 
     #[test]
@@ -3389,6 +3609,8 @@ grants:
         // A different privilege on each selector is fine.
         expand(
             r#"
+roles:
+  - name: reader
 grants:
   - role: reader
     privileges: [SELECT]

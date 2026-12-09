@@ -356,6 +356,8 @@ roles:
     #[test]
     fn exported_yaml_uses_object_for_grant_targets() {
         let yaml = r#"
+roles:
+  - name: analytics
 grants:
   - role: analytics
     privileges: [SELECT]

@@ -4219,7 +4219,23 @@ mod tests {
             default_owner: Some("app_owner".to_string()),
             profiles: std::collections::HashMap::new(),
             schemas: vec![],
-            roles: vec![],
+            roles: vec![RoleSpec {
+                name: "reader".to_string(),
+                external: true,
+                preserve_undeclared_grants: false,
+                login: None,
+                superuser: None,
+                createdb: None,
+                createrole: None,
+                inherit: None,
+                replication: None,
+                bypassrls: None,
+                connection_limit: None,
+                comment: None,
+                password: None,
+                password_valid_until: None,
+                config: Default::default(),
+            }],
             grants: vec![],
             // No `owner`, so the claim has to come from `default_owner`.
             default_privileges: vec![DefaultPrivilege {
@@ -5569,10 +5585,12 @@ params:
     fn granting_what_another_declares_absent_conflicts() {
         let present = claims_of(serde_json::json!({
             "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
             "grants": [grant("app_runtime", "SELECT", "billing", "invoices", "present")],
         }));
         let absent = claims_of(serde_json::json!({
             "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
             "grants": [grant("app_runtime", "SELECT", "billing", "invoices", "absent")],
         }));
         assert!(
@@ -5584,6 +5602,7 @@ params:
         // A wildcard on one side and a named table on the other contradict too.
         let wildcard = claims_of(serde_json::json!({
             "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
             "grants": [grant("app_runtime", "SELECT", "billing", "*", "present")],
         }));
         assert!(wildcard.overlaps(&absent));
@@ -5598,6 +5617,7 @@ params:
         }));
         let additive = claims_of(serde_json::json!({
             "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
             "grants": [grant("app_runtime", "INSERT", "platform", "events", "present")],
         }));
         let summary = authoritative.overlap_summary(&additive);
@@ -5635,11 +5655,15 @@ params:
     fn adopt_reaches_as_far_as_authoritative() {
         let adopt = claims_of(serde_json::json!({
             "reconciliation_mode": "adopt",
-            "roles": [{"name": "app_runtime", "external": true}],
+            "roles": [
+                {"name": "app_runtime", "external": true},
+                {"name": "reporting", "external": true},
+            ],
             "grants": [grant("reporting", "SELECT", "billing", "*", "present")],
         }));
         let additive = claims_of(serde_json::json!({
             "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
             "grants": [grant("app_runtime", "SELECT", "billing", "*", "present")],
         }));
         assert!(adopt.overlaps(&additive));
@@ -5656,6 +5680,7 @@ params:
         };
         let other = claims_of(serde_json::json!({
             "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
             "grants": [connect("app_runtime")],
         }));
         let without = claims_of(serde_json::json!({
@@ -5684,11 +5709,15 @@ params:
             }])
         };
         let creator = claims_of(serde_json::json!({
-            "roles": [{"name": "app_runtime", "external": true}],
+            "roles": [
+                {"name": "app_runtime", "external": true},
+                {"name": "reporting", "external": true},
+            ],
             "default_privileges": defaults("app_owner", "reporting"),
         }));
         let same_owner = claims_of(serde_json::json!({
             "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
             "default_privileges": defaults("app_owner", "app_runtime"),
         }));
         assert!(
@@ -5698,6 +5727,7 @@ params:
         );
         let other_owner = claims_of(serde_json::json!({
             "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
             "default_privileges": defaults("billing_owner", "app_runtime"),
         }));
         assert!(!creator.overlap_summary(&other_owner).contains("can revoke"));
