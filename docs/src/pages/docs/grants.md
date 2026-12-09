@@ -22,7 +22,7 @@ grants:
 The preferred key is `object`. pgroles still accepts a quoted legacy `"on"` key when parsing older manifests, but new manifests should use `object` to avoid YAML 1.1 boolean coercion.
 
 {% callout type="note" title="Declare every grantee" %}
-The grantee must be `PUBLIC` or a role declared under `roles:`. pgroles only inspects the privileges of declared roles, so a grant to an undeclared role could never converge, and validation rejects it. Declare roles that another system manages with `external: true`. The examples on this page leave the `roles:` entries out for brevity.
+The grantee must be `PUBLIC` or a role declared under `roles:`. pgroles only inspects the privileges of declared roles, so a grant to an undeclared role could never converge, and validation rejects it. Declare roles that another system manages with `external: true`. The examples below leave out the `roles:` entries for brevity.
 {% /callout %}
 
 ## Function signatures
