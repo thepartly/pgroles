@@ -41,8 +41,8 @@
   },
   "devDependencies": {
     "@playwright/test": "1.55.1",
-    "eslint": "8.26.0",
-    "eslint-config-next": "13.0.2",
+    "eslint": "10.17.0",
+    "eslint-config-next": "16.5.1",
     "pagefind": "1.5.2",
     "prettier": "^2.7.1",
     "prettier-plugin-tailwindcss": "^0.1.13",
