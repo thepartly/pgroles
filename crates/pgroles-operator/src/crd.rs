@@ -1993,6 +1993,9 @@ pub struct ResolvedEphemeralAccess {
     #[serde(default, skip_serializing_if = "EphemeralSubjectMode::is_declared")]
     /// Subject eligibility mode at resolution.
     pub subject_mode: EphemeralSubjectMode,
+    /// PostgreSQL identity of an ExistingLogin subject at resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_oid: Option<i64>,
     #[schemars(length(max = 32))]
     /// Exact membership edges frozen for activation and revocation.
     pub memberships: Vec<ResolvedEphemeralMembership>,
@@ -2020,6 +2023,8 @@ struct CanonicalEphemeralBundle<'a> {
     memberships: &'a [ResolvedEphemeralMembership],
     #[serde(skip_serializing_if = "EphemeralSubjectMode::is_declared")]
     subject_mode: EphemeralSubjectMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject_oid: Option<i64>,
 }
 
 impl ResolvedEphemeralAccess {
@@ -2032,6 +2037,7 @@ impl ResolvedEphemeralAccess {
             target_database_fingerprint: &self.target_database_fingerprint,
             memberships: &memberships,
             subject_mode: self.subject_mode,
+            subject_oid: self.subject_oid,
         })
         .expect("canonical ephemeral bundle is serializable")
     }
@@ -2050,7 +2056,8 @@ impl ResolvedEphemeralAccess {
     }
 
     pub fn has_valid_bundle_hash(&self) -> bool {
-        self.bundle_encoding == EPHEMERAL_BUNDLE_ENCODING_V1
+        (self.subject_mode == EphemeralSubjectMode::ExistingLogin) == self.subject_oid.is_some()
+            && self.bundle_encoding == EPHEMERAL_BUNDLE_ENCODING_V1
             && self.bundle_hash == self.compute_bundle_hash()
     }
 }
@@ -7135,6 +7142,7 @@ retirements:
             granted_duration: "1800s".into(),
             bundle_encoding: EPHEMERAL_BUNDLE_ENCODING_V1.into(),
             subject_mode: EphemeralSubjectMode::Declared,
+            subject_oid: None,
             bundle_hash: String::new(),
             memberships,
         }
@@ -7190,6 +7198,12 @@ retirements:
             declared.compute_bundle_hash(),
             existing_login.compute_bundle_hash()
         );
+
+        existing_login.subject_oid = Some(42);
+        existing_login.bundle_hash = existing_login.compute_bundle_hash();
+        assert!(existing_login.has_valid_bundle_hash());
+        existing_login.subject_oid = Some(43);
+        assert!(!existing_login.has_valid_bundle_hash());
 
         let legacy = serde_json::to_value(&declared).unwrap();
         assert!(legacy.get("subjectMode").is_none());

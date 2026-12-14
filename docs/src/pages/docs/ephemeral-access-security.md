@@ -165,12 +165,29 @@ The reference implementation:
   operator-owned status and finalizer changes; and
 - validates the decision's bundle hash and duration.
 
-The reference policy deliberately gives a holder of `use` authority to nominate
-any concrete PostgreSQL subject accepted by the access policy. It cannot infer a
-portable mapping between Kubernetes identities and PostgreSQL roles. Restrict
-`Automatic` policies to trusted requesters, or extend the admission policy with
-your identity mapping. With `Required`, approvers must verify the named subject
-as part of their decision.
+{% callout type="warning" title="Bind the requester to the database login" %}
+The reference Kyverno profile authenticates the requester and checks `use`.
+It allows that requester to nominate any subject the access policy accepts.
+With `subjectMode: ExistingLogin`, that includes logins outside the target
+policy. The PostgreSQL role OID protects against replacement of a login.
+It cannot establish who owns it.
+{% /callout %}
+
+For self-service access where Kubernetes usernames exactly match database
+login names, add this CEL validation to a fail-closed admission policy for
+`CREATE` on `pgroles.io/v1alpha1` `ephemeralaccessrequests` and bind it with
+the `Deny` action in every namespace that offers self-service access.
+
+```yaml
+validations:
+  - expression: object.spec.subject.role == request.userInfo.username
+    message: Request access only for your own database login.
+```
+
+Keep the existing entitlement check. If names differ, use an authoritative
+identity mapping in admission or a trusted broker. Test that a requester
+with `use` can request their own login and is denied for a second valid
+login. Apply this check for both automatic and approved requests.
 
 Namespace deletion does not guarantee PostgreSQL revocation. Kubernetes may
 delete the connection Secret, access policy, target policy, or scoped plan

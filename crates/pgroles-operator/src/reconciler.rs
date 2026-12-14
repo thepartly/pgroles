@@ -369,7 +369,7 @@ where
 #[derive(Debug, Default)]
 struct ParentHandoff {
     overlay_edges: Vec<pgroles_core::model::MembershipEdge>,
-    unmanaged_overlay_subjects: BTreeSet<String>,
+    existing_login_edges: BTreeSet<pgroles_core::model::MembershipEdge>,
     target_identity: Option<pgroles_core::approval::TargetIdentity>,
 }
 
@@ -1386,7 +1386,7 @@ async fn reconcile_apply_inner(
                     identity,
                     target_identity,
                     overlay_edges: &handoff.overlay_edges,
-                    unmanaged_overlay_subjects: &handoff.unmanaged_overlay_subjects,
+                    existing_login_edges: &handoff.existing_login_edges,
                     gate: crate::candidate::parent_gate(parent_outcome, actionable.is_some()),
                 };
                 // Candidates written earlier in the pass hold current results,
@@ -1569,12 +1569,7 @@ async fn apply_under_lock(
     // policy does not declare. This is the input to the candidate
     // overlay-overlap rule (ADR-001 Decision 6).
     handoff.overlay_edges = overlay_edges(desired, &effective_desired);
-    handoff.unmanaged_overlay_subjects = handoff
-        .overlay_edges
-        .iter()
-        .filter(|edge| !desired.roles.contains_key(&edge.member))
-        .map(|edge| edge.member.clone())
-        .collect();
+    handoff.existing_login_edges = ephemeral_roles.existing_logins;
 
     // 6. Inspect current state from the database.
     let has_database_grants = expanded
@@ -1589,7 +1584,7 @@ async fn apply_under_lock(
                     .iter()
                     .map(|retirement| retirement.role.clone()),
             )
-            .with_additional_roles(ephemeral_roles);
+            .with_additional_roles(ephemeral_roles.additional_roles);
     let inspection = pgroles_inspect::inspect_with_diagnostics(pool, &inspect_config).await?;
     ctx.observability.record_inspection(&inspection.stats);
     // Unsatisfiable wildcard grants mean the desired state cannot be reliably
@@ -1612,7 +1607,7 @@ async fn apply_under_lock(
     crate::ephemeral::retain_live_unmanaged_memberships(
         &mut effective_desired,
         &current,
-        &handoff.overlay_edges,
+        &handoff.existing_login_edges,
     );
 
     // 6b. Pre-flight: validate that every schema referenced by the policy

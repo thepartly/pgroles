@@ -354,6 +354,12 @@
                         ],
                         "type": "string"
                       },
+                      "subjectOid": {
+                        "description": "PostgreSQL identity of an ExistingLogin subject at resolution.",
+                        "format": "int64",
+                        "nullable": true,
+                        "type": "integer"
+                      },
                       "targetDatabaseFingerprint": {
                         "description": "SHA-256 fingerprint of resolved host, port, and database name. It binds\nactivation and revocation to one database without persisting secrets.",
                         "maxLength": 71,

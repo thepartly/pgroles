@@ -1,6 +1,7 @@
 //! A provider owns the login. The operator owns only the temporary membership.
 
 use kube::Api;
+use kube::api::{Patch, PatchParams};
 use pgroles_operator::crd::{
     EphemeralAccessPolicy, EphemeralAccessRequest, EphemeralAccessRequestPhase as Phase,
     EphemeralSubjectMode,
@@ -30,13 +31,13 @@ async fn setup(s: &Scenario) {
     s.wait_policy_ready(TARGET, "True", "Reconciled").await;
 }
 
-async fn entitlement(s: &Scenario, name: &str, existing: bool) {
+async fn entitlement(s: &Scenario, name: &str, existing: bool, approval: &str) {
     let mut spec = json!({
         "postgresPolicyRef":{"name":TARGET},
         "memberships":[{"role":EDITOR,"inherit":false}],
         "maximumDuration":"30m",
         "justification":{"required":true},
-        "approval":{"mode":"Automatic"}
+        "approval":{"mode":approval}
     });
     if existing {
         spec["subjectMode"] = json!("ExistingLogin");
@@ -79,8 +80,8 @@ async fn undeclared_subject_requires_opt_in_and_a_live_login() {
         setup(&s).await;
         s.owns_roles(&["cel_group"]);
         s.sql("CREATE ROLE cel_group NOLOGIN").await;
-        entitlement(&s, "existing-login-default", false).await;
-        entitlement(&s, ACCESS, true).await;
+        entitlement(&s, "existing-login-default", false, "Automatic").await;
+        entitlement(&s, ACCESS, true, "Automatic").await;
         for (name, policy, subject, error) in [
             (
                 "cel-default",
@@ -137,6 +138,11 @@ async fn activate(
         })
         .await;
     let resolved = active.status.unwrap().resolved_access.unwrap();
+    assert_eq!(
+        resolved.subject_oid.unwrap().to_string(),
+        s.query_text("SELECT oid::text FROM pg_roles WHERE rolname='cel_login'")
+            .await
+    );
     assert_eq!(resolved.subject_mode, EphemeralSubjectMode::ExistingLogin);
     assert_eq!(resolved.granted_duration, expected);
     assert!(
@@ -153,7 +159,7 @@ async fn activate(
 async fn existing_login_membership_ends_on_deletion_or_expiry() {
     scenario(|s| async move {
         setup(&s).await;
-        entitlement(&s, ACCESS, true).await;
+        entitlement(&s, ACCESS, true, "Automatic").await;
         let api = activate(&s, "cel-revoke", "30m", "1800s").await;
         s.reconcile(TARGET).await;
         s.wait_policy_ready(TARGET, "True", "Reconciled").await;
@@ -182,13 +188,144 @@ async fn existing_login_membership_ends_on_deletion_or_expiry() {
 async fn ordinary_reconcile_does_not_grant_to_a_replacement_login() {
     scenario(|s| async move {
         setup(&s).await;
-        entitlement(&s, ACCESS, true).await;
+        entitlement(&s, ACCESS, true, "Automatic").await;
         activate(&s, "cel-replace", "30m", "1800s").await;
         s.sql("DROP ROLE cel_login; CREATE ROLE cel_login LOGIN")
             .await;
         s.reconcile(TARGET).await;
         s.wait_policy_ready(TARGET, "True", "Reconciled").await;
         assert!(!s.is_member(LOGIN, EDITOR).await);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn declaring_the_login_does_not_convert_a_lease_into_a_desired_grant() {
+    scenario(|s| async move {
+        setup(&s).await;
+        entitlement(&s, ACCESS, true, "Automatic").await;
+        let api = activate(&s, "cel-declare", "30m", "1800s").await;
+        s.patch_policy_spec(
+            TARGET,
+            json!({
+                "roles":[{"name":EDITOR,"login":false},{"name":LOGIN,"external":true}]
+            }),
+        )
+        .await;
+        s.reconcile(TARGET).await;
+        s.wait_policy_ready(TARGET, "True", "Reconciled").await;
+        assert!(s.is_member(LOGIN, EDITOR).await);
+        s.sql("DROP ROLE cel_login; CREATE ROLE cel_login LOGIN")
+            .await;
+        s.reconcile(TARGET).await;
+        s.wait_policy_ready(TARGET, "True", "Reconciled").await;
+        assert!(!s.is_member(LOGIN, EDITOR).await);
+
+        // A grant to the replacement belongs to someone else.
+        s.sql("GRANT cel_editor TO cel_login WITH INHERIT FALSE")
+            .await;
+        delete_and_wait(&api, "cel-declare").await;
+        assert!(api.get_opt("cel-declare").await.unwrap().is_none());
+        assert!(s.is_member(LOGIN, EDITOR).await);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn retirement_allows_other_expiries_and_early_revocation() {
+    scenario(|s| async move {
+        setup(&s).await;
+        s.owns_roles(&["cel_peer"]);
+        s.sql("CREATE ROLE cel_peer LOGIN").await;
+        entitlement(&s, ACCESS, true, "Automatic").await;
+        let api = activate(&s, "cel-retire", "30m", "1800s").await;
+        request(&s, "cel-peer", ACCESS, "cel_peer", "20s").await;
+        s.wait_for(&api, "cel-peer", "Active", |r| {
+            r.status
+                .as_ref()
+                .is_some_and(|status| status.phase == Phase::Active)
+        })
+        .await;
+        assert!(s.is_member("cel_peer", EDITOR).await);
+        s.patch_policy_spec(TARGET, json!({"retirements":[{"role":LOGIN}]}))
+            .await;
+        s.wait_policy_ready(TARGET, "False", "InvalidSpec").await;
+        assert!(s.is_member(LOGIN, EDITOR).await);
+        s.wait_for(&api, "cel-peer", "Ended", |r| {
+            r.status
+                .as_ref()
+                .is_some_and(|status| status.phase == Phase::Ended)
+        })
+        .await;
+        assert!(!s.is_member("cel_peer", EDITOR).await);
+        assert!(s.is_member(LOGIN, EDITOR).await);
+        delete_and_wait(&api, "cel-retire").await;
+        assert!(api.get_opt("cel-retire").await.unwrap().is_none());
+        assert!(
+            !s.query_bool(
+                "SELECT EXISTS (SELECT FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.member
+             WHERE r.rolname='cel_login' AND m.roleid='cel_editor'::regrole)"
+            )
+            .await
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn approval_binds_the_login_that_was_resolved() {
+    scenario(|s| async move {
+        setup(&s).await;
+        entitlement(&s, ACCESS, true, "Required").await;
+        for (name, replace) in [("cel-approve", false), ("cel-stale", true)] {
+            let api = request(&s, name, ACCESS, LOGIN, "30m").await;
+            let pending = s.wait_for(&api, name, "PendingApproval", |r| {
+                r.status.as_ref().is_some_and(|status| status.phase == Phase::PendingApproval)
+            }).await;
+            assert!(!s.is_member(LOGIN, EDITOR).await);
+            let status = pending.status.unwrap();
+            let bundle = status.resolved_access.unwrap();
+            assert!(bundle.subject_oid.is_some());
+            if replace {
+                s.sql("DROP ROLE cel_login; CREATE ROLE cel_login LOGIN").await;
+            }
+            let mut conditions = serde_json::to_value(status.conditions).unwrap();
+            conditions.as_array_mut().unwrap().push(json!({
+                "type":"Approved", "status":"True", "reason":"E2EApproved",
+                "bundleHash":bundle.bundle_hash, "grantedDuration":bundle.granted_duration
+            }));
+            api.patch_status(name, &PatchParams::default(), &Patch::Merge(json!({
+                "status":{"conditions":conditions,"decidedBy":{"username":"e2e-reviewer","groups":[]}}
+            }))).await.unwrap();
+            let expected = if replace { Phase::Cancelled } else { Phase::Active };
+            s.wait_for(&api, name, "approval outcome", move |r| {
+                r.status.as_ref().is_some_and(|status| status.phase == expected)
+            }).await;
+            assert_eq!(s.is_member(LOGIN, EDITOR).await, !replace);
+            delete_and_wait(&api, name).await;
+            assert!(!s.is_member(LOGIN, EDITOR).await);
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn revocation_follows_the_original_login_after_a_rename() {
+    scenario(|s| async move {
+        setup(&s).await;
+        s.owns_roles(&["cel_renamed"]);
+        entitlement(&s, ACCESS, true, "Automatic").await;
+        let api = activate(&s, "cel-rename", "30m", "1800s").await;
+        s.sql(
+            "ALTER ROLE cel_login RENAME TO cel_renamed;
+             CREATE ROLE cel_login LOGIN;
+             GRANT cel_editor TO cel_login WITH INHERIT FALSE",
+        )
+        .await;
+        assert!(s.is_member("cel_renamed", EDITOR).await);
+        delete_and_wait(&api, "cel-rename").await;
+        assert!(api.get_opt("cel-rename").await.unwrap().is_none());
+        assert!(!s.is_member("cel_renamed", EDITOR).await);
+        assert!(s.is_member(LOGIN, EDITOR).await);
     })
     .await;
 }

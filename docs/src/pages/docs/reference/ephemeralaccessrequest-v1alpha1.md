@@ -70,6 +70,7 @@ For workflows, see [operator guidance](/docs/operator), [approval](/docs/operato
 | ` status.resolvedAccess.memberships[].member ` | **string; required.** PostgreSQL role receiving the membership. **Constraints:** ` {"maxLength":63,"minLength":1} `. |
 | ` status.resolvedAccess.memberships[].role ` | **string; required.** Granted PostgreSQL role. **Constraints:** ` {"maxLength":63,"minLength":1} `. |
 | ` status.resolvedAccess.subjectMode ` | **string; optional.** Subject eligibility mode at resolution. **Constraints:** ` {"enum":["Declared","ExistingLogin"]} `. |
+| ` status.resolvedAccess.subjectOid ` | **integer; optional.** PostgreSQL identity of an ExistingLogin subject at resolution. **Constraints:** ` {"format":"int64","nullable":true} `. |
 | ` status.resolvedAccess.targetDatabaseFingerprint ` | **string; required.** SHA-256 fingerprint of resolved host, port, and database name. It binds activation and revocation to one database without persisting secrets. **Constraints:** ` {"maxLength":71} `. |
 | ` status.resolvedAccess.targetPolicyGeneration ` | **integer; required.** Generation of the target PostgresPolicy at resolution. **Constraints:** ` {"format":"int64"} `. |
 | ` status.resolvedAccess.targetPolicyUid ` | **string; required.** UID of the PostgresPolicy managing the resolved database. **Constraints:** ` {"maxLength":128} `. |

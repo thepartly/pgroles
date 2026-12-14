@@ -1725,6 +1725,16 @@ pub(crate) async fn execute_changes_in_transaction(
     sql_context: &pgroles_core::sql::SqlContext,
 ) -> Result<usize, ReconcileError> {
     let mut transaction = pool.begin().await?;
+    let count = execute_statements(&mut transaction, changes, sql_context).await?;
+    transaction.commit().await?;
+    Ok(count)
+}
+
+pub(crate) async fn execute_statements(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    changes: &[pgroles_core::diff::Change],
+    sql_context: &pgroles_core::sql::SqlContext,
+) -> Result<usize, ReconcileError> {
     let mut statements_executed = 0usize;
 
     for statement in pgroles_core::sql::render_batch_with_context(changes, sql_context)? {
@@ -1735,7 +1745,6 @@ pub(crate) async fn execute_changes_in_transaction(
         statements_executed += 1;
     }
 
-    transaction.commit().await?;
     Ok(statements_executed)
 }
 

@@ -1125,7 +1125,40 @@ async fn resolve_request(
             inherit: membership.inherit,
         })
         .collect::<Vec<_>>();
+    // Bind approvals to the database identity before recording a decision.
+    // A disappeared login changes an existing snapshot, so cancellation and
+    // cleanup must still be reachable on the second resolution.
+    let subject_oid = if policy.spec.subject_mode == EphemeralSubjectMode::ExistingLogin {
+        let pool = ctx
+            .get_or_create_pool(&namespace, &target.spec.connection)
+            .await
+            .map_err(Box::new)?;
+        let row = sqlx::query_as::<_, (i64, bool)>(
+            "SELECT oid::bigint, rolcanlogin FROM pg_catalog.pg_roles WHERE rolname::text = $1",
+        )
+        .bind(&request.spec.subject.role)
+        .fetch_optional(&pool)
+        .await
+        .map_err(ReconcileError::from)?;
+        match row {
+            Some((oid, true)) => Some(oid),
+            _ if resolving_existing_login => None,
+            None => {
+                return Err(EphemeralError::Invalid(
+                    "subject must already exist in PostgreSQL".into(),
+                ));
+            }
+            _ => {
+                return Err(EphemeralError::Invalid(
+                    "subject must be an existing PostgreSQL login".into(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
     let mut resolved = ResolvedEphemeralAccess {
+        subject_oid,
         access_policy_uid: policy.uid().unwrap_or_default(),
         access_policy_generation: policy.metadata.generation.unwrap_or(0),
         target_policy_uid: target.uid().unwrap_or_default(),
@@ -1370,13 +1403,9 @@ fn graph_membership_key(membership: &pgroles_core::model::MembershipEdge) -> Mem
 pub(crate) fn retain_live_unmanaged_memberships(
     desired: &mut pgroles_core::model::RoleGraph,
     current: &pgroles_core::model::RoleGraph,
-    overlays: &[pgroles_core::model::MembershipEdge],
+    overlays: &BTreeSet<pgroles_core::model::MembershipEdge>,
 ) {
-    let unmanaged: Vec<_> = overlays
-        .iter()
-        .filter(|edge| !desired.roles.contains_key(&edge.member))
-        .collect();
-    if unmanaged.is_empty() {
+    if overlays.is_empty() {
         return;
     }
     let live: BTreeMap<_, _> = current
@@ -1384,7 +1413,7 @@ pub(crate) fn retain_live_unmanaged_memberships(
         .iter()
         .map(|edge| ((edge.role.as_str(), edge.member.as_str()), edge))
         .collect();
-    for edge in unmanaged {
+    for edge in overlays {
         if desired.memberships.remove(edge)
             && let Some(current_edge) = live.get(&(edge.role.as_str(), edge.member.as_str()))
         {
@@ -1393,13 +1422,19 @@ pub(crate) fn retain_live_unmanaged_memberships(
     }
 }
 
+#[derive(Default)]
+pub struct EphemeralOverlay {
+    pub additional_roles: BTreeSet<String>,
+    pub existing_logins: BTreeSet<pgroles_core::model::MembershipEdge>,
+}
+
 /// Merge currently owned ephemeral edges into an ordinary policy's desired
 /// graph. Callers must hold both the in-process and PostgreSQL advisory locks.
 pub async fn compose_effective_graph(
     ctx: &OperatorContext,
     policy: &PostgresPolicy,
     desired: &mut pgroles_core::model::RoleGraph,
-) -> Result<BTreeSet<String>, ReconcileError> {
+) -> Result<EphemeralOverlay, ReconcileError> {
     let namespace = policy.namespace().ok_or(ReconcileError::NoNamespace)?;
     // An absent UID must not degrade to an empty-string lookup key. That key
     // matches nothing, so the overlay would come back empty and authoritative
@@ -1446,9 +1481,9 @@ async fn compose_effective_graph_from_resources(
     requests: &[EphemeralAccessRequest],
     scoped_plans: &[PostgresPolicyPlan],
     target_database_fingerprint: &str,
-) -> Result<BTreeSet<String>, ReconcileError> {
+) -> Result<EphemeralOverlay, ReconcileError> {
     let policy_uid = policy.uid().unwrap_or_default();
-    let mut additional_roles = BTreeSet::new();
+    let mut overlay = EphemeralOverlay::default();
     let mut overlays: BTreeMap<MembershipKey, pgroles_core::model::MembershipEdge> =
         BTreeMap::new();
 
@@ -1520,12 +1555,12 @@ async fn compose_effective_graph_from_resources(
                     membership.role
                 )));
             }
-            additional_roles.insert(membership.role.clone());
+            overlay.additional_roles.insert(membership.role.clone());
             // Membership inspection starts from the granted role. Adding an
             // undeclared login to the role scope would also inspect its ACLs
             // and lifecycle, which this grant does not manage.
             if declared_subject {
-                additional_roles.insert(membership.member.clone());
+                overlay.additional_roles.insert(membership.member.clone());
             }
             let edge = pgroles_core::model::MembershipEdge {
                 role: membership.role.clone(),
@@ -1556,12 +1591,15 @@ async fn compose_effective_graph_from_resources(
                     edge.member, edge.role
                 )));
             }
+            if resolved.subject_mode == EphemeralSubjectMode::ExistingLogin {
+                overlay.existing_logins.insert(edge.clone());
+            }
             overlays.insert(key, edge);
         }
     }
     clear_role_retirement_blocked(&ctx.kube_client, policy).await?;
     desired.memberships.extend(overlays.into_values());
-    Ok(additional_roles)
+    Ok(overlay)
 }
 
 async fn list_scoped_plans(
@@ -1787,16 +1825,53 @@ async fn apply_scoped_memberships_under_lock(
         .map(|request| request.as_ref().clone())
         .collect();
     let scoped_plans = list_scoped_plans(&ctx.kube_client, &namespace, &target.name_any()).await?;
-    let mut additional_roles = compose_effective_graph_from_resources(
-        ctx,
-        target,
-        &mut durable,
-        &requests,
-        &scoped_plans,
-        database.target_fingerprint,
-    )
-    .await?;
-    for membership in &resolved.memberships {
+    // Retirement blocks durable reconciliation and new activations. It must
+    // never prevent cleanup, including cleanup of other requests on this target.
+    let mut additional_roles = if operation == ScopedPlanOperation::Activate {
+        compose_effective_graph_from_resources(
+            ctx,
+            target,
+            &mut durable,
+            &requests,
+            &scoped_plans,
+            database.target_fingerprint,
+        )
+        .await?
+        .additional_roles
+    } else {
+        BTreeSet::new()
+    };
+    let mut memberships = resolved.memberships.clone();
+    if let Some(oid) = resolved.subject_oid {
+        let name = sqlx::query_scalar::<_, String>(
+            "SELECT rolname::text FROM pg_catalog.pg_roles WHERE oid::bigint = $1",
+        )
+        .bind(oid)
+        .fetch_optional(database.pool)
+        .await
+        .map_err(ReconcileError::from)?;
+        match operation {
+            ScopedPlanOperation::Activate
+                if name.as_deref() != Some(&request.spec.subject.role) =>
+            {
+                return Err(EphemeralError::Invalid(
+                    "login changed after resolution".into(),
+                ));
+            }
+            ScopedPlanOperation::Revoke => {
+                // DROP ROLE removes its memberships. Never revoke from a
+                // replacement. Follow the original role across a rename.
+                let Some(name) = name else {
+                    return Ok(Vec::new());
+                };
+                for membership in &mut memberships {
+                    membership.member.clone_from(&name);
+                }
+            }
+            _ => {}
+        }
+    }
+    for membership in &memberships {
         additional_roles.insert(membership.role.clone());
         additional_roles.insert(membership.member.clone());
     }
@@ -1812,7 +1887,11 @@ async fn apply_scoped_memberships_under_lock(
         .map_err(ReconcileError::from)?;
     let current = inspection.graph;
 
-    let request_keys: BTreeSet<_> = resolved.memberships.iter().map(membership_key).collect();
+    let subject = &memberships
+        .first()
+        .ok_or_else(|| EphemeralError::Invalid("empty access bundle".into()))?
+        .member;
+    let request_keys: BTreeSet<_> = memberships.iter().map(membership_key).collect();
     let current_by_key: BTreeMap<_, _> = current
         .memberships
         .iter()
@@ -1827,6 +1906,7 @@ async fn apply_scoped_memberships_under_lock(
         &requests,
         &scoped_plans,
         Some(request.uid().unwrap_or_default().as_str()),
+        resolved.subject_oid.map(|oid| (oid, subject.as_str())),
     );
     let request_has_activation_plan = scoped_plans
         .iter()
@@ -1836,7 +1916,7 @@ async fn apply_scoped_memberships_under_lock(
     let mut retained = Vec::new();
     match operation {
         ScopedPlanOperation::Activate => {
-            for membership in &resolved.memberships {
+            for membership in &memberships {
                 let key = membership_key(membership);
                 if !current.roles.contains_key(&membership.role)
                     || !current.roles.contains_key(&membership.member)
@@ -1895,7 +1975,7 @@ async fn apply_scoped_memberships_under_lock(
             }
         }
         ScopedPlanOperation::Revoke => {
-            for membership in &resolved.memberships {
+            for membership in &memberships {
                 let key = membership_key(membership);
                 if durable_by_key.contains_key(&key) {
                     retained.push(membership.clone());
@@ -1961,7 +2041,32 @@ async fn apply_scoped_memberships_under_lock(
     {
         return Ok(retained);
     }
-    match crate::plan::execute_changes_in_transaction(database.pool, &changes, &sql_context).await {
+    let result: Result<_, ReconcileError> = async {
+        let mut tx = database.pool.begin().await?;
+        let count = crate::plan::execute_statements(&mut tx, &changes, &sql_context).await?;
+        // Provider DDL does not take the operator's advisory lock. Roll back
+        // a name-based GRANT or REVOKE if it targeted a different login.
+        if let Some(oid) = resolved.subject_oid {
+            let valid = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_catalog.pg_roles
+                 WHERE oid::bigint = $1 AND rolname::text = $2 AND (rolcanlogin OR $3))",
+            )
+            .bind(oid)
+            .bind(subject)
+            .bind(operation == ScopedPlanOperation::Revoke)
+            .fetch_one(tx.as_mut())
+            .await?;
+            if !valid {
+                return Err(ReconcileError::InvalidSpec(
+                    "ephemeral login changed during execution".into(),
+                ));
+            }
+        }
+        tx.commit().await?;
+        Ok(count)
+    }
+    .await;
+    match result {
         Ok(statements) => {
             finish_scoped_plan(ctx, &plan, PlanPhase::Applied, None).await?;
             tracing::info!(
@@ -1985,6 +2090,7 @@ fn active_owner_keys_from_resources(
     requests: &[EphemeralAccessRequest],
     scoped_plans: &[PostgresPolicyPlan],
     exclude_request_uid: Option<&str>,
+    login: Option<(i64, &str)>,
 ) -> BTreeSet<MembershipKey> {
     let target_uid = target.uid().unwrap_or_default();
     let mut keys = BTreeSet::new();
@@ -2010,8 +2116,21 @@ fn active_owner_keys_from_resources(
         {
             continue;
         }
-        if resolved.target_policy_uid == target_uid && resolved.has_valid_bundle_hash() {
-            keys.extend(resolved.memberships.iter().map(membership_key));
+        if resolved.target_policy_uid != target_uid || !resolved.has_valid_bundle_hash() {
+            continue;
+        }
+        match (login, resolved.subject_oid) {
+            (Some((oid, name)), Some(owner_oid)) => {
+                if oid == owner_oid {
+                    keys.extend(
+                        resolved
+                            .memberships
+                            .iter()
+                            .map(|edge| (edge.role.clone(), name.to_owned())),
+                    );
+                }
+            }
+            _ => keys.extend(resolved.memberships.iter().map(membership_key)),
         }
     }
     keys
@@ -2372,6 +2491,7 @@ mod tests {
             granted_duration: "30s".into(),
             bundle_encoding: crate::crd::EPHEMERAL_BUNDLE_ENCODING_V1.into(),
             subject_mode: EphemeralSubjectMode::Declared,
+            subject_oid: None,
             bundle_hash: String::new(),
             memberships: vec![ResolvedEphemeralMembership {
                 role: "editor".into(),
@@ -2486,6 +2606,7 @@ mod tests {
             granted_duration: "1800s".into(),
             bundle_encoding: crate::crd::EPHEMERAL_BUNDLE_ENCODING_V1.into(),
             subject_mode: EphemeralSubjectMode::Declared,
+            subject_oid: None,
             bundle_hash: "sha256:bundle".into(),
             memberships: Vec::new(),
         };

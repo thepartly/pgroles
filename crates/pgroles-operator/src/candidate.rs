@@ -250,7 +250,7 @@ pub struct CandidatePlanning<'a> {
     /// Membership edges contributed by active ephemeral overlays — the
     /// difference between the policy's effective and declared desired graphs.
     pub overlay_edges: &'a [MembershipEdge],
-    pub unmanaged_overlay_subjects: &'a BTreeSet<String>,
+    pub existing_login_edges: &'a BTreeSet<MembershipEdge>,
     pub gate: ParentGate,
 }
 
@@ -652,13 +652,13 @@ struct CandidateInputs {
     expanded: pgroles_core::manifest::ExpandedManifest,
     desired: pgroles_core::model::RoleGraph,
     inspect_config: pgroles_inspect::InspectConfig,
-    unmanaged_overlays: Vec<MembershipEdge>,
+    unmanaged_overlays: BTreeSet<MembershipEdge>,
 }
 
 fn candidate_inputs(
     candidate: &PostgresPolicyCandidate,
     overlay_edges: &[MembershipEdge],
-    unmanaged_overlay_subjects: &BTreeSet<String>,
+    existing_login_edges: &BTreeSet<MembershipEdge>,
 ) -> Result<CandidateInputs, ReconcileError> {
     let manifest = candidate.spec.content.to_policy_manifest();
     let expanded = pgroles_core::manifest::expand_manifest(&manifest)?;
@@ -673,15 +673,15 @@ fn candidate_inputs(
     // Omitting a declared role or explicitly retiring a subject leaves its
     // edge out so the resulting revocation surfaces as an overlap.
     let mut overlay_roles: BTreeSet<String> = BTreeSet::new();
-    let mut unmanaged_overlays = Vec::new();
+    let mut unmanaged_overlays = BTreeSet::new();
     for edge in overlay_edges {
         let declared_subject = desired.roles.contains_key(&edge.member);
-        let unmanaged_subject = unmanaged_overlay_subjects.contains(&edge.member)
+        let existing_login = existing_login_edges.contains(edge)
             && !manifest
                 .retirements
                 .iter()
                 .any(|retirement| retirement.role == edge.member);
-        if !desired.roles.contains_key(&edge.role) || !(declared_subject || unmanaged_subject) {
+        if !desired.roles.contains_key(&edge.role) || !(declared_subject || existing_login) {
             continue;
         }
         if desired
@@ -694,8 +694,9 @@ fn candidate_inputs(
         overlay_roles.insert(edge.role.clone());
         if declared_subject {
             overlay_roles.insert(edge.member.clone());
-        } else {
-            unmanaged_overlays.push(edge.clone());
+        }
+        if existing_login {
+            unmanaged_overlays.insert(edge.clone());
         }
         desired.memberships.insert(edge.clone());
     }
@@ -814,7 +815,7 @@ async fn shared_inspection(
             candidate_inputs(
                 candidate,
                 planning.overlay_edges,
-                planning.unmanaged_overlay_subjects,
+                planning.existing_login_edges,
             )
             .ok()
             .map(|inputs| inputs.inspect_config)
@@ -858,7 +859,7 @@ async fn plan_candidate(
     let inputs = candidate_inputs(
         candidate,
         planning.overlay_edges,
-        planning.unmanaged_overlay_subjects,
+        planning.existing_login_edges,
     )?;
 
     // Resolve the execution context. Everything after this point runs against
@@ -2764,7 +2765,7 @@ mod tests {
         );
         assert!(!inputs.desired.memberships.contains(&overlay[0]));
 
-        let unmanaged = BTreeSet::from(["grafana".to_string()]);
+        let unmanaged = BTreeSet::from_iter(overlay.iter().cloned());
         let inputs = candidate_inputs(&candidate, &overlay, &unmanaged).expect("inputs");
         assert!(inputs.desired.memberships.contains(&overlay[0]));
         assert!(
@@ -2773,6 +2774,16 @@ mod tests {
                 .managed_roles
                 .contains(&"grafana".to_string())
         );
+
+        // A proposal may start declaring the subject, but cannot recreate
+        // its missing temporary grant when that login has been replaced.
+        let mut declaring = candidate.clone();
+        declaring.spec.content.roles.push(
+            serde_json::from_value(serde_json::json!({"name":"grafana","external":true}))
+                .expect("external role"),
+        );
+        let declared = candidate_inputs(&declaring, &overlay, &unmanaged).expect("inputs");
+        assert_eq!(declared.unmanaged_overlays, unmanaged);
 
         let mut current = pgroles_core::model::RoleGraph::default();
         let mut live_edge = overlay[0].clone();

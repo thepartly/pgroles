@@ -67,10 +67,14 @@ not create a login identity for a request. By default, `subjectMode: Declared`
 requires the subject in the expanded PostgresPolicy. Use
 `subjectMode: ExistingLogin` to accept an existing PostgreSQL login without
 adding it to durable policy. Before enabling this mode, enforce requester-to-login
-mapping through admission or a trusted broker. The controller verifies LOGIN
-at activation and manages only the requested membership edge. Ordinary policy
-reconciliation preserves the edge while it exists. If a login disappears or is
-replaced, clear the old request before requesting access again. Drain active
+mapping through [admission or a trusted broker](/docs/ephemeral-access-security).
+
+The controller records the login's PostgreSQL OID in
+`status.resolvedAccess.subjectOid` before approval and includes it in the
+bundle hash. It checks identity and LOGIN again at activation. A replacement
+login needs a new request. Declaring the login during a lease does not make
+its temporary membership permanent. Revocation follows the original OID
+across renames and leaves a same-name replacement alone. Drain active
 `ExistingLogin` grants before downgrading to an older controller.
 
 Ephemeral memberships never include
@@ -250,7 +254,8 @@ than remaining silent in `Pending`.
 Role retirement is blocked before SQL planning when an active request still
 uses the subject or granted role. The target policy error and affected access
 policy `RoleRetirementBlocked` condition include the blocking request name and
-UID.
+UID. While retirement is blocked, requests can still expire or be revoked
+through deletion, including other requests on the same target.
 
 ## Existing sessions
 
