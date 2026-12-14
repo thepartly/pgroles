@@ -346,6 +346,14 @@
                         "maxItems": 32,
                         "type": "array"
                       },
+                      "subjectMode": {
+                        "description": "Subject eligibility mode at resolution.",
+                        "enum": [
+                          "Declared",
+                          "ExistingLogin"
+                        ],
+                        "type": "string"
+                      },
                       "targetDatabaseFingerprint": {
                         "description": "SHA-256 fingerprint of resolved host, port, and database name. It binds\nactivation and revocation to one database without persisting secrets.",
                         "maxLength": 71,

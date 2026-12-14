@@ -316,7 +316,9 @@ Interpretation:
 
 Use `EphemeralAccessPolicy` for a GitOps-managed, bounded bundle of concrete
 memberships and `EphemeralAccessRequest` for one runtime lease. Do not patch
-`PostgresPolicy` memberships for just-in-time access.
+`PostgresPolicy` memberships for just-in-time access. When a provider provisions logins
+independently, `subjectMode: ExistingLogin` allows them without declaring them
+in the target policy. Enforce requester-to-login mapping before enabling it.
 
 For `approval.mode: Required`, first choose an admission-enforced or trusted
 broker model. Kubernetes RBAC cannot isolate approval writes on a CRD's

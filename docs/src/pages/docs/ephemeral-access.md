@@ -63,7 +63,17 @@ spec:
 
 The target must be a same-namespace `PostgresPolicy` in `mode: apply`. Roles are
 concrete names from its expanded graph. The subject already exists; pgroles does
-not create a login identity for a request. Ephemeral memberships never include
+not create a login identity for a request. By default, `subjectMode: Declared`
+requires the subject in the expanded PostgresPolicy. Use
+`subjectMode: ExistingLogin` to accept an existing PostgreSQL login without
+adding it to durable policy. Before enabling this mode, enforce requester-to-login
+mapping through admission or a trusted broker. The controller verifies LOGIN
+at activation and manages only the requested membership edge. Ordinary policy
+reconciliation preserves the edge while it exists. If a login disappears or is
+replaced, clear the old request before requesting access again. Drain active
+`ExistingLogin` grants before downgrading to an older controller.
+
+Ephemeral memberships never include
 `ADMIN OPTION`: the subject can use the granted role but cannot grant it to
 another role. Durations are one or more integer/unit pairs using `s`, `m`, or
 `h` (for example `45s` or `1h30m`); unitless values are rejected.

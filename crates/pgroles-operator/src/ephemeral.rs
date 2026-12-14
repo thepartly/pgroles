@@ -18,9 +18,9 @@ use crate::crd::{
     ChangeSummary, DatabaseIdentity, EPHEMERAL_BUNDLE_ENCODING_V1, EphemeralAccessCondition,
     EphemeralAccessPolicy, EphemeralAccessPolicyStatus, EphemeralAccessRequest,
     EphemeralAccessRequestPhase, EphemeralAccessRequestStatus, EphemeralApprovalMode,
-    LABEL_ACCESS_POLICY_UID, LABEL_POLICY, LABEL_TARGET_POLICY_UID, PlanOrigin, PlanPhase,
-    PlanScope, PolicyCondition, PolicyPlanRef, PostgresPolicy, PostgresPolicyPlan,
-    PostgresPolicyPlanSpec, PostgresPolicyPlanStatus, ResolvedEphemeralAccess,
+    EphemeralSubjectMode, LABEL_ACCESS_POLICY_UID, LABEL_POLICY, LABEL_TARGET_POLICY_UID,
+    PlanOrigin, PlanPhase, PlanScope, PolicyCondition, PolicyPlanRef, PostgresPolicy,
+    PostgresPolicyPlan, PostgresPolicyPlanSpec, PostgresPolicyPlanStatus, ResolvedEphemeralAccess,
     ResolvedEphemeralMembership, ScopedPlanOperation,
 };
 use crate::k8s_names::LabelValue;
@@ -1076,10 +1076,16 @@ async fn resolve_request(
             )));
         }
     }
-    if !expanded_target
-        .roles
-        .iter()
-        .any(|role| role.name == request.spec.subject.role)
+    let resolving_existing_login = request
+        .status
+        .as_ref()
+        .and_then(|status| status.resolved_access.as_ref())
+        .is_some_and(|resolved| resolved.subject_mode == EphemeralSubjectMode::ExistingLogin);
+    // Allow an already resolved login to reach the bundle-change check when
+    // switching back to Declared, so an in-flight activation can clean up.
+    if policy.spec.subject_mode == EphemeralSubjectMode::Declared
+        && !resolving_existing_login
+        && !target_roles.contains_key(request.spec.subject.role.as_str())
     {
         return Err(EphemeralError::Invalid(format!(
             "subject role {} is not in the expanded target policy",
@@ -1128,6 +1134,7 @@ async fn resolve_request(
         granted_duration: format_duration(requested),
         bundle_encoding: EPHEMERAL_BUNDLE_ENCODING_V1.to_string(),
         bundle_hash: String::new(),
+        subject_mode: policy.spec.subject_mode,
         memberships,
     };
     resolved.bundle_hash = resolved.compute_bundle_hash();
@@ -1357,6 +1364,35 @@ fn graph_membership_key(membership: &pgroles_core::model::MembershipEdge) -> Mem
     (membership.role.clone(), membership.member.clone())
 }
 
+/// An external login can disappear or be replaced independently of pgroles.
+/// Preserve its live edge during ordinary reconciliation, but leave all
+/// writes for that edge to the request controller.
+pub(crate) fn retain_live_unmanaged_memberships(
+    desired: &mut pgroles_core::model::RoleGraph,
+    current: &pgroles_core::model::RoleGraph,
+    overlays: &[pgroles_core::model::MembershipEdge],
+) {
+    let unmanaged: Vec<_> = overlays
+        .iter()
+        .filter(|edge| !desired.roles.contains_key(&edge.member))
+        .collect();
+    if unmanaged.is_empty() {
+        return;
+    }
+    let live: BTreeMap<_, _> = current
+        .memberships
+        .iter()
+        .map(|edge| ((edge.role.as_str(), edge.member.as_str()), edge))
+        .collect();
+    for edge in unmanaged {
+        if desired.memberships.remove(edge)
+            && let Some(current_edge) = live.get(&(edge.role.as_str(), edge.member.as_str()))
+        {
+            desired.memberships.insert((*current_edge).clone());
+        }
+    }
+}
+
 /// Merge currently owned ephemeral edges into an ordinary policy's desired
 /// graph. Callers must hold both the in-process and PostgreSQL advisory locks.
 pub async fn compose_effective_graph(
@@ -1451,7 +1487,14 @@ async fn compose_effective_graph_from_resources(
         }
         for membership in &resolved.memberships {
             let missing_granted_role = !desired.roles.contains_key(&membership.role);
-            let missing_subject = !desired.roles.contains_key(&membership.member);
+            let declared_subject = desired.roles.contains_key(&membership.member);
+            let retiring_subject = policy
+                .spec
+                .retirements
+                .iter()
+                .any(|retirement| retirement.role == membership.member);
+            let missing_subject = retiring_subject
+                || (!declared_subject && resolved.subject_mode == EphemeralSubjectMode::Declared);
             if missing_granted_role || missing_subject {
                 let relationship = match (missing_granted_role, missing_subject) {
                     (true, true) => "granted role and subject",
@@ -1478,7 +1521,12 @@ async fn compose_effective_graph_from_resources(
                 )));
             }
             additional_roles.insert(membership.role.clone());
-            additional_roles.insert(membership.member.clone());
+            // Membership inspection starts from the granted role. Adding an
+            // undeclared login to the role scope would also inspect its ACLs
+            // and lifecycle, which this grant does not manage.
+            if declared_subject {
+                additional_roles.insert(membership.member.clone());
+            }
             let edge = pgroles_core::model::MembershipEdge {
                 role: membership.role.clone(),
                 member: membership.member.clone(),
@@ -1797,6 +1845,28 @@ async fn apply_scoped_memberships_under_lock(
                         "membership roles {} and {} must already exist in PostgreSQL",
                         membership.member, membership.role
                     )));
+                }
+                if resolved.subject_mode == EphemeralSubjectMode::ExistingLogin {
+                    if !current
+                        .roles
+                        .get(&membership.member)
+                        .is_some_and(|role| role.login)
+                    {
+                        return Err(EphemeralError::Invalid(format!(
+                            "ephemeral access subject {} must be an existing PostgreSQL login",
+                            membership.member
+                        )));
+                    }
+                    if manifest
+                        .retirements
+                        .iter()
+                        .any(|retirement| retirement.role == membership.member)
+                    {
+                        return Err(EphemeralError::Invalid(format!(
+                            "ephemeral access subject {} is scheduled for retirement",
+                            membership.member
+                        )));
+                    }
                 }
                 if durable_by_key.contains_key(&key) {
                     return Err(EphemeralError::Invalid(format!(
@@ -2301,6 +2371,7 @@ mod tests {
             target_database_fingerprint: "sha256:database".into(),
             granted_duration: "30s".into(),
             bundle_encoding: crate::crd::EPHEMERAL_BUNDLE_ENCODING_V1.into(),
+            subject_mode: EphemeralSubjectMode::Declared,
             bundle_hash: String::new(),
             memberships: vec![ResolvedEphemeralMembership {
                 role: "editor".into(),
@@ -2414,6 +2485,7 @@ mod tests {
             target_database_fingerprint: "sha256:database".into(),
             granted_duration: "1800s".into(),
             bundle_encoding: crate::crd::EPHEMERAL_BUNDLE_ENCODING_V1.into(),
+            subject_mode: EphemeralSubjectMode::Declared,
             bundle_hash: "sha256:bundle".into(),
             memberships: Vec::new(),
         };

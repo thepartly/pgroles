@@ -106,6 +106,15 @@
           ],
           "type": "object"
         },
+        "subjectMode": {
+          "default": "Declared",
+          "description": "Whether subject roles must be declared or may be existing PostgreSQL logins.",
+          "enum": [
+            "Declared",
+            "ExistingLogin"
+          ],
+          "type": "string"
+        },
         "suspend": {
           "default": false,
           "description": "Stops admission of new access through this policy while retaining revocation handling.",

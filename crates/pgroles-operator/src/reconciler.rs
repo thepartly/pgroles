@@ -11,6 +11,7 @@
 //! 2. **PostgreSQL advisory lock** — [`crate::advisory::try_acquire`] prevents
 //!    concurrent operations across multiple operator replicas.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -368,6 +369,7 @@ where
 #[derive(Debug, Default)]
 struct ParentHandoff {
     overlay_edges: Vec<pgroles_core::model::MembershipEdge>,
+    unmanaged_overlay_subjects: BTreeSet<String>,
     target_identity: Option<pgroles_core::approval::TargetIdentity>,
 }
 
@@ -1384,6 +1386,7 @@ async fn reconcile_apply_inner(
                     identity,
                     target_identity,
                     overlay_edges: &handoff.overlay_edges,
+                    unmanaged_overlay_subjects: &handoff.unmanaged_overlay_subjects,
                     gate: crate::candidate::parent_gate(parent_outcome, actionable.is_some()),
                 };
                 // Candidates written earlier in the pass hold current results,
@@ -1566,6 +1569,12 @@ async fn apply_under_lock(
     // policy does not declare. This is the input to the candidate
     // overlay-overlap rule (ADR-001 Decision 6).
     handoff.overlay_edges = overlay_edges(desired, &effective_desired);
+    handoff.unmanaged_overlay_subjects = handoff
+        .overlay_edges
+        .iter()
+        .filter(|edge| !desired.roles.contains_key(&edge.member))
+        .map(|edge| edge.member.clone())
+        .collect();
 
     // 6. Inspect current state from the database.
     let has_database_grants = expanded
@@ -1600,6 +1609,11 @@ async fn apply_under_lock(
         );
     }
     let current = inspection.graph;
+    crate::ephemeral::retain_live_unmanaged_memberships(
+        &mut effective_desired,
+        &current,
+        &handoff.overlay_edges,
+    );
 
     // 6b. Pre-flight: validate that every schema referenced by the policy
     // exists in the target database. This turns a mid-transaction

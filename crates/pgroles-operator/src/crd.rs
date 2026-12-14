@@ -1674,6 +1674,9 @@ pub struct EphemeralAccessPolicySpec {
     #[schemars(length(min = 1, max = 32))]
     /// Role memberships that this policy permits a subject to request.
     pub memberships: Vec<EphemeralMembership>,
+    #[serde(default)]
+    /// Whether subject roles must be declared or may be existing PostgreSQL logins.
+    pub subject_mode: EphemeralSubjectMode,
     #[schemars(length(max = 64), regex(pattern = r"^([0-9]+[smh])+$"))]
     /// Longest permitted access duration, using s, m, and h units.
     pub maximum_duration: String,
@@ -1700,6 +1703,19 @@ pub struct EphemeralAccessPolicySpec {
     #[schemars(length(max = 2048))]
     /// Optional explanation of the access this policy provides.
     pub description: Option<String>,
+}
+
+#[derive(JsonSchema, Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum EphemeralSubjectMode {
+    #[default]
+    Declared,
+    ExistingLogin,
+}
+
+impl EphemeralSubjectMode {
+    fn is_declared(&self) -> bool {
+        *self == Self::Declared
+    }
 }
 
 fn default_pending_request_ttl() -> String {
@@ -1974,6 +1990,9 @@ pub struct ResolvedEphemeralAccess {
     #[schemars(length(max = 71))]
     /// SHA-256 digest of the canonical target and membership bundle.
     pub bundle_hash: String,
+    #[serde(default, skip_serializing_if = "EphemeralSubjectMode::is_declared")]
+    /// Subject eligibility mode at resolution.
+    pub subject_mode: EphemeralSubjectMode,
     #[schemars(length(max = 32))]
     /// Exact membership edges frozen for activation and revocation.
     pub memberships: Vec<ResolvedEphemeralMembership>,
@@ -1999,6 +2018,8 @@ struct CanonicalEphemeralBundle<'a> {
     membership_semantics: &'a str,
     target_database_fingerprint: &'a str,
     memberships: &'a [ResolvedEphemeralMembership],
+    #[serde(skip_serializing_if = "EphemeralSubjectMode::is_declared")]
+    subject_mode: EphemeralSubjectMode,
 }
 
 impl ResolvedEphemeralAccess {
@@ -2010,6 +2031,7 @@ impl ResolvedEphemeralAccess {
             membership_semantics: EPHEMERAL_MEMBERSHIP_SEMANTICS_V1,
             target_database_fingerprint: &self.target_database_fingerprint,
             memberships: &memberships,
+            subject_mode: self.subject_mode,
         })
         .expect("canonical ephemeral bundle is serializable")
     }
@@ -7112,6 +7134,7 @@ retirements:
             target_database_fingerprint: "sha256:database".into(),
             granted_duration: "1800s".into(),
             bundle_encoding: EPHEMERAL_BUNDLE_ENCODING_V1.into(),
+            subject_mode: EphemeralSubjectMode::Declared,
             bundle_hash: String::new(),
             memberships,
         }
@@ -7155,6 +7178,31 @@ retirements:
         assert_ne!(
             original.compute_bundle_hash(),
             changed.compute_bundle_hash()
+        );
+    }
+
+    #[test]
+    fn ephemeral_subject_mode_is_bound_without_changing_legacy_hashes() {
+        let declared = resolved_bundle(Vec::new());
+        let mut existing_login = declared.clone();
+        existing_login.subject_mode = EphemeralSubjectMode::ExistingLogin;
+        assert_ne!(
+            declared.compute_bundle_hash(),
+            existing_login.compute_bundle_hash()
+        );
+
+        let legacy = serde_json::to_value(&declared).unwrap();
+        assert!(legacy.get("subjectMode").is_none());
+        let round_trip: ResolvedEphemeralAccess = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            round_trip.compute_bundle_hash(),
+            declared.compute_bundle_hash()
+        );
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&declared.canonical_bundle_bytes())
+                .unwrap()
+                .get("subjectMode")
+                .is_none()
         );
     }
 
