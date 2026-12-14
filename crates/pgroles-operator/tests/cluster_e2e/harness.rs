@@ -14,8 +14,8 @@ use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::runtime::wait::{await_condition, conditions};
 use kube::{Client, Resource, ResourceExt};
 use pgroles_operator::crd::{
-    PlanPhase, PolicyCondition, PostgresPolicy, PostgresPolicyCandidate, PostgresPolicyPlan,
-    REQUESTED_RECONCILE_ANNOTATION, SqlCompression,
+    EphemeralAccessPolicy, EphemeralAccessRequest, PlanPhase, PolicyCondition, PostgresPolicy,
+    PostgresPolicyCandidate, PostgresPolicyPlan, REQUESTED_RECONCILE_ANNOTATION, SqlCompression,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -31,6 +31,8 @@ const POLICY_LABEL: &str = "pgroles.io/policy";
 pub struct Scenario {
     pub client: Client,
     pub db: PgPool,
+    access_policies: Mutex<Vec<String>>,
+    requests: Mutex<Vec<String>>,
     policies: Mutex<Vec<String>>,
     candidates: Mutex<Vec<String>>,
     secrets: Mutex<Vec<String>>,
@@ -51,6 +53,8 @@ where
     let scenario = Arc::new(Scenario {
         client,
         db,
+        access_policies: Mutex::default(),
+        requests: Mutex::default(),
         policies: Mutex::default(),
         candidates: Mutex::default(),
         secrets: Mutex::default(),
@@ -179,6 +183,26 @@ impl Scenario {
             .create(&PostParams::default(), &secret)
             .await
             .unwrap();
+    }
+
+    pub async fn create_access_policy(
+        &self,
+        policy: EphemeralAccessPolicy,
+    ) -> Api<EphemeralAccessPolicy> {
+        let api = Api::namespaced(self.client.clone(), NAMESPACE);
+        api.create(&PostParams::default(), &policy).await.unwrap();
+        self.access_policies.lock().unwrap().push(policy.name_any());
+        api
+    }
+
+    pub async fn create_request(
+        &self,
+        request: EphemeralAccessRequest,
+    ) -> Api<EphemeralAccessRequest> {
+        let api = Api::namespaced(self.client.clone(), NAMESPACE);
+        api.create(&PostParams::default(), &request).await.unwrap();
+        self.requests.lock().unwrap().push(request.name_any());
+        api
     }
 
     pub async fn create_policy(&self, name: &str, spec: Value) -> PostgresPolicy {
@@ -490,6 +514,22 @@ impl Scenario {
     }
 
     async fn cleanup(&self) {
+        let requests = self.requests.lock().unwrap().clone();
+        for name in requests {
+            delete_and_wait(
+                &Api::<EphemeralAccessRequest>::namespaced(self.client.clone(), NAMESPACE),
+                &name,
+            )
+            .await;
+        }
+        let access_policies = self.access_policies.lock().unwrap().clone();
+        for name in access_policies {
+            delete_and_wait(
+                &Api::<EphemeralAccessPolicy>::namespaced(self.client.clone(), NAMESPACE),
+                &name,
+            )
+            .await;
+        }
         let candidates = self.candidates.lock().unwrap().clone();
         for name in candidates {
             delete_and_wait(&self.candidates(), &name).await;
@@ -562,7 +602,7 @@ pub fn is_actionable(plan: &PostgresPolicyPlan) -> bool {
         .is_some_and(|s| matches!(s.phase, PlanPhase::Pending | PlanPhase::Approved))
 }
 
-async fn delete_and_wait<K>(api: &Api<K>, name: &str)
+pub async fn delete_and_wait<K>(api: &Api<K>, name: &str)
 where
     K: Resource + Clone + DeserializeOwned + std::fmt::Debug + Send + 'static,
 {
