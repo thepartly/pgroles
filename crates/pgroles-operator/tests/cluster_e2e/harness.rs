@@ -11,6 +11,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use k8s_openapi::api::core::v1::{ConfigMap, Pod, Secret};
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
+use kube::core::{ApiResource, DynamicObject};
 use kube::runtime::wait::{await_condition, conditions};
 use kube::{Client, Resource, ResourceExt};
 use pgroles_operator::crd::{
@@ -231,12 +232,13 @@ impl Scenario {
             spec["target"] =
                 json!({"connectionRef": {"secretName": secret, "key": "DATABASE_URL"}});
         }
-        let candidate = PostgresPolicyCandidate::new(
-            name,
-            serde_json::from_value(spec).expect("a well-formed candidate spec"),
-        );
+        // Preserve omitted fields as a submitted manifest would. A typed
+        // round trip inserts explicit null role options, which break CEL
+        // spec equality on Kubernetes 1.31 during owner-reference updates.
+        let resource = ApiResource::erase::<PostgresPolicyCandidate>(&());
+        let candidate = DynamicObject::new(name, &resource).data(json!({"spec":spec}));
         self.candidates.lock().unwrap().push(name.to_string());
-        self.candidates()
+        Api::<DynamicObject>::namespaced_with(self.client.clone(), NAMESPACE, &resource)
             .create(&PostParams::default(), &candidate)
             .await
             .unwrap();
