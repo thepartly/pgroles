@@ -395,7 +395,7 @@
         },
         {
           "message": "request conditions must use a declared lifecycle or decision type",
-          "rule": "self.conditions.all(c, c.type in ['Approved', 'Denied', 'Resolved', 'Ready', 'Applied'])"
+          "rule": "self.conditions.all(c, c.type in ['Approved', 'Denied', 'Resolved', 'Ready', 'Applied', 'EphemeralMembershipConflict'])"
         }
       ]
     }

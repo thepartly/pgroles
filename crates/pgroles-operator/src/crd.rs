@@ -1862,7 +1862,7 @@ pub struct DecisionActor {
         "self.conditions.exists(c, (c.type == 'Approved' || c.type == 'Denied') && c.status == 'True') == has(self.decidedBy)"
     ).message("a terminal approval decision and decidedBy identity must be recorded together"),
     validation = Rule::new(
-        "self.conditions.all(c, c.type in ['Approved', 'Denied', 'Resolved', 'Ready', 'Applied'])"
+        "self.conditions.all(c, c.type in ['Approved', 'Denied', 'Resolved', 'Ready', 'Applied', 'EphemeralMembershipConflict'])"
     ).message("request conditions must use a declared lifecycle or decision type")
 )]
 #[serde(rename_all = "camelCase")]

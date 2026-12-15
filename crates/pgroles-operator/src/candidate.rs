@@ -850,7 +850,7 @@ async fn shared_inspection(
 async fn plan_candidate(
     ctx: &OperatorContext,
     policy: &PostgresPolicy,
-    candidate: &PostgresPolicyCandidate,
+    candidate: &mut PostgresPolicyCandidate,
     planning: &CandidatePlanning<'_>,
     overlay_pairs: &BTreeSet<EffectPair>,
     shared: &SharedInspection,
@@ -887,14 +887,13 @@ async fn plan_candidate(
 async fn plan_against_target(
     ctx: &OperatorContext,
     policy: &PostgresPolicy,
-    candidate: &PostgresPolicyCandidate,
+    candidate: &mut PostgresPolicyCandidate,
     overlay_pairs: &BTreeSet<EffectPair>,
     target: &CandidateTargetContext<'_>,
     inputs: CandidateInputs,
     namespace: &str,
     shared: &SharedInspection,
 ) -> Result<CandidateOutcome, ReconcileError> {
-    let content = &candidate.spec.content;
     let CandidateInputs {
         manifest,
         expanded,
@@ -907,11 +906,23 @@ async fn plan_against_target(
         return Err(ReconcileError::UnsatisfiableWildcardGrant(message));
     }
     let current = inspection.graph;
-    crate::ephemeral::retain_live_unmanaged_memberships(
+    let conflicts = crate::ephemeral::retain_live_unmanaged_memberships(
         &mut desired,
         &current,
         &unmanaged_overlays,
-    )?;
+    );
+    if conflicts.needs_update(
+        candidate
+            .status
+            .as_ref()
+            .map_or(&[], |s| s.conditions.as_slice()),
+    ) {
+        write_status(ctx, candidate, |status| {
+            conflicts.report(&mut status.conditions)
+        })
+        .await?;
+    }
+    let content = &candidate.spec.content;
 
     crate::reconciler::validate_referenced_schemas_exist(target.pool(), &expanded).await?;
 
@@ -933,6 +944,7 @@ async fn plan_against_target(
         reconciliation_mode,
     );
 
+    conflicts.exclude_changes(&mut changes);
     // Read-only password resolution. Generated Secrets are named for the
     // parent policy because that is what promotion would create; nothing is
     // written here in any state.
@@ -2792,17 +2804,14 @@ mod tests {
         current.memberships.insert(live_edge.clone());
 
         let mut desired = inputs.desired;
-        let error = crate::ephemeral::retain_live_unmanaged_memberships(
+        let conflicts = crate::ephemeral::retain_live_unmanaged_memberships(
             &mut desired,
             &current,
             &inputs.unmanaged_overlays,
-        )
-        .expect_err("expanded membership must block candidate planning");
-        assert!(
-            error
-                .to_string()
-                .contains("conflicts with approved options")
         );
+        let mut conditions = Vec::new();
+        conflicts.report(&mut conditions);
+        assert_eq!(conditions[0].condition_type, "EphemeralMembershipConflict");
         assert!(desired.memberships.contains(&overlay[0]));
         assert!(!desired.memberships.contains(&live_edge));
 
@@ -2814,8 +2823,7 @@ mod tests {
             &mut desired,
             &current,
             &inputs.unmanaged_overlays,
-        )
-        .expect("missing grant");
+        );
         assert!(!desired.memberships.contains(&overlay[0]));
     }
 

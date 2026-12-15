@@ -359,20 +359,109 @@ async fn reconciliation_and_revocation_follow_the_original_login_after_a_rename(
 }
 
 #[tokio::test]
-async fn expanded_live_membership_blocks_ordinary_planning() {
+async fn option_conflict_leaves_the_lease_alone_and_allows_unrelated_changes() {
     scenario(|s| async move {
         setup(&s).await;
         entitlement(&s, ACCESS, true, "Automatic").await;
         let api = activate(&s, "cel-drift", "30m", "1800s").await;
         s.sql("GRANT cel_editor TO cel_login WITH ADMIN TRUE, INHERIT TRUE")
             .await;
+        const CONFLICT: &str = "EphemeralMembershipConflict";
+        s.owns_roles(&["cel_unrelated"]);
+        let roles = json!([{"name":EDITOR,"login":false},{"name":"cel_unrelated","login":false}]);
+        s.patch_policy_spec(TARGET, json!({"roles":roles})).await;
         s.reconcile(TARGET).await;
-        let policy = s.wait_policy_ready(TARGET, "False", "InvalidSpec").await;
-        assert!(policy.status.unwrap().conditions.iter().any(|c| {
-            c.message
-                .as_deref()
-                .is_some_and(|m| m.contains("conflicts with approved options"))
-        }));
+        let policy = s.wait_policy_ready(TARGET, "True", "Reconciled").await;
+        assert!(
+            policy
+                .status
+                .unwrap()
+                .conditions
+                .iter()
+                .any(|c| c.condition_type == CONFLICT && c.status == "True")
+        );
+        s.wait_for(&api, "cel-drift", "options mismatch", |r| {
+            r.status.as_ref().is_some_and(|status| {
+                status.conditions.iter().any(|c| {
+                    c.condition_type == CONFLICT && c.reason.as_deref() == Some("OptionsMismatch")
+                })
+            })
+        })
+        .await;
+        assert!(
+            s.query_bool("SELECT to_regrole('cel_unrelated') IS NOT NULL")
+                .await
+        );
+        assert!(
+            s.query_bool(
+                "SELECT admin_option AND inherit_option FROM pg_auth_members
+            WHERE roleid='cel_editor'::regrole AND member='cel_login'::regrole"
+            )
+            .await
+        );
+
+        let mut proposed = roles;
+        proposed
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"cel_proposed","login":false}));
+        s.create_candidate("cel-drift-preview", TARGET, json!({"roles":proposed}), None)
+            .await;
+        let preview = s
+            .wait_candidate_ready("cel-drift-preview", "True", "Planned")
+            .await;
+        let sql = s
+            .plan_sql(&crate::harness::candidate_plan(&preview).unwrap())
+            .await;
+        assert!(sql.contains("cel_proposed"));
+        assert!(!sql.contains(LOGIN));
+        assert!(
+            preview
+                .status
+                .unwrap()
+                .conditions
+                .iter()
+                .any(|c| c.condition_type == CONFLICT && c.status == "True")
+        );
+
+        s.sql(
+            "REVOKE ADMIN OPTION FOR cel_editor FROM cel_login;
+               GRANT cel_editor TO cel_login WITH INHERIT FALSE",
+        )
+        .await;
+        let repaired = s.reconcile(TARGET).await;
+        assert!(
+            !repaired
+                .status
+                .unwrap()
+                .conditions
+                .iter()
+                .any(|c| c.condition_type == CONFLICT)
+        );
+        s.wait_for(&api, "cel-drift", "request conflict cleared", |r| {
+            r.status.as_ref().is_some_and(|status| {
+                !status
+                    .conditions
+                    .iter()
+                    .any(|c| c.condition_type == CONFLICT)
+            })
+        })
+        .await;
+        s.wait_for(
+            &s.candidates(),
+            "cel-drift-preview",
+            "preview conflict cleared",
+            |p| {
+                p.status.as_ref().is_some_and(|status| {
+                    !status
+                        .conditions
+                        .iter()
+                        .any(|c| c.condition_type == CONFLICT)
+                })
+            },
+        )
+        .await;
+        assert!(s.is_member(LOGIN, EDITOR).await);
         delete_and_wait(&api, "cel-drift").await;
         assert!(!s.is_member(LOGIN, EDITOR).await);
     })
@@ -428,6 +517,32 @@ async fn switching_to_existing_login_requires_a_fresh_request_after_rejection() 
         assert!(!s.is_member(LOGIN, EDITOR).await);
         delete_and_wait(&api, "cel-before").await;
         activate(&s, "cel-after", "30m", "1800s").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn provisioning_a_missing_login_allows_the_original_request_to_retry() {
+    scenario(|s| async move {
+        setup(&s).await;
+        entitlement(&s, ACCESS, true, "Automatic").await;
+        s.sql("DROP ROLE cel_login").await;
+        let api = request(&s, "cel-late", ACCESS, LOGIN, "30m").await;
+        s.wait_for(&api, "cel-late", "login missing", |r| {
+            r.status
+                .as_ref()
+                .and_then(|s| s.last_error.as_deref())
+                .is_some_and(|e| e.contains("must already exist in PostgreSQL"))
+        })
+        .await;
+        s.sql("CREATE ROLE cel_login LOGIN").await;
+        s.wait_for(&api, "cel-late", "retry activated", |r| {
+            r.status
+                .as_ref()
+                .is_some_and(|status| status.phase == Phase::Active)
+        })
+        .await;
+        assert!(s.is_member(LOGIN, EDITOR).await);
     })
     .await;
 }

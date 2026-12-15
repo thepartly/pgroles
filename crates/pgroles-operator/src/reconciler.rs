@@ -1570,7 +1570,6 @@ async fn apply_under_lock(
     // policy does not declare. This is the input to the candidate
     // overlay-overlap rule (ADR-001 Decision 6).
     handoff.overlay_edges = overlay_edges(desired, &effective_desired);
-    handoff.existing_login_edges = ephemeral_roles.existing_logins;
 
     // 6. Inspect current state from the database.
     let has_database_grants = expanded
@@ -1585,7 +1584,7 @@ async fn apply_under_lock(
                     .iter()
                     .map(|retirement| retirement.role.clone()),
             )
-            .with_additional_roles(ephemeral_roles.additional_roles);
+            .with_additional_roles(ephemeral_roles.additional_roles.iter().cloned());
     let inspection = pgroles_inspect::inspect_with_diagnostics(pool, &inspect_config).await?;
     ctx.observability.record_inspection(&inspection.stats);
     // Unsatisfiable wildcard grants mean the desired state cannot be reliably
@@ -1605,11 +1604,24 @@ async fn apply_under_lock(
         );
     }
     let current = inspection.graph;
-    crate::ephemeral::retain_live_unmanaged_memberships(
+    let conflicts = crate::ephemeral::retain_live_unmanaged_memberships(
         &mut effective_desired,
         &current,
-        &handoff.existing_login_edges,
-    )?;
+        &ephemeral_roles.existing_logins,
+    );
+    conflicts.report_requests(ctx, &ephemeral_roles).await;
+    handoff.existing_login_edges = ephemeral_roles.existing_logins;
+    if conflicts.needs_update(
+        resource
+            .status
+            .as_ref()
+            .map_or(&[], |s| s.conditions.as_slice()),
+    ) {
+        update_status(ctx, resource, |status| {
+            conflicts.report(&mut status.conditions)
+        })
+        .await?;
+    }
 
     // 6b. Pre-flight: validate that every schema referenced by the policy
     // exists in the target database. This turns a mid-transaction
@@ -1643,6 +1655,7 @@ async fn apply_under_lock(
         reconciliation_mode,
     );
 
+    conflicts.exclude_changes(&mut changes);
     let plan_warnings = plan_advisory_warnings(
         manifest,
         expanded,

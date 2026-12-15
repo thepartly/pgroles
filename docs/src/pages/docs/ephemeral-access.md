@@ -79,12 +79,16 @@ revocation follow the original OID across renames. A replacement receives
 no lease protection. Authoritative reconciliation may remove its independent
 grant as drift. Scoped revocation leaves that grant alone.
 
-Planning stops if a live temporary membership has different `ADMIN` or
-`INHERIT` options from the approved bundle. Investigate the grant and restore
-the approved options or revoke the lease. A conflict alone does not remove
-excess privileges. Ordinary reconciliation never recreates a missing
-`ExistingLogin` grant. Drain active
-`ExistingLogin` grants before downgrading to an older controller.
+When a live temporary membership has different `ADMIN` or `INHERIT` options
+from the approved bundle, look for `EphemeralMembershipConflict=True` on
+the request, target policy and affected candidate previews. Reconciliation
+leaves the conflicting membership untouched and continues with unrelated
+changes. Excess privileges can remain active. Investigate the grant and
+restore the approved options or revoke the lease. The condition clears on
+the next reconciliation after repair. Ordinary reconciliation never
+recreates a missing `ExistingLogin` grant.
+
+Drain active `ExistingLogin` grants before downgrading to an older controller.
 
 Ephemeral memberships never include
 `ADMIN OPTION`: the subject can use the granted role but cannot grant it to
@@ -104,9 +108,11 @@ therefore requires a globally `NOINHERIT` subject.
 Before first resolution, the cluster pending limit
 (`EPHEMERAL_ACCESS_MAX_PENDING_TTL`, default `1h`) runs from request creation.
 An unresolved request reaching that limit becomes `Cancelled` with
-`ResolutionExpired`. If a request previously recorded `Resolved=False`
-(including during suspension) and would now resolve as `ExistingLogin`, it
-becomes `Cancelled` with `ResubmissionRequired`. Submit a fresh request.
+`ResolutionExpired`. Requests can retry while a login is being provisioned,
+a policy is suspended or a new generation awaits acceptance. If the
+controller rejected an undeclared subject under `Declared` and the request
+would now resolve as `ExistingLogin`, it cancels the request with
+`ResubmissionRequired`. Submit a fresh request through admission.
 
 After resolution, `pendingRequestTTL` defaults to `15m` when omitted: a request that is not
 approved within that window becomes `ApprovalExpired` and cannot be revived.

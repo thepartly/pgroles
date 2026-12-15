@@ -77,6 +77,8 @@ pub enum EphemeralError {
     Context(#[from] Box<ContextError>),
     #[error("invalid ephemeral access resource: {0}")]
     Invalid(String),
+    #[error("subject role {0} is not in the expanded target policy")]
+    UndeclaredSubject(String),
     #[error("waiting for {0} request(s) to be revoked")]
     PendingCleanup(usize),
     #[error("ephemeral request index unavailable: {0}")]
@@ -544,6 +546,9 @@ pub async fn reconcile_access_request(
         match event {
             FinalizerEvent::Apply(request) => {
                 match reconcile_access_request_apply(&request, &ctx).await {
+                    Err(error @ EphemeralError::UndeclaredSubject(_)) => {
+                        update_request_validation_error(&request, &ctx, &error.to_string()).await
+                    }
                     Err(EphemeralError::Invalid(message)) => {
                         update_request_validation_error(&request, &ctx, &message).await
                     }
@@ -621,18 +626,30 @@ async fn reconcile_access_request_apply(
             )
             .await;
         }
-        let (resolved, approval_deadline, mode, suspended) =
-            match resolve_request(request, ctx).await {
-                Ok(resolved) => resolved,
-                Err(EphemeralError::Invalid(message)) => {
-                    return update_request_resolution_failure(request, ctx, &message).await;
-                }
-                Err(error) => return Err(error),
-            };
+        let (resolved, approval_deadline, mode, suspended) = match resolve_request(request, ctx)
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(EphemeralError::Invalid(message)) => {
+                return update_request_resolution_failure(request, ctx, "InvalidRequest", &message)
+                    .await;
+            }
+            Err(error @ EphemeralError::UndeclaredSubject(_)) => {
+                return update_request_resolution_failure(
+                    request,
+                    ctx,
+                    "SubjectNotDeclared",
+                    &error.to_string(),
+                )
+                .await;
+            }
+            Err(error) => return Err(error),
+        };
         if suspended {
             return update_request_resolution_failure(
                 request,
                 ctx,
+                "Suspended",
                 "access policy or target PostgresPolicy is suspended",
             )
             .await;
@@ -640,16 +657,14 @@ async fn reconcile_access_request_apply(
         // A retry does not pass through CREATE admission again. In particular,
         // a rejected Declared request must not become a new login lease.
         if resolved.subject_mode == EphemeralSubjectMode::ExistingLogin
-            && status.conditions.iter().any(|condition| {
-                condition.condition_type == "Resolved" && condition.status == "False"
-            })
+            && previously_undeclared(request)
         {
             return cancel_unresolved(
                 request,
                 ctx,
                 &mut status,
                 "ResubmissionRequired",
-                "Submit a fresh ExistingLogin request after failed resolution",
+                "Submit a fresh ExistingLogin request after a Declared subject rejection",
             )
             .await;
         }
@@ -1123,10 +1138,9 @@ async fn resolve_request(
         && !resolving_existing_login
         && !target_roles.contains_key(request.spec.subject.role.as_str())
     {
-        return Err(EphemeralError::Invalid(format!(
-            "subject role {} is not in the expanded target policy",
-            request.spec.subject.role
-        )));
+        return Err(EphemeralError::UndeclaredSubject(
+            request.spec.subject.role.clone(),
+        ));
     }
     let requested = match request
         .spec
@@ -1276,17 +1290,40 @@ async fn cancel_unresolved(
     Ok(Action::await_change())
 }
 
+fn previously_undeclared(request: &EphemeralAccessRequest) -> bool {
+    let Some(condition) = request.status.as_ref().and_then(|status| {
+        status
+            .conditions
+            .iter()
+            .find(|c| c.condition_type == "Resolved" && c.status == "False")
+    }) else {
+        return false;
+    };
+    match condition.reason.as_deref() {
+        Some("SubjectNotDeclared") => true,
+        // Older controllers used InvalidRequest for every resolution error.
+        Some("InvalidRequest") => {
+            let rejection = EphemeralError::UndeclaredSubject(request.spec.subject.role.clone());
+            condition.message.as_deref() == Some(rejection.to_string().as_str())
+        }
+        _ => false,
+    }
+}
+
 async fn update_request_resolution_failure(
     request: &EphemeralAccessRequest,
     ctx: &OperatorContext,
+    reason: &str,
     message: &str,
 ) -> Result<Action, EphemeralError> {
     let mut status = request.status.clone().unwrap_or_default();
     status.last_error = Some(truncate_utf8(message, 4096));
-    let reason = if message.contains("suspended") {
-        "Suspended"
+    // Keep the admission boundary across intermediate retries, including
+    // the window before the new policy generation has been accepted.
+    let reason = if previously_undeclared(request) {
+        "SubjectNotDeclared"
     } else {
-        "InvalidRequest"
+        reason
     };
     set_condition(
         &mut status.conditions,
@@ -1320,6 +1357,12 @@ async fn transition_request(
 ) -> Result<(), EphemeralError> {
     let previous = status.phase;
     status.phase = phase;
+    if !matches!(
+        phase,
+        EphemeralAccessRequestPhase::Active | EphemeralAccessRequestPhase::Applying
+    ) {
+        status.conditions.retain(|c| c.condition_type != CONFLICT);
+    }
     status.last_error = None;
     set_condition(
         &mut status.conditions,
@@ -1462,9 +1505,10 @@ pub(crate) fn retain_live_unmanaged_memberships(
     desired: &mut pgroles_core::model::RoleGraph,
     current: &pgroles_core::model::RoleGraph,
     overlays: &BTreeSet<pgroles_core::model::MembershipEdge>,
-) -> Result<(), ReconcileError> {
+) -> MembershipConflicts {
+    let mut conflicts = MembershipConflicts::default();
     if overlays.is_empty() {
-        return Ok(());
+        return conflicts;
     }
     let live: BTreeMap<_, _> = current
         .memberships
@@ -1480,19 +1524,97 @@ pub(crate) fn retain_live_unmanaged_memberships(
                 desired.memberships.remove(edge);
             }
             Some(actual) if *actual != edge => {
-                return Err(ReconcileError::InvalidSpec(format!(
+                conflicts.0.insert(graph_membership_key(edge), format!(
                     "ExistingLogin membership {} -> {} conflicts with approved options: expected ADMIN {}, INHERIT {}; found ADMIN {}, INHERIT {}",
                     edge.member, edge.role, edge.admin, edge.inherit, actual.admin, actual.inherit
-                )));
+                ));
             }
             Some(_) => {}
         }
     }
-    Ok(())
+    conflicts
+}
+
+const CONFLICT: &str = "EphemeralMembershipConflict";
+
+#[derive(Default)]
+pub(crate) struct MembershipConflicts(BTreeMap<MembershipKey, String>);
+
+impl MembershipConflicts {
+    // Keep the real catalog graph for authority checks. Omitting just the
+    // desired edge would schedule a revoke in authoritative mode.
+    pub(crate) fn exclude_changes(&self, changes: &mut Vec<pgroles_core::diff::Change>) {
+        use pgroles_core::diff::Change;
+        if self.0.is_empty() {
+            return;
+        }
+        changes.retain(|change| match change {
+            Change::AddMember { role, member, .. }
+            | Change::RemoveMember { role, member, .. }
+            | Change::UpdateMemberOptions { role, member, .. } => {
+                !self.0.contains_key(&(role.clone(), member.clone()))
+            }
+            _ => true,
+        });
+    }
+
+    pub(crate) fn needs_update(&self, conditions: &[PolicyCondition]) -> bool {
+        conditions
+            .iter()
+            .find(|c| c.condition_type == CONFLICT)
+            .and_then(|c| c.message.as_ref())
+            != self.0.values().next()
+    }
+
+    pub(crate) fn report(&self, conditions: &mut Vec<PolicyCondition>) {
+        if let Some(message) = self.0.values().next() {
+            crate::crd::set_condition_in(
+                conditions,
+                PolicyCondition {
+                    condition_type: CONFLICT.into(),
+                    status: "True".into(),
+                    reason: Some("OptionsMismatch".into()),
+                    message: Some(message.clone()),
+                    last_transition_time: Some(crate::crd::now_rfc3339()),
+                },
+            );
+        } else {
+            conditions.retain(|c| c.condition_type != CONFLICT);
+        }
+    }
+
+    pub(crate) async fn report_requests(&self, ctx: &OperatorContext, overlay: &EphemeralOverlay) {
+        for (request, keys) in &overlay.owners {
+            let Some(status) = request.status.as_ref() else {
+                continue;
+            };
+            let message = keys.iter().find_map(|key| self.0.get(key));
+            let previous = status
+                .conditions
+                .iter()
+                .find(|c| c.condition_type == CONFLICT);
+            if previous.and_then(|c| c.message.as_ref()) == message {
+                continue;
+            }
+            let mut status = status.clone();
+            if let Some(message) = message {
+                set_condition(
+                    &mut status.conditions,
+                    access_condition(CONFLICT, true, "OptionsMismatch", message),
+                );
+            } else {
+                status.conditions.retain(|c| c.condition_type != CONFLICT);
+            }
+            if let Err(error) = patch_request_status(request, ctx, &status).await {
+                tracing::warn!(request = %request.name_any(), %error, "failed to report ephemeral membership conflict");
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct EphemeralOverlay {
+    owners: Vec<(EphemeralAccessRequest, Vec<MembershipKey>)>,
     pub additional_roles: BTreeSet<String>,
     pub existing_logins: BTreeSet<pgroles_core::model::MembershipEdge>,
 }
@@ -1621,12 +1743,14 @@ async fn compose_effective_graph_from_resources(
         let mut memberships = resolved.memberships.clone();
         if let Some(oid) = resolved.subject_oid {
             let Some(name) = names.get(&oid) else {
+                overlay.owners.push((request.clone(), Vec::new()));
                 continue;
             };
             for membership in &mut memberships {
                 membership.member.clone_from(name);
             }
         }
+        let mut owned = Vec::new();
         for membership in &memberships {
             let missing_granted_role = !desired.roles.contains_key(&membership.role);
             let declared_subject = desired.roles.contains_key(&membership.member);
@@ -1699,9 +1823,13 @@ async fn compose_effective_graph_from_resources(
                 )));
             }
             if resolved.subject_mode == EphemeralSubjectMode::ExistingLogin {
+                owned.push(key.clone());
                 overlay.existing_logins.insert(edge.clone());
             }
             overlays.insert(key, edge);
+        }
+        if resolved.subject_mode == EphemeralSubjectMode::ExistingLogin {
+            overlay.owners.push((request.clone(), owned));
         }
     }
     clear_role_retirement_blocked(&ctx.kube_client, policy).await?;
