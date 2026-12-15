@@ -911,7 +911,7 @@ async fn plan_against_target(
         &mut desired,
         &current,
         &unmanaged_overlays,
-    );
+    )?;
 
     crate::reconciler::validate_referenced_schemas_exist(target.pool(), &expanded).await?;
 
@@ -2734,7 +2734,7 @@ mod tests {
         let overlay = vec![MembershipEdge {
             role: "app_owner".to_string(),
             member: "grafana".to_string(),
-            inherit: true,
+            inherit: false,
             admin: false,
         }];
         let inputs = candidate_inputs(&candidate, &overlay, &BTreeSet::new()).expect("inputs");
@@ -2787,17 +2787,24 @@ mod tests {
 
         let mut current = pgroles_core::model::RoleGraph::default();
         let mut live_edge = overlay[0].clone();
-        live_edge.inherit = false;
+        live_edge.inherit = true;
+        live_edge.admin = true;
         current.memberships.insert(live_edge.clone());
 
         let mut desired = inputs.desired;
-        crate::ephemeral::retain_live_unmanaged_memberships(
+        let error = crate::ephemeral::retain_live_unmanaged_memberships(
             &mut desired,
             &current,
             &inputs.unmanaged_overlays,
+        )
+        .expect_err("expanded membership must block candidate planning");
+        assert!(
+            error
+                .to_string()
+                .contains("conflicts with approved options")
         );
-        assert!(desired.memberships.contains(&live_edge));
-        assert!(!desired.memberships.contains(&overlay[0]));
+        assert!(desired.memberships.contains(&overlay[0]));
+        assert!(!desired.memberships.contains(&live_edge));
 
         let mut desired = candidate_inputs(&candidate, &overlay, &unmanaged)
             .expect("inputs")
@@ -2807,7 +2814,8 @@ mod tests {
             &mut desired,
             &current,
             &inputs.unmanaged_overlays,
-        );
+        )
+        .expect("missing grant");
         assert!(!desired.memberships.contains(&overlay[0]));
     }
 

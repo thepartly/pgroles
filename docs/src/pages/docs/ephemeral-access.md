@@ -67,14 +67,23 @@ not create a login identity for a request. By default, `subjectMode: Declared`
 requires the subject in the expanded PostgresPolicy. Use
 `subjectMode: ExistingLogin` to accept an existing PostgreSQL login without
 adding it to durable policy. Before enabling this mode, enforce requester-to-login
-mapping through [admission or a trusted broker](/docs/ephemeral-access-security).
+mapping through admission or a trusted broker and
+[clear unresolved requests](/docs/ephemeral-access-security#switching-to-existinglogin).
 
 The controller records the login's PostgreSQL OID in
 `status.resolvedAccess.subjectOid` before approval and includes it in the
 bundle hash. It checks identity and LOGIN again at activation. A replacement
 login needs a new request. Declaring the login during a lease does not make
-its temporary membership permanent. Revocation follows the original OID
-across renames and leaves a same-name replacement alone. Drain active
+its temporary membership permanent. Reconciliation, candidate previews and
+revocation follow the original OID across renames. A replacement receives
+no lease protection. Authoritative reconciliation may remove its independent
+grant as drift. Scoped revocation leaves that grant alone.
+
+Planning stops if a live temporary membership has different `ADMIN` or
+`INHERIT` options from the approved bundle. Investigate the grant and restore
+the approved options or revoke the lease. A conflict alone does not remove
+excess privileges. Ordinary reconciliation never recreates a missing
+`ExistingLogin` grant. Drain active
 `ExistingLogin` grants before downgrading to an older controller.
 
 Ephemeral memberships never include
@@ -92,7 +101,14 @@ when its `inherit` already matches the subject role's global `INHERIT`; a
 mismatch is rejected naming both values. Set-role-only access on those versions
 therefore requires a globally `NOINHERIT` subject.
 
-`pendingRequestTTL` defaults to `15m` when omitted: a request that is not
+Before first resolution, the cluster pending limit
+(`EPHEMERAL_ACCESS_MAX_PENDING_TTL`, default `1h`) runs from request creation.
+An unresolved request reaching that limit becomes `Cancelled` with
+`ResolutionExpired`. If a request previously recorded `Resolved=False`
+(including during suspension) and would now resolve as `ExistingLogin`, it
+becomes `Cancelled` with `ResubmissionRequired`. Submit a fresh request.
+
+After resolution, `pendingRequestTTL` defaults to `15m` when omitted: a request that is not
 approved within that window becomes `ApprovalExpired` and cannot be revived.
 
 ### Cluster ceilings

@@ -209,6 +209,38 @@ is acceptable if it satisfies the same enforcement contract. Test create,
 approve, deny, delete, lifecycle-status, finalizer, and forged-identity paths
 before enabling user access.
 
+## Switching to ExistingLogin
+
+Admission checks on `CREATE` do not run again when the controller retries an
+old request. A request can exist without any status if the controller has
+not seen it yet. Before changing an existing access policy, freeze new
+requests for that policy from all writers, including brokers. Install and
+test the requester-to-login check above. Suspending the policy alone still
+allows requests to accumulate.
+
+Set `ns` and `policy` to the namespace and access policy name. List every
+request without an immutable bundle, including requests with no status.
+
+```sh
+kubectl -n "$ns" get ephemeralaccessrequests.pgroles.io -o json |
+  jq -r --arg policy "$policy" '
+    .items[] | select(.spec.accessPolicyRef.name == $policy and
+                      .status.resolvedAccess == null) |
+    [.metadata.name, .metadata.creationTimestamp, .spec.requestedBy.username,
+     .spec.subject.role, .status.lastError] | @tsv'
+```
+
+Review the results and delete each unresolved request by name while writes
+remain frozen. Leave finalizers in place.
+
+```sh
+kubectl -n "$ns" delete ephemeralaccessrequests.pgroles.io "$name" --wait=true
+```
+
+Rerun the query and verify it succeeds with no rows. Switch the policy to
+`ExistingLogin`, wait for the new generation to be accepted, then reopen
+submissions. Ask affected users to submit fresh requests through admission.
+
 ## Identity and durable audit
 
 `spec.requestedBy` and `status.decidedBy` make the current request and lifecycle

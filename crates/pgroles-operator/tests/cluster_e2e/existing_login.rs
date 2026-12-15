@@ -309,7 +309,7 @@ async fn approval_binds_the_login_that_was_resolved() {
 }
 
 #[tokio::test]
-async fn revocation_follows_the_original_login_after_a_rename() {
+async fn reconciliation_and_revocation_follow_the_original_login_after_a_rename() {
     scenario(|s| async move {
         setup(&s).await;
         s.owns_roles(&["cel_renamed"]);
@@ -321,11 +321,113 @@ async fn revocation_follows_the_original_login_after_a_rename() {
              GRANT cel_editor TO cel_login WITH INHERIT FALSE",
         )
         .await;
+        s.reconcile(TARGET).await;
+        s.wait_policy_ready(TARGET, "True", "Reconciled").await;
         assert!(s.is_member("cel_renamed", EDITOR).await);
+        assert!(!s.is_member(LOGIN, EDITOR).await);
+
+        s.create_candidate(
+            "cel-rename-preview",
+            TARGET,
+            json!({
+                "roles":[{"name":EDITOR,"login":false},{"name":"cel_renamed","external":true}],
+                "memberships":[{"role":EDITOR,"members":[{"name":"cel_renamed","inherit":true}]}]
+            }),
+            None,
+        )
+        .await;
+        s.wait_candidate_ready("cel-rename-preview", "False", "OverlayOverlap")
+            .await;
+        s.delete_candidate("cel-rename-preview").await;
+
+        s.patch_policy_spec(TARGET, json!({"retirements":[{"role":"cel_renamed"}]}))
+            .await;
+        s.wait_policy_ready(TARGET, "False", "InvalidSpec").await;
+        assert!(s.is_member("cel_renamed", EDITOR).await);
+        s.patch_policy_spec(TARGET, json!({"retirements":[]})).await;
+        s.wait_policy_ready(TARGET, "True", "Reconciled").await;
+
+        // Scoped cleanup has no authority over a new, independent grant.
+        s.sql("GRANT cel_editor TO cel_login WITH INHERIT FALSE")
+            .await;
         delete_and_wait(&api, "cel-rename").await;
         assert!(api.get_opt("cel-rename").await.unwrap().is_none());
         assert!(!s.is_member("cel_renamed", EDITOR).await);
         assert!(s.is_member(LOGIN, EDITOR).await);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn expanded_live_membership_blocks_ordinary_planning() {
+    scenario(|s| async move {
+        setup(&s).await;
+        entitlement(&s, ACCESS, true, "Automatic").await;
+        let api = activate(&s, "cel-drift", "30m", "1800s").await;
+        s.sql("GRANT cel_editor TO cel_login WITH ADMIN TRUE, INHERIT TRUE")
+            .await;
+        s.reconcile(TARGET).await;
+        let policy = s.wait_policy_ready(TARGET, "False", "InvalidSpec").await;
+        assert!(policy.status.unwrap().conditions.iter().any(|c| {
+            c.message
+                .as_deref()
+                .is_some_and(|m| m.contains("conflicts with approved options"))
+        }));
+        delete_and_wait(&api, "cel-drift").await;
+        assert!(!s.is_member(LOGIN, EDITOR).await);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn switching_to_existing_login_requires_a_fresh_request_after_rejection() {
+    scenario(|s| async move {
+        setup(&s).await;
+        entitlement(&s, ACCESS, false, "Automatic").await;
+        let api = request(&s, "cel-before", ACCESS, LOGIN, "30m").await;
+        s.wait_for(&api, "cel-before", "undeclared login", |r| {
+            r.status
+                .as_ref()
+                .and_then(|status| status.last_error.as_deref())
+                .is_some_and(|e| e.contains("not in the expanded target policy"))
+        })
+        .await;
+        let policies =
+            Api::<EphemeralAccessPolicy>::namespaced(s.client.clone(), crate::harness::NAMESPACE);
+        policies
+            .patch(
+                ACCESS,
+                &PatchParams::default(),
+                &Patch::Merge(json!({
+                    "spec":{"subjectMode":"ExistingLogin"}
+                })),
+            )
+            .await
+            .unwrap();
+        s.wait_for(&policies, ACCESS, "ExistingLogin accepted", |p| {
+            p.status.as_ref().is_some_and(|status| {
+                status.observed_generation == p.metadata.generation
+                    && status
+                        .conditions
+                        .iter()
+                        .any(|c| c.condition_type == "Accepted" && c.status == "True")
+            })
+        })
+        .await;
+        s.wait_for(&api, "cel-before", "resubmission required", |r| {
+            r.status.as_ref().is_some_and(|status| {
+                status.phase == Phase::Cancelled
+                    && status.resolved_access.is_none()
+                    && status
+                        .conditions
+                        .iter()
+                        .any(|c| c.reason.as_deref() == Some("ResubmissionRequired"))
+            })
+        })
+        .await;
+        assert!(!s.is_member(LOGIN, EDITOR).await);
+        delete_and_wait(&api, "cel-before").await;
+        activate(&s, "cel-after", "30m", "1800s").await;
     })
     .await;
 }

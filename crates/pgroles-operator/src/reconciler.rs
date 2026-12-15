@@ -1564,7 +1564,8 @@ async fn apply_under_lock(
     // ordinary reconcile waits for the lock.
     let mut effective_desired = desired.clone();
     let ephemeral_roles =
-        crate::ephemeral::compose_effective_graph(ctx, resource, &mut effective_desired).await?;
+        crate::ephemeral::compose_effective_graph(ctx, pool, resource, &mut effective_desired)
+            .await?;
     // The overlay itself, as edges: everything the composition added that the
     // policy does not declare. This is the input to the candidate
     // overlay-overlap rule (ADR-001 Decision 6).
@@ -1608,7 +1609,7 @@ async fn apply_under_lock(
         &mut effective_desired,
         &current,
         &handoff.existing_login_edges,
-    );
+    )?;
 
     // 6b. Pre-flight: validate that every schema referenced by the policy
     // exists in the target database. This turns a mid-transaction
