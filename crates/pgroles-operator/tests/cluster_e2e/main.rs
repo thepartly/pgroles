@@ -20,6 +20,7 @@
 
 mod candidate_authority;
 mod candidate_guards;
+mod existing_login;
 mod harness;
 mod membership_options;
 mod plan_authority;

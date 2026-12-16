@@ -63,7 +63,34 @@ spec:
 
 The target must be a same-namespace `PostgresPolicy` in `mode: apply`. Roles are
 concrete names from its expanded graph. The subject already exists; pgroles does
-not create a login identity for a request. Ephemeral memberships never include
+not create a login identity for a request. By default, `subjectMode: Declared`
+requires the subject in the expanded PostgresPolicy. Use
+`subjectMode: ExistingLogin` to accept an existing PostgreSQL login without
+adding it to durable policy. Before enabling this mode, enforce requester-to-login
+mapping through admission or a trusted broker and
+[clear unresolved requests](/docs/ephemeral-access-security#switching-to-existinglogin).
+
+The controller records the login's PostgreSQL OID in
+`status.resolvedAccess.subjectOid` before approval and includes it in the
+bundle hash. It checks identity and LOGIN again at activation. A replacement
+login needs a new request. Declaring the login during a lease does not make
+its temporary membership permanent. Reconciliation, candidate previews and
+revocation follow the original OID across renames. A replacement receives
+no lease protection. Authoritative reconciliation may remove its independent
+grant as drift. Scoped revocation leaves that grant alone.
+
+When a live temporary membership has different `ADMIN` or `INHERIT` options
+from the approved bundle, look for `EphemeralMembershipConflict=True` on
+the request, target policy and affected candidate previews. Reconciliation
+leaves the conflicting membership untouched and continues with unrelated
+changes. Excess privileges can remain active. Investigate the grant and
+restore the approved options or revoke the lease. The condition clears on
+the next reconciliation after repair. Ordinary reconciliation never
+recreates a missing `ExistingLogin` grant.
+
+Drain active `ExistingLogin` grants before downgrading to an older controller.
+
+Ephemeral memberships never include
 `ADMIN OPTION`: the subject can use the granted role but cannot grant it to
 another role. Durations are one or more integer/unit pairs using `s`, `m`, or
 `h` (for example `45s` or `1h30m`); unitless values are rejected.
@@ -78,7 +105,16 @@ when its `inherit` already matches the subject role's global `INHERIT`; a
 mismatch is rejected naming both values. Set-role-only access on those versions
 therefore requires a globally `NOINHERIT` subject.
 
-`pendingRequestTTL` defaults to `15m` when omitted: a request that is not
+Before first resolution, the cluster pending limit
+(`EPHEMERAL_ACCESS_MAX_PENDING_TTL`, default `1h`) runs from request creation.
+An unresolved request reaching that limit becomes `Cancelled` with
+`ResolutionExpired`. Requests can retry while a login is being provisioned,
+a policy is suspended or a new generation awaits acceptance. If the
+controller rejected an undeclared subject under `Declared` and the request
+would now resolve as `ExistingLogin`, it cancels the request with
+`ResubmissionRequired`. Submit a fresh request through admission.
+
+After resolution, `pendingRequestTTL` defaults to `15m` when omitted: a request that is not
 approved within that window becomes `ApprovalExpired` and cannot be revived.
 
 ### Cluster ceilings
@@ -240,7 +276,8 @@ than remaining silent in `Pending`.
 Role retirement is blocked before SQL planning when an active request still
 uses the subject or granted role. The target policy error and affected access
 policy `RoleRetirementBlocked` condition include the blocking request name and
-UID.
+UID. While retirement is blocked, requests can still expire or be revoked
+through deletion, including other requests on the same target.
 
 ## Existing sessions
 

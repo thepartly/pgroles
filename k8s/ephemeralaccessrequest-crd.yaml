@@ -346,6 +346,20 @@
                         "maxItems": 32,
                         "type": "array"
                       },
+                      "subjectMode": {
+                        "description": "Subject eligibility mode at resolution.",
+                        "enum": [
+                          "Declared",
+                          "ExistingLogin"
+                        ],
+                        "type": "string"
+                      },
+                      "subjectOid": {
+                        "description": "PostgreSQL identity of an ExistingLogin subject at resolution.",
+                        "format": "int64",
+                        "nullable": true,
+                        "type": "integer"
+                      },
                       "targetDatabaseFingerprint": {
                         "description": "SHA-256 fingerprint of resolved host, port, and database name. It binds\nactivation and revocation to one database without persisting secrets.",
                         "maxLength": 71,
@@ -432,7 +446,7 @@
                   },
                   {
                     "message": "request conditions must use a declared lifecycle or decision type",
-                    "rule": "self.conditions.all(c, c.type in ['Approved', 'Denied', 'Resolved', 'Ready', 'Applied'])"
+                    "rule": "self.conditions.all(c, c.type in ['Approved', 'Denied', 'Resolved', 'Ready', 'Applied', 'EphemeralMembershipConflict'])"
                   }
                 ]
               }

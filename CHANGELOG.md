@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `EphemeralAccessPolicy.spec.subjectMode: ExistingLogin` lets a request target a provider-managed PostgreSQL login outside the durable policy. The default remains `Declared`. Enforce requester-to-login mapping and clear unresolved requests before enabling this mode. **Drain active ExistingLogin grants before downgrading the controller.** (#279)
+
+### Changed
+
+- Unresolved requests in both subject modes now expire after `EPHEMERAL_ACCESS_MAX_PENDING_TTL` (default `1h`) from creation. Previously they retried indefinitely. The controller sets the phase to `Cancelled` with reason `ResolutionExpired`. (#279)
+
 ## [0.16.0] - 2026-12-02
 
 ### Highlights

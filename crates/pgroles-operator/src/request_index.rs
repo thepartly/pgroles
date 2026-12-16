@@ -300,6 +300,8 @@ mod tests {
                     target_database_fingerprint: "sha256:test".into(),
                     granted_duration: "1h".into(),
                     bundle_encoding: "test".into(),
+                    subject_mode: crate::crd::EphemeralSubjectMode::Declared,
+                    subject_oid: None,
                     bundle_hash: "sha256:test".into(),
                     memberships: vec![],
                 }),

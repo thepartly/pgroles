@@ -18,9 +18,9 @@ use crate::crd::{
     ChangeSummary, DatabaseIdentity, EPHEMERAL_BUNDLE_ENCODING_V1, EphemeralAccessCondition,
     EphemeralAccessPolicy, EphemeralAccessPolicyStatus, EphemeralAccessRequest,
     EphemeralAccessRequestPhase, EphemeralAccessRequestStatus, EphemeralApprovalMode,
-    LABEL_ACCESS_POLICY_UID, LABEL_POLICY, LABEL_TARGET_POLICY_UID, PlanOrigin, PlanPhase,
-    PlanScope, PolicyCondition, PolicyPlanRef, PostgresPolicy, PostgresPolicyPlan,
-    PostgresPolicyPlanSpec, PostgresPolicyPlanStatus, ResolvedEphemeralAccess,
+    EphemeralSubjectMode, LABEL_ACCESS_POLICY_UID, LABEL_POLICY, LABEL_TARGET_POLICY_UID,
+    PlanOrigin, PlanPhase, PlanScope, PolicyCondition, PolicyPlanRef, PostgresPolicy,
+    PostgresPolicyPlan, PostgresPolicyPlanSpec, PostgresPolicyPlanStatus, ResolvedEphemeralAccess,
     ResolvedEphemeralMembership, ScopedPlanOperation,
 };
 use crate::k8s_names::LabelValue;
@@ -77,6 +77,8 @@ pub enum EphemeralError {
     Context(#[from] Box<ContextError>),
     #[error("invalid ephemeral access resource: {0}")]
     Invalid(String),
+    #[error("subject role {0} is not in the expanded target policy")]
+    UndeclaredSubject(String),
     #[error("waiting for {0} request(s) to be revoked")]
     PendingCleanup(usize),
     #[error("ephemeral request index unavailable: {0}")]
@@ -544,6 +546,9 @@ pub async fn reconcile_access_request(
         match event {
             FinalizerEvent::Apply(request) => {
                 match reconcile_access_request_apply(&request, &ctx).await {
+                    Err(error @ EphemeralError::UndeclaredSubject(_)) => {
+                        update_request_validation_error(&request, &ctx, &error.to_string()).await
+                    }
                     Err(EphemeralError::Invalid(message)) => {
                         update_request_validation_error(&request, &ctx, &message).await
                     }
@@ -601,19 +606,65 @@ async fn reconcile_access_request_apply(
     let mut status = request.status.clone().unwrap_or_default();
 
     if status.resolved_access.is_none() {
-        let (resolved, approval_deadline, mode, suspended) =
-            match resolve_request(request, ctx).await {
-                Ok(resolved) => resolved,
-                Err(EphemeralError::Invalid(message)) => {
-                    return update_request_resolution_failure(request, ctx, &message).await;
-                }
-                Err(error) => return Err(error),
-            };
+        if status.phase == EphemeralAccessRequestPhase::Cancelled {
+            return Ok(Action::await_change());
+        }
+        let maximum = cluster_duration(
+            "EPHEMERAL_ACCESS_MAX_PENDING_TTL",
+            DEFAULT_CLUSTER_PENDING_MAXIMUM,
+        )?;
+        if let Some(created) = &request.metadata.creation_timestamp
+            && now_epoch_secs().saturating_sub(created.0.as_second().max(0) as u64)
+                >= maximum.as_secs()
+        {
+            return cancel_unresolved(
+                request,
+                ctx,
+                &mut status,
+                "ResolutionExpired",
+                "The request exceeded the cluster pending limit before resolution",
+            )
+            .await;
+        }
+        let (resolved, approval_deadline, mode, suspended) = match resolve_request(request, ctx)
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(EphemeralError::Invalid(message)) => {
+                return update_request_resolution_failure(request, ctx, "InvalidRequest", &message)
+                    .await;
+            }
+            Err(error @ EphemeralError::UndeclaredSubject(_)) => {
+                return update_request_resolution_failure(
+                    request,
+                    ctx,
+                    "SubjectNotDeclared",
+                    &error.to_string(),
+                )
+                .await;
+            }
+            Err(error) => return Err(error),
+        };
         if suspended {
             return update_request_resolution_failure(
                 request,
                 ctx,
+                "Suspended",
                 "access policy or target PostgresPolicy is suspended",
+            )
+            .await;
+        }
+        // A retry does not pass through CREATE admission again. In particular,
+        // a rejected Declared request must not become a new login lease.
+        if resolved.subject_mode == EphemeralSubjectMode::ExistingLogin
+            && previously_undeclared(request)
+        {
+            return cancel_unresolved(
+                request,
+                ctx,
+                &mut status,
+                "ResubmissionRequired",
+                "Submit a fresh ExistingLogin request after a Declared subject rejection",
             )
             .await;
         }
@@ -1076,15 +1127,20 @@ async fn resolve_request(
             )));
         }
     }
-    if !expanded_target
-        .roles
-        .iter()
-        .any(|role| role.name == request.spec.subject.role)
+    let resolving_existing_login = request
+        .status
+        .as_ref()
+        .and_then(|status| status.resolved_access.as_ref())
+        .is_some_and(|resolved| resolved.subject_mode == EphemeralSubjectMode::ExistingLogin);
+    // Allow an already resolved login to reach the bundle-change check when
+    // switching back to Declared, so an in-flight activation can clean up.
+    if policy.spec.subject_mode == EphemeralSubjectMode::Declared
+        && !resolving_existing_login
+        && !target_roles.contains_key(request.spec.subject.role.as_str())
     {
-        return Err(EphemeralError::Invalid(format!(
-            "subject role {} is not in the expanded target policy",
-            request.spec.subject.role
-        )));
+        return Err(EphemeralError::UndeclaredSubject(
+            request.spec.subject.role.clone(),
+        ));
     }
     let requested = match request
         .spec
@@ -1119,7 +1175,40 @@ async fn resolve_request(
             inherit: membership.inherit,
         })
         .collect::<Vec<_>>();
+    // Bind approvals to the database identity before recording a decision.
+    // A disappeared login changes an existing snapshot, so cancellation and
+    // cleanup must still be reachable on the second resolution.
+    let subject_oid = if policy.spec.subject_mode == EphemeralSubjectMode::ExistingLogin {
+        let pool = ctx
+            .get_or_create_pool(&namespace, &target.spec.connection)
+            .await
+            .map_err(Box::new)?;
+        let row = sqlx::query_as::<_, (i64, bool)>(
+            "SELECT oid::bigint, rolcanlogin FROM pg_catalog.pg_roles WHERE rolname::text = $1",
+        )
+        .bind(&request.spec.subject.role)
+        .fetch_optional(&pool)
+        .await
+        .map_err(ReconcileError::from)?;
+        match row {
+            Some((oid, true)) => Some(oid),
+            _ if resolving_existing_login => None,
+            None => {
+                return Err(EphemeralError::Invalid(
+                    "subject must already exist in PostgreSQL".into(),
+                ));
+            }
+            _ => {
+                return Err(EphemeralError::Invalid(
+                    "subject must be an existing PostgreSQL login".into(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
     let mut resolved = ResolvedEphemeralAccess {
+        subject_oid,
         access_policy_uid: policy.uid().unwrap_or_default(),
         access_policy_generation: policy.metadata.generation.unwrap_or(0),
         target_policy_uid: target.uid().unwrap_or_default(),
@@ -1128,6 +1217,7 @@ async fn resolve_request(
         granted_duration: format_duration(requested),
         bundle_encoding: EPHEMERAL_BUNDLE_ENCODING_V1.to_string(),
         bundle_hash: String::new(),
+        subject_mode: policy.spec.subject_mode,
         memberships,
     };
     resolved.bundle_hash = resolved.compute_bundle_hash();
@@ -1178,17 +1268,62 @@ fn request_status_patch_value(status: &EphemeralAccessRequestStatus) -> serde_js
     status_patch
 }
 
+async fn cancel_unresolved(
+    request: &EphemeralAccessRequest,
+    ctx: &OperatorContext,
+    status: &mut EphemeralAccessRequestStatus,
+    reason: &str,
+    message: &str,
+) -> Result<Action, EphemeralError> {
+    set_condition(
+        &mut status.conditions,
+        access_condition("Resolved", false, reason, message),
+    );
+    transition_request(
+        request,
+        ctx,
+        status,
+        EphemeralAccessRequestPhase::Cancelled,
+        reason,
+    )
+    .await?;
+    Ok(Action::await_change())
+}
+
+fn previously_undeclared(request: &EphemeralAccessRequest) -> bool {
+    let Some(condition) = request.status.as_ref().and_then(|status| {
+        status
+            .conditions
+            .iter()
+            .find(|c| c.condition_type == "Resolved" && c.status == "False")
+    }) else {
+        return false;
+    };
+    match condition.reason.as_deref() {
+        Some("SubjectNotDeclared") => true,
+        // Older controllers used InvalidRequest for every resolution error.
+        Some("InvalidRequest") => {
+            let rejection = EphemeralError::UndeclaredSubject(request.spec.subject.role.clone());
+            condition.message.as_deref() == Some(rejection.to_string().as_str())
+        }
+        _ => false,
+    }
+}
+
 async fn update_request_resolution_failure(
     request: &EphemeralAccessRequest,
     ctx: &OperatorContext,
+    reason: &str,
     message: &str,
 ) -> Result<Action, EphemeralError> {
     let mut status = request.status.clone().unwrap_or_default();
     status.last_error = Some(truncate_utf8(message, 4096));
-    let reason = if message.contains("suspended") {
-        "Suspended"
+    // Keep the admission boundary across intermediate retries, including
+    // the window before the new policy generation has been accepted.
+    let reason = if previously_undeclared(request) {
+        "SubjectNotDeclared"
     } else {
-        "InvalidRequest"
+        reason
     };
     set_condition(
         &mut status.conditions,
@@ -1222,6 +1357,12 @@ async fn transition_request(
 ) -> Result<(), EphemeralError> {
     let previous = status.phase;
     status.phase = phase;
+    if !matches!(
+        phase,
+        EphemeralAccessRequestPhase::Active | EphemeralAccessRequestPhase::Applying
+    ) {
+        status.conditions.retain(|c| c.condition_type != CONFLICT);
+    }
     status.last_error = None;
     set_condition(
         &mut status.conditions,
@@ -1357,13 +1498,135 @@ fn graph_membership_key(membership: &pgroles_core::model::MembershipEdge) -> Mem
     (membership.role.clone(), membership.member.clone())
 }
 
+/// An external login can disappear or be replaced independently of pgroles.
+/// Preserve its live edge during ordinary reconciliation, but leave all
+/// writes for that edge to the request controller.
+pub(crate) fn retain_live_unmanaged_memberships(
+    desired: &mut pgroles_core::model::RoleGraph,
+    current: &pgroles_core::model::RoleGraph,
+    overlays: &BTreeSet<pgroles_core::model::MembershipEdge>,
+) -> MembershipConflicts {
+    let mut conflicts = MembershipConflicts::default();
+    if overlays.is_empty() {
+        return conflicts;
+    }
+    let live: BTreeMap<_, _> = current
+        .memberships
+        .iter()
+        .map(|edge| ((edge.role.as_str(), edge.member.as_str()), edge))
+        .collect();
+    for edge in overlays {
+        if !desired.memberships.contains(edge) {
+            continue;
+        }
+        match live.get(&(edge.role.as_str(), edge.member.as_str())) {
+            None => {
+                desired.memberships.remove(edge);
+            }
+            Some(actual) if *actual != edge => {
+                conflicts.0.insert(graph_membership_key(edge), format!(
+                    "ExistingLogin membership {} -> {} conflicts with approved options: expected ADMIN {}, INHERIT {}; found ADMIN {}, INHERIT {}",
+                    edge.member, edge.role, edge.admin, edge.inherit, actual.admin, actual.inherit
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    conflicts
+}
+
+const CONFLICT: &str = "EphemeralMembershipConflict";
+
+#[derive(Default)]
+pub(crate) struct MembershipConflicts(BTreeMap<MembershipKey, String>);
+
+impl MembershipConflicts {
+    // Keep the real catalog graph for authority checks. Omitting just the
+    // desired edge would schedule a revoke in authoritative mode.
+    pub(crate) fn exclude_changes(&self, changes: &mut Vec<pgroles_core::diff::Change>) {
+        use pgroles_core::diff::Change;
+        if self.0.is_empty() {
+            return;
+        }
+        changes.retain(|change| match change {
+            Change::AddMember { role, member, .. }
+            | Change::RemoveMember { role, member, .. }
+            | Change::UpdateMemberOptions { role, member, .. } => {
+                !self.0.contains_key(&(role.clone(), member.clone()))
+            }
+            _ => true,
+        });
+    }
+
+    pub(crate) fn needs_update(&self, conditions: &[PolicyCondition]) -> bool {
+        conditions
+            .iter()
+            .find(|c| c.condition_type == CONFLICT)
+            .and_then(|c| c.message.as_ref())
+            != self.0.values().next()
+    }
+
+    pub(crate) fn report(&self, conditions: &mut Vec<PolicyCondition>) {
+        if let Some(message) = self.0.values().next() {
+            crate::crd::set_condition_in(
+                conditions,
+                PolicyCondition {
+                    condition_type: CONFLICT.into(),
+                    status: "True".into(),
+                    reason: Some("OptionsMismatch".into()),
+                    message: Some(message.clone()),
+                    last_transition_time: Some(crate::crd::now_rfc3339()),
+                },
+            );
+        } else {
+            conditions.retain(|c| c.condition_type != CONFLICT);
+        }
+    }
+
+    pub(crate) async fn report_requests(&self, ctx: &OperatorContext, overlay: &EphemeralOverlay) {
+        for (request, keys) in &overlay.owners {
+            let Some(status) = request.status.as_ref() else {
+                continue;
+            };
+            let message = keys.iter().find_map(|key| self.0.get(key));
+            let previous = status
+                .conditions
+                .iter()
+                .find(|c| c.condition_type == CONFLICT);
+            if previous.and_then(|c| c.message.as_ref()) == message {
+                continue;
+            }
+            let mut status = status.clone();
+            if let Some(message) = message {
+                set_condition(
+                    &mut status.conditions,
+                    access_condition(CONFLICT, true, "OptionsMismatch", message),
+                );
+            } else {
+                status.conditions.retain(|c| c.condition_type != CONFLICT);
+            }
+            if let Err(error) = patch_request_status(request, ctx, &status).await {
+                tracing::warn!(request = %request.name_any(), %error, "failed to report ephemeral membership conflict");
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct EphemeralOverlay {
+    owners: Vec<(EphemeralAccessRequest, Vec<MembershipKey>)>,
+    pub additional_roles: BTreeSet<String>,
+    pub existing_logins: BTreeSet<pgroles_core::model::MembershipEdge>,
+}
+
 /// Merge currently owned ephemeral edges into an ordinary policy's desired
 /// graph. Callers must hold both the in-process and PostgreSQL advisory locks.
 pub async fn compose_effective_graph(
     ctx: &OperatorContext,
+    pool: &sqlx::PgPool,
     policy: &PostgresPolicy,
     desired: &mut pgroles_core::model::RoleGraph,
-) -> Result<BTreeSet<String>, ReconcileError> {
+) -> Result<EphemeralOverlay, ReconcileError> {
     let namespace = policy.namespace().ok_or(ReconcileError::NoNamespace)?;
     // An absent UID must not degrade to an empty-string lookup key. That key
     // matches nothing, so the overlay would come back empty and authoritative
@@ -1394,6 +1657,7 @@ pub async fn compose_effective_graph(
         .map_err(Box::new)?;
     compose_effective_graph_from_resources(
         ctx,
+        pool,
         policy,
         desired,
         &requests,
@@ -1405,16 +1669,43 @@ pub async fn compose_effective_graph(
 
 async fn compose_effective_graph_from_resources(
     ctx: &OperatorContext,
+    pool: &sqlx::PgPool,
     policy: &PostgresPolicy,
     desired: &mut pgroles_core::model::RoleGraph,
     requests: &[EphemeralAccessRequest],
     scoped_plans: &[PostgresPolicyPlan],
     target_database_fingerprint: &str,
-) -> Result<BTreeSet<String>, ReconcileError> {
+) -> Result<EphemeralOverlay, ReconcileError> {
     let policy_uid = policy.uid().unwrap_or_default();
-    let mut additional_roles = BTreeSet::new();
+    let mut overlay = EphemeralOverlay::default();
     let mut overlays: BTreeMap<MembershipKey, pgroles_core::model::MembershipEdge> =
         BTreeMap::new();
+
+    // The immutable bundle records the name at approval. Only the OID
+    // follows a rename and distinguishes a replacement with the old name.
+    let oids: Vec<_> = requests
+        .iter()
+        .filter_map(|request| request.status.as_ref())
+        .filter(|status| {
+            matches!(
+                status.phase,
+                EphemeralAccessRequestPhase::Applying | EphemeralAccessRequestPhase::Active
+            )
+        })
+        .filter_map(|status| status.resolved_access.as_ref()?.subject_oid)
+        .collect();
+    let names: BTreeMap<i64, String> = if oids.is_empty() {
+        BTreeMap::new()
+    } else {
+        sqlx::query_as::<_, (i64, String)>(
+            "SELECT oid::bigint, rolname::text FROM pg_catalog.pg_roles WHERE oid::bigint = ANY($1)",
+        )
+        .bind(&oids)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect()
+    };
 
     for request in requests {
         let Some(status) = request.status.as_ref() else {
@@ -1449,9 +1740,27 @@ async fn compose_effective_graph_from_resources(
                 request.uid().unwrap_or_default(),
             )));
         }
-        for membership in &resolved.memberships {
+        let mut memberships = resolved.memberships.clone();
+        if let Some(oid) = resolved.subject_oid {
+            let Some(name) = names.get(&oid) else {
+                overlay.owners.push((request.clone(), Vec::new()));
+                continue;
+            };
+            for membership in &mut memberships {
+                membership.member.clone_from(name);
+            }
+        }
+        let mut owned = Vec::new();
+        for membership in &memberships {
             let missing_granted_role = !desired.roles.contains_key(&membership.role);
-            let missing_subject = !desired.roles.contains_key(&membership.member);
+            let declared_subject = desired.roles.contains_key(&membership.member);
+            let retiring_subject = policy
+                .spec
+                .retirements
+                .iter()
+                .any(|retirement| retirement.role == membership.member);
+            let missing_subject = retiring_subject
+                || (!declared_subject && resolved.subject_mode == EphemeralSubjectMode::Declared);
             if missing_granted_role || missing_subject {
                 let relationship = match (missing_granted_role, missing_subject) {
                     (true, true) => "granted role and subject",
@@ -1477,8 +1786,13 @@ async fn compose_effective_graph_from_resources(
                     membership.role
                 )));
             }
-            additional_roles.insert(membership.role.clone());
-            additional_roles.insert(membership.member.clone());
+            overlay.additional_roles.insert(membership.role.clone());
+            // Membership inspection starts from the granted role. Adding an
+            // undeclared login to the role scope would also inspect its ACLs
+            // and lifecycle, which this grant does not manage.
+            if declared_subject {
+                overlay.additional_roles.insert(membership.member.clone());
+            }
             let edge = pgroles_core::model::MembershipEdge {
                 role: membership.role.clone(),
                 member: membership.member.clone(),
@@ -1508,12 +1822,19 @@ async fn compose_effective_graph_from_resources(
                     edge.member, edge.role
                 )));
             }
+            if resolved.subject_mode == EphemeralSubjectMode::ExistingLogin {
+                owned.push(key.clone());
+                overlay.existing_logins.insert(edge.clone());
+            }
             overlays.insert(key, edge);
+        }
+        if resolved.subject_mode == EphemeralSubjectMode::ExistingLogin {
+            overlay.owners.push((request.clone(), owned));
         }
     }
     clear_role_retirement_blocked(&ctx.kube_client, policy).await?;
     desired.memberships.extend(overlays.into_values());
-    Ok(additional_roles)
+    Ok(overlay)
 }
 
 async fn list_scoped_plans(
@@ -1739,16 +2060,54 @@ async fn apply_scoped_memberships_under_lock(
         .map(|request| request.as_ref().clone())
         .collect();
     let scoped_plans = list_scoped_plans(&ctx.kube_client, &namespace, &target.name_any()).await?;
-    let mut additional_roles = compose_effective_graph_from_resources(
-        ctx,
-        target,
-        &mut durable,
-        &requests,
-        &scoped_plans,
-        database.target_fingerprint,
-    )
-    .await?;
-    for membership in &resolved.memberships {
+    // Retirement blocks durable reconciliation and new activations. It must
+    // never prevent cleanup, including cleanup of other requests on this target.
+    let mut additional_roles = if operation == ScopedPlanOperation::Activate {
+        compose_effective_graph_from_resources(
+            ctx,
+            database.pool,
+            target,
+            &mut durable,
+            &requests,
+            &scoped_plans,
+            database.target_fingerprint,
+        )
+        .await?
+        .additional_roles
+    } else {
+        BTreeSet::new()
+    };
+    let mut memberships = resolved.memberships.clone();
+    if let Some(oid) = resolved.subject_oid {
+        let name = sqlx::query_scalar::<_, String>(
+            "SELECT rolname::text FROM pg_catalog.pg_roles WHERE oid::bigint = $1",
+        )
+        .bind(oid)
+        .fetch_optional(database.pool)
+        .await
+        .map_err(ReconcileError::from)?;
+        match operation {
+            ScopedPlanOperation::Activate
+                if name.as_deref() != Some(&request.spec.subject.role) =>
+            {
+                return Err(EphemeralError::Invalid(
+                    "login changed after resolution".into(),
+                ));
+            }
+            ScopedPlanOperation::Revoke => {
+                // DROP ROLE removes its memberships. Never revoke from a
+                // replacement. Follow the original role across a rename.
+                let Some(name) = name else {
+                    return Ok(Vec::new());
+                };
+                for membership in &mut memberships {
+                    membership.member.clone_from(&name);
+                }
+            }
+            _ => {}
+        }
+    }
+    for membership in &memberships {
         additional_roles.insert(membership.role.clone());
         additional_roles.insert(membership.member.clone());
     }
@@ -1764,7 +2123,11 @@ async fn apply_scoped_memberships_under_lock(
         .map_err(ReconcileError::from)?;
     let current = inspection.graph;
 
-    let request_keys: BTreeSet<_> = resolved.memberships.iter().map(membership_key).collect();
+    let subject = &memberships
+        .first()
+        .ok_or_else(|| EphemeralError::Invalid("empty access bundle".into()))?
+        .member;
+    let request_keys: BTreeSet<_> = memberships.iter().map(membership_key).collect();
     let current_by_key: BTreeMap<_, _> = current
         .memberships
         .iter()
@@ -1779,6 +2142,7 @@ async fn apply_scoped_memberships_under_lock(
         &requests,
         &scoped_plans,
         Some(request.uid().unwrap_or_default().as_str()),
+        resolved.subject_oid.map(|oid| (oid, subject.as_str())),
     );
     let request_has_activation_plan = scoped_plans
         .iter()
@@ -1788,7 +2152,7 @@ async fn apply_scoped_memberships_under_lock(
     let mut retained = Vec::new();
     match operation {
         ScopedPlanOperation::Activate => {
-            for membership in &resolved.memberships {
+            for membership in &memberships {
                 let key = membership_key(membership);
                 if !current.roles.contains_key(&membership.role)
                     || !current.roles.contains_key(&membership.member)
@@ -1797,6 +2161,28 @@ async fn apply_scoped_memberships_under_lock(
                         "membership roles {} and {} must already exist in PostgreSQL",
                         membership.member, membership.role
                     )));
+                }
+                if resolved.subject_mode == EphemeralSubjectMode::ExistingLogin {
+                    if !current
+                        .roles
+                        .get(&membership.member)
+                        .is_some_and(|role| role.login)
+                    {
+                        return Err(EphemeralError::Invalid(format!(
+                            "ephemeral access subject {} must be an existing PostgreSQL login",
+                            membership.member
+                        )));
+                    }
+                    if manifest
+                        .retirements
+                        .iter()
+                        .any(|retirement| retirement.role == membership.member)
+                    {
+                        return Err(EphemeralError::Invalid(format!(
+                            "ephemeral access subject {} is scheduled for retirement",
+                            membership.member
+                        )));
+                    }
                 }
                 if durable_by_key.contains_key(&key) {
                     return Err(EphemeralError::Invalid(format!(
@@ -1825,7 +2211,7 @@ async fn apply_scoped_memberships_under_lock(
             }
         }
         ScopedPlanOperation::Revoke => {
-            for membership in &resolved.memberships {
+            for membership in &memberships {
                 let key = membership_key(membership);
                 if durable_by_key.contains_key(&key) {
                     retained.push(membership.clone());
@@ -1891,7 +2277,32 @@ async fn apply_scoped_memberships_under_lock(
     {
         return Ok(retained);
     }
-    match crate::plan::execute_changes_in_transaction(database.pool, &changes, &sql_context).await {
+    let result: Result<_, ReconcileError> = async {
+        let mut tx = database.pool.begin().await?;
+        let count = crate::plan::execute_statements(&mut tx, &changes, &sql_context).await?;
+        // Provider DDL does not take the operator's advisory lock. Roll back
+        // a name-based GRANT or REVOKE if it targeted a different login.
+        if let Some(oid) = resolved.subject_oid {
+            let valid = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_catalog.pg_roles
+                 WHERE oid::bigint = $1 AND rolname::text = $2 AND (rolcanlogin OR $3))",
+            )
+            .bind(oid)
+            .bind(subject)
+            .bind(operation == ScopedPlanOperation::Revoke)
+            .fetch_one(tx.as_mut())
+            .await?;
+            if !valid {
+                return Err(ReconcileError::InvalidSpec(
+                    "ephemeral login changed during execution".into(),
+                ));
+            }
+        }
+        tx.commit().await?;
+        Ok(count)
+    }
+    .await;
+    match result {
         Ok(statements) => {
             finish_scoped_plan(ctx, &plan, PlanPhase::Applied, None).await?;
             tracing::info!(
@@ -1915,6 +2326,7 @@ fn active_owner_keys_from_resources(
     requests: &[EphemeralAccessRequest],
     scoped_plans: &[PostgresPolicyPlan],
     exclude_request_uid: Option<&str>,
+    login: Option<(i64, &str)>,
 ) -> BTreeSet<MembershipKey> {
     let target_uid = target.uid().unwrap_or_default();
     let mut keys = BTreeSet::new();
@@ -1940,8 +2352,21 @@ fn active_owner_keys_from_resources(
         {
             continue;
         }
-        if resolved.target_policy_uid == target_uid && resolved.has_valid_bundle_hash() {
-            keys.extend(resolved.memberships.iter().map(membership_key));
+        if resolved.target_policy_uid != target_uid || !resolved.has_valid_bundle_hash() {
+            continue;
+        }
+        match (login, resolved.subject_oid) {
+            (Some((oid, name)), Some(owner_oid)) => {
+                if oid == owner_oid {
+                    keys.extend(
+                        resolved
+                            .memberships
+                            .iter()
+                            .map(|edge| (edge.role.clone(), name.to_owned())),
+                    );
+                }
+            }
+            _ => keys.extend(resolved.memberships.iter().map(membership_key)),
         }
     }
     keys
@@ -2301,6 +2726,8 @@ mod tests {
             target_database_fingerprint: "sha256:database".into(),
             granted_duration: "30s".into(),
             bundle_encoding: crate::crd::EPHEMERAL_BUNDLE_ENCODING_V1.into(),
+            subject_mode: EphemeralSubjectMode::Declared,
+            subject_oid: None,
             bundle_hash: String::new(),
             memberships: vec![ResolvedEphemeralMembership {
                 role: "editor".into(),
@@ -2414,6 +2841,8 @@ mod tests {
             target_database_fingerprint: "sha256:database".into(),
             granted_duration: "1800s".into(),
             bundle_encoding: crate::crd::EPHEMERAL_BUNDLE_ENCODING_V1.into(),
+            subject_mode: EphemeralSubjectMode::Declared,
+            subject_oid: None,
             bundle_hash: "sha256:bundle".into(),
             memberships: Vec::new(),
         };

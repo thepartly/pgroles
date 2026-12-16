@@ -11,6 +11,7 @@
 //! 2. **PostgreSQL advisory lock** — [`crate::advisory::try_acquire`] prevents
 //!    concurrent operations across multiple operator replicas.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -368,6 +369,7 @@ where
 #[derive(Debug, Default)]
 struct ParentHandoff {
     overlay_edges: Vec<pgroles_core::model::MembershipEdge>,
+    existing_login_edges: BTreeSet<pgroles_core::model::MembershipEdge>,
     target_identity: Option<pgroles_core::approval::TargetIdentity>,
 }
 
@@ -1384,6 +1386,7 @@ async fn reconcile_apply_inner(
                     identity,
                     target_identity,
                     overlay_edges: &handoff.overlay_edges,
+                    existing_login_edges: &handoff.existing_login_edges,
                     gate: crate::candidate::parent_gate(parent_outcome, actionable.is_some()),
                 };
                 // Candidates written earlier in the pass hold current results,
@@ -1561,7 +1564,8 @@ async fn apply_under_lock(
     // ordinary reconcile waits for the lock.
     let mut effective_desired = desired.clone();
     let ephemeral_roles =
-        crate::ephemeral::compose_effective_graph(ctx, resource, &mut effective_desired).await?;
+        crate::ephemeral::compose_effective_graph(ctx, pool, resource, &mut effective_desired)
+            .await?;
     // The overlay itself, as edges: everything the composition added that the
     // policy does not declare. This is the input to the candidate
     // overlay-overlap rule (ADR-001 Decision 6).
@@ -1580,7 +1584,7 @@ async fn apply_under_lock(
                     .iter()
                     .map(|retirement| retirement.role.clone()),
             )
-            .with_additional_roles(ephemeral_roles);
+            .with_additional_roles(ephemeral_roles.additional_roles.iter().cloned());
     let inspection = pgroles_inspect::inspect_with_diagnostics(pool, &inspect_config).await?;
     ctx.observability.record_inspection(&inspection.stats);
     // Unsatisfiable wildcard grants mean the desired state cannot be reliably
@@ -1600,6 +1604,24 @@ async fn apply_under_lock(
         );
     }
     let current = inspection.graph;
+    let conflicts = crate::ephemeral::retain_live_unmanaged_memberships(
+        &mut effective_desired,
+        &current,
+        &ephemeral_roles.existing_logins,
+    );
+    conflicts.report_requests(ctx, &ephemeral_roles).await;
+    handoff.existing_login_edges = ephemeral_roles.existing_logins;
+    if conflicts.needs_update(
+        resource
+            .status
+            .as_ref()
+            .map_or(&[], |s| s.conditions.as_slice()),
+    ) {
+        update_status(ctx, resource, |status| {
+            conflicts.report(&mut status.conditions)
+        })
+        .await?;
+    }
 
     // 6b. Pre-flight: validate that every schema referenced by the policy
     // exists in the target database. This turns a mid-transaction
@@ -1633,6 +1655,7 @@ async fn apply_under_lock(
         reconciliation_mode,
     );
 
+    conflicts.exclude_changes(&mut changes);
     let plan_warnings = plan_advisory_warnings(
         manifest,
         expanded,

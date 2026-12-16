@@ -29,6 +29,7 @@ For workflows, see [operator guidance](/docs/operator), [approval](/docs/operato
 | ` spec.pendingRequestTTL ` | **string; optional.** Time allowed for a pending request to receive approval before it expires. **Default:** ` "15m" `. **Constraints:** ` {"maxLength":64,"pattern":"^([0-9]+[smh])+$"} `. |
 | ` spec.postgresPolicyRef ` | **object; required.** PostgresPolicy in this namespace that manages the target database. **Constraints:** ` {"required":["name"]} `. |
 | ` spec.postgresPolicyRef.name ` | **string; required.** Name of the referenced resource in the same namespace. **Constraints:** ` {"maxLength":253,"minLength":1} `. |
+| ` spec.subjectMode ` | **string; optional.** Whether subject roles must be declared or may be existing PostgreSQL logins. **Default:** ` "Declared" `. **Constraints:** ` {"enum":["Declared","ExistingLogin"]} `. |
 | ` spec.suspend ` | **boolean; optional.** Stops admission of new access through this policy while retaining revocation handling. **Default:** ` false `. |
 
 ## Status (read-only except decisions)

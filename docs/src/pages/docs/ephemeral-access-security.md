@@ -165,12 +165,29 @@ The reference implementation:
   operator-owned status and finalizer changes; and
 - validates the decision's bundle hash and duration.
 
-The reference policy deliberately gives a holder of `use` authority to nominate
-any concrete PostgreSQL subject accepted by the access policy. It cannot infer a
-portable mapping between Kubernetes identities and PostgreSQL roles. Restrict
-`Automatic` policies to trusted requesters, or extend the admission policy with
-your identity mapping. With `Required`, approvers must verify the named subject
-as part of their decision.
+{% callout type="warning" title="Bind the requester to the database login" %}
+The reference Kyverno profile authenticates the requester and checks `use`.
+It allows that requester to nominate any subject the access policy accepts.
+With `subjectMode: ExistingLogin`, that includes logins outside the target
+policy. The PostgreSQL role OID protects against replacement of a login.
+It cannot establish who owns it.
+{% /callout %}
+
+For self-service access where Kubernetes usernames exactly match database
+login names, add this CEL validation to a fail-closed admission policy for
+`CREATE` on `pgroles.io/v1alpha1` `ephemeralaccessrequests` and bind it with
+the `Deny` action in every namespace that offers self-service access.
+
+```yaml
+validations:
+  - expression: object.spec.subject.role == request.userInfo.username
+    message: Request access only for your own database login.
+```
+
+Keep the existing entitlement check. If names differ, use an authoritative
+identity mapping in admission or a trusted broker. Test that a requester
+with `use` can request their own login and is denied for a second valid
+login. Apply this check for both automatic and approved requests.
 
 Namespace deletion does not guarantee PostgreSQL revocation. Kubernetes may
 delete the connection Secret, access policy, target policy, or scoped plan
@@ -191,6 +208,38 @@ budget choices described above. An alternative admission controller or broker
 is acceptable if it satisfies the same enforcement contract. Test create,
 approve, deny, delete, lifecycle-status, finalizer, and forged-identity paths
 before enabling user access.
+
+## Switching to ExistingLogin
+
+Admission checks on `CREATE` do not run again when the controller retries an
+old request. A request can exist without any status if the controller has
+not seen it yet. Before changing an existing access policy, freeze new
+requests for that policy from all writers, including brokers. Install and
+test the requester-to-login check above. Suspending the policy alone still
+allows requests to accumulate.
+
+Set `ns` and `policy` to the namespace and access policy name. List every
+request without an immutable bundle, including requests with no status.
+
+```sh
+kubectl -n "$ns" get ephemeralaccessrequests.pgroles.io -o json |
+  jq -r --arg policy "$policy" '
+    .items[] | select(.spec.accessPolicyRef.name == $policy and
+                      .status.resolvedAccess == null) |
+    [.metadata.name, .metadata.creationTimestamp, .spec.requestedBy.username,
+     .spec.subject.role, .status.lastError] | @tsv'
+```
+
+Review the results and delete each unresolved request by name while writes
+remain frozen. Leave finalizers in place.
+
+```sh
+kubectl -n "$ns" delete ephemeralaccessrequests.pgroles.io "$name" --wait=true
+```
+
+Rerun the query and verify it succeeds with no rows. Switch the policy to
+`ExistingLogin`, wait for the new generation to be accepted, then reopen
+submissions. Ask affected users to submit fresh requests through admission.
 
 ## Identity and durable audit
 
