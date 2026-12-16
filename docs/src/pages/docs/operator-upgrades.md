@@ -11,10 +11,10 @@ Read the target release's upgrade notes. Save your current chart version, values
 and policy manifests in your deployment repository. Keep database recovery
 procedures separate: rolling back a controller does not reverse committed SQL.
 
-Set the exact release you reviewed, for example `VERSION=0.16.0`. Render and review its resources using your existing values:
+Set the exact release you reviewed, for example `VERSION=0.17.0`. Render and review its resources using your existing values:
 
 ```bash
-VERSION=0.16.0
+VERSION=0.17.0
 helm template pgroles-operator oci://ghcr.io/thepartly/charts/pgroles-operator \
   --version "$VERSION" --namespace pgroles-system --include-crds \
   --values values.yaml > operator-rendered.yaml
