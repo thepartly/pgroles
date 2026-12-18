@@ -217,3 +217,95 @@ memberships:
     .await
     .unwrap();
 }
+
+/// On AlloyDB a role holding `alloydbsuperuser` is treated as a superuser for
+/// role management: `CREATE ROLE` gives it no ADMIN edge, and its grants are
+/// recorded as granted by the bootstrap superuser. Dropping ADMIN from the
+/// executor's own grant there left it without ADMIN, and the next plan asked
+/// the executor to grant ADMIN to itself. Only AlloyDB servers run this.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database and DATABASE_URL"]
+async fn executor_admin_membership_converges_when_creation_gives_no_admin() {
+    let url = std::env::var("DATABASE_URL").unwrap();
+    let root = PgPool::connect(&url).await.unwrap();
+    let alloydb: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'alloydbsuperuser')",
+    )
+    .fetch_one(&root)
+    .await
+    .unwrap();
+    if !alloydb {
+        eprintln!("skipping: the server has no alloydbsuperuser role");
+        return;
+    }
+    let policy = pgroles_core::authoring::prepare_policy(
+        r#"
+roles:
+  - name: na_owner
+    login: false
+  - name: na_executor
+    external: true
+    preserve_undeclared_grants: true
+memberships:
+  - role: na_owner
+    members: [{ name: na_executor, inherit: true, admin: true }]
+"#,
+    )
+    .unwrap();
+    root.execute(
+        "DROP ROLE IF EXISTS na_owner, na_executor;
+        CREATE ROLE na_executor LOGIN CREATEROLE PASSWORD 'na-test-password';
+        GRANT alloydbsuperuser TO na_executor",
+    )
+    .await
+    .unwrap();
+    let options = PgConnectOptions::from_str(&url)
+        .unwrap()
+        .username("na_executor")
+        .password("na-test-password")
+        .options([("createrole_self_grant", "")]);
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let config = InspectConfig::from_expanded(&policy.expanded, false);
+    let plan = |current| {
+        filter_external_role_changes(
+            filter_changes(diff(current, &policy.desired), ReconciliationMode::Adopt),
+            &policy.manifest.roles,
+            &policy.manifest.memberships,
+        )
+    };
+
+    let current = inspect(&pool, &config).await.unwrap();
+    let changes = resolve_membership_options(&pool, plan(&current), &current)
+        .await
+        .unwrap();
+    let issues = preflight_authority_issues(&pool, &changes, &current)
+        .await
+        .unwrap();
+    assert!(issues.is_empty(), "{issues:?}");
+    let mut tx = pool.begin().await.unwrap();
+    for statement in render_batch_with_context(&changes, &SqlContext::default()).unwrap() {
+        tx.execute(sqlx::AssertSqlSafe(statement.sql.clone()))
+            .await
+            .unwrap_or_else(|error| panic!("{}: {error}", statement.sql));
+    }
+    tx.commit().await.unwrap();
+
+    let current = inspect(&pool, &config).await.unwrap();
+    let follow_up = plan(&current);
+    assert!(follow_up.is_empty(), "follow-up diff: {follow_up:?}");
+    let admin: bool = sqlx::query_scalar(
+        "SELECT pg_has_role(current_user, 'na_owner', 'USAGE WITH ADMIN OPTION')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(admin, "executor lacks ADMIN");
+    pool.close().await;
+    root.execute("DROP ROLE na_owner, na_executor")
+        .await
+        .unwrap();
+}

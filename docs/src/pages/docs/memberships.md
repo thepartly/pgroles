@@ -78,6 +78,16 @@ gets PostgreSQL's default SET, as it would if the role were created in the same
 plan, and can create schemas the role owns. The grant omits ADMIN, which the
 creation edge already supplies.
 
+The same applies when a plan creates a role and declares the executor as its
+member with `admin: true`: the grant omits ADMIN, because the creation edge
+supplies it. Not every server adds that edge. Google AlloyDB treats a role
+holding `alloydbsuperuser` as a superuser for role management, so `CREATE ROLE`
+gives it no ADMIN edge and its grants are recorded as granted by the bootstrap
+superuser. Before omitting ADMIN, pgroles creates a role in a transaction it
+rolls back and checks that the executor received the edge. If the probe can't
+run, for example in a read-only session, pgroles assumes PostgreSQL's
+behaviour.
+
 An already-correct effective option leaves differing per-grantor values intact.
 Missing or inconsistent per-grantor facts fail closed; there is no PG16+ fallback
 to unattributed revoke/regrant. Full membership absence still revokes every
