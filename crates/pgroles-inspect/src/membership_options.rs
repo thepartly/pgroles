@@ -109,12 +109,64 @@ async fn omit_creator_admin_grants(
     )
     .fetch_one(pool)
     .await?;
-    if superuser || server_version < 160000 {
+    if superuser || server_version < 160000 || !creator_receives_admin(pool).await {
         return Ok(changes);
     }
     Ok(pgroles_core::membership_options::omit_creator_admin_grants(
         changes, &executor,
     ))
+}
+
+/// Whether `CREATE ROLE` run by this session leaves the creator an ADMIN edge
+/// on the new role, as PostgreSQL 16+ does for a non-superuser creator.
+///
+/// Some managed services don't. On Google AlloyDB a role whose session holds
+/// the provider's admin role is treated as a superuser for role management:
+/// `CREATE ROLE` adds no creator edge, and its grants are recorded as granted
+/// by the bootstrap superuser. Dropping ADMIN from the executor's own grant
+/// there leaves it without ADMIN, and the next plan can't converge.
+/// `rolsuper` doesn't tell these apart, so create a role in a transaction
+/// that is always rolled back and look for the edge.
+///
+/// If the probe can't run (a read-only session, for example), assume
+/// PostgreSQL's behaviour.
+async fn creator_receives_admin(pool: &PgPool) -> bool {
+    match probe_creator_admin(pool).await {
+        Ok(held) => held,
+        Err(error) => {
+            tracing::debug!(%error, "creator ADMIN probe failed; assuming PostgreSQL 16+ behaviour");
+            true
+        }
+    }
+}
+
+async fn probe_creator_admin(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let name: String = sqlx::query_scalar(
+        "SELECT 'pgroles_creator_probe_' || substr(md5(random()::text || clock_timestamp()::text), 1, 16)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {} NOLOGIN",
+        pgroles_core::sql::quote_ident(&name)
+    )))
+    .execute(&mut *tx)
+    .await?;
+    let held: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1
+            FROM pg_auth_members m
+            JOIN pg_roles r ON r.oid = m.roleid
+            JOIN pg_roles c ON c.oid = m.member
+            WHERE r.rolname = $1 AND c.rolname = current_user AND m.admin_option
+        )",
+    )
+    .bind(&name)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.rollback().await?;
+    Ok(held)
 }
 
 /// Project existing catalog rows through the removal phase per grantor.

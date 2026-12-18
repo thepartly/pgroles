@@ -100,7 +100,10 @@ every exchange.
 Azure may attribute creator ADMIN memberships to `azuresu`; inspect and
 preserve their actual options. When a plan creates a role and declares the
 executor as its member with `admin: true`, pgroles grants that membership
-without ADMIN, because `CREATE ROLE` already gave it. Token authentication
+without ADMIN, because `CREATE ROLE` already gave it. pgroles verifies that
+edge with a rolled-back `CREATE ROLE` first; on AlloyDB, where an executor
+holding `alloydbsuperuser` gets no creator edge, ADMIN stays in the grant.
+Token authentication
 success alone does not certify the SQL lifecycle; see the Azure connection
 guide.
 

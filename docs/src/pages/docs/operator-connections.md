@@ -198,7 +198,11 @@ them; see [memberships](/docs/memberships). On PostgreSQL 16+, `CREATE ROLE`
 already gives the executor ADMIN on the new role, so when a plan creates a role
 and declares the executor as its member with `admin: true`, pgroles grants that
 membership without ADMIN. Granting ADMIN to itself would fail with `ADMIN option
-cannot be granted back to your own grantor`.
+cannot be granted back to your own grantor`. pgroles first checks that `CREATE
+ROLE` really gives this executor that edge, by creating a role in a transaction
+it rolls back. Google AlloyDB, for example, treats a role holding
+`alloydbsuperuser` as a superuser for role management and gives it no creator
+edge, so there pgroles keeps ADMIN in the grant.
 
 The operator reads its Azure configuration once at startup and reuses its HTTP
 client. It re-reads the projected assertion on every token exchange.
