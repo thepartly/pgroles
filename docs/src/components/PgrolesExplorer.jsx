@@ -119,6 +119,36 @@ function FindingItem({ finding, changes }) {
   )
 }
 
+const CONNECTION_PAGE_SIZE = 12
+
+function RoleConnections({ connected }) {
+  const [page, setPage] = useState(0)
+  const pageCount = Math.ceil(connected.length / CONNECTION_PAGE_SIZE)
+  const currentPage = Math.min(page, Math.max(0, pageCount - 1))
+  const start = currentPage * CONNECTION_PAGE_SIZE
+  const displayedEdges = connected.slice(start, start + CONNECTION_PAGE_SIZE)
+  if (displayedEdges.length === 0) return null
+
+  return (
+    <div className="mt-5">
+      {pageCount > 1 && (
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <p role="status" className="text-muted-foreground">Showing {start + 1}–{start + displayedEdges.length} of {connected.length} connections</p>
+          <PageButtons label="connections" page={currentPage} pageCount={pageCount} onChange={setPage} />
+        </div>
+      )}
+      <ul key={currentPage} className={pageCount > 1 ? 'max-h-[36vh] space-y-2 overflow-y-auto pr-1 text-sm' : 'space-y-2 text-sm'}>
+        {displayedEdges.map((edge, index) => (
+          <li key={start + index} className="break-words rounded-md border p-3">
+            <span className="font-medium">{humanize(edge.kind)}</span><br />
+            <span className="text-muted-foreground">{edge.label}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
 function RoleSheet({ node, edges, onClose }) {
   if (!node) return null
   const connected = edges.filter((edge) => edge.source === node.id || edge.target === node.id)
@@ -127,14 +157,14 @@ function RoleSheet({ node, edges, onClose }) {
       <Modal className="max-h-[75vh] w-full overflow-y-auto rounded-t-2xl border bg-white p-5 shadow-2xl outline-none sm:max-w-md sm:rounded-2xl dark:bg-stone-900">
       <Dialog aria-labelledby="role-sheet-title" className="outline-none">
         <div className="flex items-start justify-between gap-4">
-          <div><p className="text-xs font-semibold tracking-wider text-amber-700 uppercase dark:text-amber-300">{humanize(node.kind)}</p><h3 id="role-sheet-title" className="mt-1 text-xl font-semibold">{node.label}</h3></div>
+          <div className="min-w-0"><p className="text-xs font-semibold tracking-wider text-amber-700 uppercase dark:text-amber-300">{humanize(node.kind)}</p><h3 id="role-sheet-title" className="mt-1 break-words text-xl font-semibold">{node.label}</h3></div>
           <button type="button" onClick={onClose} aria-label="Close role details" className="rounded-md p-2 hover:bg-stone-100 dark:hover:bg-stone-800"><IconX className="size-5" /></button>
         </div>
         <dl className="mt-5 grid grid-cols-2 gap-3 text-sm">
           <div><dt className="text-muted-foreground">Login</dt><dd>{node.login == null ? 'Not applicable' : node.login ? 'Yes' : 'No'}</dd></div>
           <div><dt className="text-muted-foreground">Connections</dt><dd>{connected.length}</dd></div>
         </dl>
-        {connected.length > 0 && <ul className="mt-5 space-y-2 text-sm">{connected.map((edge, index) => <li key={index} className="rounded-md border p-3"><span className="font-medium">{humanize(edge.kind)}</span><br/><span className="text-muted-foreground">{edge.label}</span></li>)}</ul>}
+        <RoleConnections key={node.id} connected={connected} />
       </Dialog>
       </Modal>
     </ModalOverlay>
@@ -186,42 +216,126 @@ function Graph({ visual, onSelect }) {
   )
 }
 
-function RoleAdjacency({ visual, onSelect, maxRows }) {
+const ROLE_PAGE_SIZE = 24
+const ROLE_CONNECTION_PREVIEW_SIZE = 3
+
+function PageButtons({ label, page, pageCount, onChange }) {
+  return (
+    <div className="flex gap-2">
+      <button type="button" onClick={() => onChange(page - 1)} disabled={page === 0} className="rounded-md border px-3 py-2 font-semibold disabled:opacity-50">Previous {label}</button>
+      <button type="button" onClick={() => onChange(page + 1)} disabled={page + 1 === pageCount} className="rounded-md border px-3 py-2 font-semibold disabled:opacity-50">Next {label}</button>
+    </div>
+  )
+}
+
+function indexRoles(visual) {
   const labels = new Map(visual.nodes.map((node) => [node.id, node.label]))
-  const roles = visual.nodes.filter((node) => node.kind === 'role' || node.kind === 'external_principal')
-  const displayedRoles = maxRows ? roles.slice(0, maxRows) : roles
+  const roles = new Map(visual.nodes
+    .filter((node) => node.kind === 'role' || node.kind === 'external_principal')
+    .map((node) => [node.id, { node, searchLabel: node.label.toLowerCase(), connectionCount: 0, neighbors: [] }]))
+
+  function addConnection(roleId, neighborId, fallbackLabel) {
+    const role = roles.get(roleId)
+    if (!role) return
+    role.connectionCount += 1
+    if (role.neighbors.length < ROLE_CONNECTION_PREVIEW_SIZE) {
+      role.neighbors.push(labels.get(neighborId) ?? fallbackLabel)
+    }
+  }
+
+  for (const edge of visual.edges) {
+    addConnection(edge.source, edge.target, edge.label)
+    if (edge.source !== edge.target) addConnection(edge.target, edge.source, edge.label)
+  }
+  return [...roles.values()]
+}
+
+function RoleAdjacency({ visual, onSelect }) {
+  const roles = useMemo(() => indexRoles(visual), [visual])
+  const [search, setSearch] = useState('')
+  const [page, setPage] = useState(0)
+  const externalCount = roles.filter(({ node }) => node.kind === 'external_principal').length
+  const searchable = roles.length > ROLE_PAGE_SIZE
+  const query = searchable ? search.trim().toLowerCase() : ''
+  const matches = query ? roles.filter((role) => role.searchLabel.includes(query)) : roles
+  const pageCount = Math.ceil(matches.length / ROLE_PAGE_SIZE)
+  const currentPage = Math.min(page, Math.max(0, pageCount - 1))
+  const start = currentPage * ROLE_PAGE_SIZE
+  const displayedRoles = matches.slice(start, start + ROLE_PAGE_SIZE)
+
   return (
     <section>
       <h2 className="font-display text-xl font-semibold">Role index</h2>
-      <p className="mt-1 text-sm text-muted-foreground">A compact list of roles and their nearest connections.</p>
-      {displayedRoles.length < roles.length && <p className="mt-1 text-xs text-muted-foreground">Showing {displayedRoles.length} of {roles.length} roles from this recorded artifact.</p>}
-      <ul className="mt-3 max-h-[28rem] space-y-2 overflow-y-auto pr-1">
-        {displayedRoles.map((role) => {
-          const connections = visual.edges.filter((edge) => edge.source === role.id || edge.target === role.id)
-          return <li key={role.id}><button type="button" onClick={() => onSelect(role)} className="w-full rounded-lg border bg-white p-3 text-left dark:bg-stone-900"><span className="font-mono text-sm font-semibold">{role.label}</span><span className="mt-1 block text-xs text-muted-foreground">{connections.length === 0 ? 'No connections' : connections.slice(0, 3).map((edge) => labels.get(edge.source === role.id ? edge.target : edge.source) ?? edge.label).join(' · ')}{connections.length > 3 ? ` · +${connections.length - 3} more` : ''}</span></button></li>
-        })}
-      </ul>
+      <p className="mt-1 text-sm text-muted-foreground">Select a role to inspect its connections.{externalCount > 0 && ` This index includes ${externalCount} external principals.`}</p>
+      {searchable && (
+        <>
+          <label className="mt-3 block text-sm font-medium">
+            Search roles
+            <input type="search" value={search} onChange={(event) => {
+              setSearch(event.target.value)
+              setPage(0)
+            }} className="mt-1 block w-full max-w-md rounded-md border bg-transparent px-3 py-2 text-sm" />
+          </label>
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <p role="status" className="text-muted-foreground">
+              {matches.length === 0 ? 'No matching roles' : `Showing ${start + 1}–${start + displayedRoles.length} of ${matches.length} ${query ? 'matching roles' : 'roles'}`}
+            </p>
+            {pageCount > 1 && <PageButtons label="roles" page={currentPage} pageCount={pageCount} onChange={setPage} />}
+          </div>
+        </>
+      )}
+      {displayedRoles.length > 0 && (
+        <ul key={`${query}:${currentPage}`} className="mt-3 max-h-[28rem] space-y-2 overflow-y-auto pr-1">
+          {displayedRoles.map(({ node, connectionCount, neighbors }) => {
+            const remaining = connectionCount - neighbors.length
+            return (
+              <li key={node.id}>
+                <button type="button" onClick={() => onSelect(node)} className="w-full break-words rounded-lg border bg-white p-3 text-left dark:bg-stone-900">
+                  <span className="font-mono text-sm font-semibold">{node.label}</span>
+                  <span className="mt-1 block text-xs text-muted-foreground">
+                    {connectionCount === 0 ? 'No connections' : neighbors.join(' · ')}{remaining > 0 ? ` · +${remaining} more` : ''}
+                  </span>
+                </button>
+              </li>
+            )
+          })}
+        </ul>
+      )}
     </section>
   )
 }
 
 function RecordedReview({ artifact, onSelectNode }) {
   const { provenance, context, preflight, recorded, exploration } = artifact
+  const { meta } = recorded.visual
+  const noChanges = recorded.changes.length === 0
+  const graph = (
+    <div>
+      <h3 className="font-display text-lg font-semibold">{meta.source === 'desired' ? 'Desired policy' : 'Recorded resulting graph'}</h3>
+      <p className="mt-1 text-sm text-muted-foreground">
+        {meta.role_count} roles · {meta.membership_count} memberships · {meta.grant_count} grants · {meta.default_privilege_count} default privileges
+      </p>
+      {meta.collapsed && <p className="mt-1 text-xs text-muted-foreground">This export groups relationships. Some individual grants may be absent from the graph.</p>}
+      <div className="mt-3"><RoleAdjacency visual={recorded.visual} onSelect={onSelectNode} /></div>
+    </div>
+  )
   const changes = new Map(recorded.changes.map((entry) => [entry.index, entry]))
   const phaseStates = useMemo(() => foldRecordedPhaseReachability(recorded.phases), [recorded.phases])
   return (
     <section aria-label="Recorded plan review" className="min-w-0 space-y-6 overflow-hidden rounded-2xl border-2 border-teal-600/40 bg-teal-50/30 p-5 dark:bg-teal-950/10">
       <div><p className="text-xs font-semibold tracking-wider text-teal-700 uppercase dark:text-teal-300">Recorded review</p><h2 className="mt-1 break-all font-display text-xl font-semibold">{provenance.target_label}</h2><p className="mt-2 break-words text-sm text-muted-foreground">Captured {provenance.captured_at} by pgroles {provenance.tool_version} against PostgreSQL {provenance.pg_major_version}. This is the exported plan as recorded; opening it does not inspect a database or recompute the plan.</p></div>
+      {noChanges && <p className="rounded-lg border border-teal-600/30 p-3 text-sm font-medium">No changes planned in {humanize(context.mode)} mode at capture time.</p>}
+      {noChanges && graph}
       <dl className="grid min-w-0 grid-cols-1 gap-3 text-sm sm:grid-cols-2 lg:grid-cols-4"><div className="min-w-0"><dt className="text-muted-foreground">Mode</dt><dd className="font-semibold">{humanize(context.mode)}</dd></div><div className="min-w-0"><dt className="text-muted-foreground">Inspector</dt><dd className="break-all font-mono">{context.inspector.role}{context.inspector.superuser != null ? ` · superuser ${context.inspector.superuser ? 'yes' : 'no'}` : ''}</dd></div><div className="min-w-0"><dt className="text-muted-foreground">Intended executor</dt><dd className="break-all font-mono">{context.intended_executor.role}{context.intended_executor.superuser != null ? ` · superuser ${context.intended_executor.superuser ? 'yes' : 'no'}` : ''}</dd></div><div className="min-w-0"><dt className="text-muted-foreground">Policy digest</dt><dd className="truncate font-mono" title={provenance.policy.content_digest}>{provenance.policy.content_digest}</dd>{provenance.policy.commit && <dd className="truncate font-mono text-xs text-muted-foreground">Commit {provenance.policy.commit}</dd>}</div></dl>
-      {context.managed_scope && <details className="rounded-lg border bg-white/70 p-3 text-sm dark:bg-stone-900/70"><summary className="cursor-pointer font-semibold">Managed scope</summary><pre className="mt-3 overflow-auto text-xs">{JSON.stringify(context.managed_scope, null, 2)}</pre></details>}
+      {context.managed_scope && <details className="rounded-lg border bg-white/70 p-3 text-sm dark:bg-stone-900/70"><summary className="cursor-pointer font-semibold">Managed scope</summary><pre className="mt-3 max-h-64 overflow-auto text-xs">{JSON.stringify(context.managed_scope, null, 2)}</pre></details>}
       <div><h3 className="font-display text-lg font-semibold">Preflight evidence</h3><p className="mt-1 text-xs text-muted-foreground">Authority graph: {context.authority_graph_complete ? 'complete snapshot' : 'partial snapshot; absence is not proof of unavailable authority'}.</p><ul className="mt-2 grid gap-2 sm:grid-cols-3">{preflight.map((item, evidenceIndex) => <li key={`${item.check}-${item.actor_role ?? 'no-actor'}-${evidenceIndex}`} className="rounded-lg border bg-white p-3 text-sm dark:bg-stone-900"><span className="block text-xs text-muted-foreground">{humanize(item.check)}{item.actor_role ? ` · ${item.actor_role}` : ''}</span><strong>{humanize(item.status)}</strong>{item.issue_count > 0 && <span> · {item.issue_count} issue{item.issue_count === 1 ? '' : 's'}</span>}<p className="mt-1 text-xs text-muted-foreground">{humanize(item.coverage.kind)} coverage · {item.coverage.checked_change_indices.length} checked · {item.coverage.unchecked_change_indices.length} unchecked</p>{item.coverage.checks_performed.length > 0 && <p className="mt-1 text-xs text-muted-foreground">Checks: {item.coverage.checks_performed.map(humanize).join(', ')}</p>}{item.issues?.length > 0 && <ul className="mt-2 space-y-1 text-xs">{item.issues.map((issue, index) => <li key={`${issue.code}-${index}`}><strong>{humanize(issue.code)}</strong>{issue.role ? ` · ${issue.role}` : ''}: {issue.message}</li>)}</ul>}</li>)}</ul></div>
-      <div className="min-w-0"><h3 className="font-display text-lg font-semibold">Recorded changes</h3><ol className="mt-2 min-w-0 space-y-2">{recorded.changes.map((entry) => <li key={entry.index} className="min-w-0 rounded-lg border bg-white p-3 text-sm dark:bg-stone-900"><span className="text-xs font-semibold uppercase text-muted-foreground">{humanize(entry.priority)} · change {entry.index + 1}</span>{entry.source && <span className="ml-2 break-all text-xs text-muted-foreground">{entry.source.document} · <code>{JSON.stringify(entry.source.managed_key)}</code></span>}<p className="mt-1 font-mono text-xs">{humanize(entry.change.kind)}</p><pre className="mt-2 max-w-full overflow-auto whitespace-pre-wrap break-words text-xs text-muted-foreground">{JSON.stringify(entry.change, null, 2)}</pre>{entry.omissions?.map((omission, omissionIndex) => <p key={`${omission.field}-${omissionIndex}`} className="mt-1 text-xs text-amber-700 dark:text-amber-300">{humanize(omission.field)} omitted: {humanize(omission.reason)}</p>)}</li>)}</ol></div>
+      {!noChanges && <div className="min-w-0"><h3 className="font-display text-lg font-semibold">Recorded changes</h3><ol className="mt-2 min-w-0 space-y-2">{recorded.changes.map((entry) => <li key={entry.index} className="min-w-0 rounded-lg border bg-white p-3 text-sm dark:bg-stone-900"><span className="text-xs font-semibold uppercase text-muted-foreground">{humanize(entry.priority)} · change {entry.index + 1}</span>{entry.source && <span className="ml-2 break-all text-xs text-muted-foreground">{entry.source.document} · <code>{JSON.stringify(entry.source.managed_key)}</code></span>}<p className="mt-1 font-mono text-xs">{humanize(entry.change.kind)}</p><pre className="mt-2 max-w-full overflow-auto whitespace-pre-wrap break-words text-xs text-muted-foreground">{JSON.stringify(entry.change, null, 2)}</pre>{entry.omissions?.map((omission, omissionIndex) => <p key={`${omission.field}-${omissionIndex}`} className="mt-1 text-xs text-amber-700 dark:text-amber-300">{humanize(omission.field)} omitted: {humanize(omission.reason)}</p>)}</li>)}</ol></div>}
       {recorded.findings.length > 0 && <div><h3 className="font-display text-lg font-semibold">Recorded findings</h3><ul className="mt-2 space-y-2">{recorded.findings.map((finding, index) => <FindingItem key={index} finding={finding} changes={recorded.changes.map((entry) => entry.change)} />)}</ul></div>}
-      <div><h3 className="font-display text-lg font-semibold">Recorded phases</h3><p className="mt-1 text-xs leading-5 text-muted-foreground">Reachability is the recorded conservative model for {context.intended_executor.role}, not a live preflight. Missing executor membership facts may produce unknown or unreachable results.</p><ol className="mt-2 space-y-3">{recorded.phases.map((phase, phaseIndex) => <li key={`${phase.phase}-${phaseIndex}`} className="rounded-lg border bg-white p-3 dark:bg-stone-900"><strong>{humanize(phase.phase)}</strong><ul className="mt-2 space-y-1 text-xs">{phase.change_indices.map((index) => <li key={index} className="break-words font-mono">{changes.has(index) ? describeChange(changes.get(index).change) : `Change ${index + 1}`}</li>)}</ul><div className="mt-3 grid gap-2 sm:grid-cols-2"><ReachabilityList label="Inherited usage" values={phaseStates[phaseIndex].executor_usage}/><ReachabilityList label="SET ROLE" values={phaseStates[phaseIndex].executor_reachability}/></div></li>)}</ol></div>
-      <div className="min-w-0"><h3 className="font-display text-lg font-semibold">SQL preview</h3>{recorded.sql_preview.status === 'available' ? <pre className="mt-2 max-h-96 w-full max-w-full overflow-auto rounded-lg bg-stone-950 p-4 text-xs leading-5 text-stone-100">{recorded.sql_preview.sql}</pre> : <p className="mt-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">SQL omitted: {humanize(recorded.sql_preview.reason)}. Sensitive changes: {recorded.sql_preview.sensitive_change_indices.join(', ') || 'not listed'}.</p>}</div>
-      <div><h3 className="font-display text-lg font-semibold">Recorded resulting graph</h3><div className="mt-2"><RoleAdjacency visual={recorded.visual} onSelect={onSelectNode} maxRows={1024}/></div></div>
+      {recorded.phases.length > 0 && <div><h3 className="font-display text-lg font-semibold">Recorded phases</h3><p className="mt-1 text-xs leading-5 text-muted-foreground">Reachability is the recorded conservative model for {context.intended_executor.role}, not a live preflight. Missing executor membership facts may produce unknown or unreachable results.</p><ol className="mt-2 space-y-3">{recorded.phases.map((phase, phaseIndex) => <li key={`${phase.phase}-${phaseIndex}`} className="rounded-lg border bg-white p-3 dark:bg-stone-900"><strong>{humanize(phase.phase)}</strong><ul className="mt-2 space-y-1 text-xs">{phase.change_indices.map((index) => <li key={index} className="break-words font-mono">{changes.has(index) ? describeChange(changes.get(index).change) : `Change ${index + 1}`}</li>)}</ul><div className="mt-3 grid gap-2 sm:grid-cols-2"><ReachabilityList label="Inherited usage" values={phaseStates[phaseIndex].executor_usage}/><ReachabilityList label="SET ROLE" values={phaseStates[phaseIndex].executor_reachability}/></div></li>)}</ol></div>}
+      {(recorded.sql_preview.status !== 'available' || !!recorded.sql_preview.sql) && <div className="min-w-0"><h3 className="font-display text-lg font-semibold">SQL preview</h3>{recorded.sql_preview.status === 'available' ? <pre className="mt-2 max-h-96 w-full max-w-full overflow-auto rounded-lg bg-stone-950 p-4 text-xs leading-5 text-stone-100">{recorded.sql_preview.sql}</pre> : <p className="mt-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">SQL omitted: {humanize(recorded.sql_preview.reason)}. Sensitive changes: {recorded.sql_preview.sensitive_change_indices.join(', ') || 'not listed'}.</p>}</div>}
+      {!noChanges && graph}
       {recorded.omissions?.map((omission, omissionIndex) => <p key={`${omission.field}-${omissionIndex}`} className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">{humanize(omission.field)} omitted: {humanize(omission.reason)}</p>)}
-      <div className="rounded-lg bg-stone-200/60 p-3 text-xs leading-5 text-muted-foreground dark:bg-stone-800/60"><p>Review fingerprint: <code className="break-all">{recorded.review_fingerprint}</code>. This is a portable content fingerprint, not an approval token.</p><p className="mt-1">Provenance and fingerprint are displayed as recorded; this viewer does not authenticate the artifact.</p><p className="mt-1">Hypothetical variation unavailable: {humanize(exploration.reason)}.</p></div>
+      <div className="rounded-lg bg-stone-200/60 p-3 text-xs leading-5 text-muted-foreground dark:bg-stone-800/60"><p>Review fingerprint: <code className="break-all">{recorded.review_fingerprint}</code>. This is a portable content fingerprint, not an approval token.</p><p className="mt-1">Provenance and fingerprint are displayed as recorded; this viewer does not authenticate the artifact.</p><p className="mt-1">Hypothetical variation unavailable{exploration.reason === 'recorded_only_export' ? '. This file contains a recorded plan. To try changes, return to the policy explorer and use a current-state snapshot.' : `: ${humanize(exploration.reason)}.`}</p></div>
     </section>
   )
 }
@@ -350,7 +464,14 @@ export function PgrolesExplorer() {
     setError(null)
     try {
       validateSnapshotFileSize(file.size)
-      const parsed = explorerImport(JSON.parse(await file.text()))
+      const input = JSON.parse(await file.text())
+      if (analysisRun.current !== run) return
+      if (typeof input?.schema_version === 'string' && input.schema_version.startsWith('pgroles.review-artifact.')) {
+        validateReviewArtifactFileSize(file.size)
+        setReviewArtifact(reviewArtifactImport(input))
+        return
+      }
+      const parsed = explorerImport(input)
       if (analysisRun.current !== run) return
       setSnapshot(parsed.current)
       setSnapshotName(file.name)
@@ -447,7 +568,7 @@ export function PgrolesExplorer() {
 
       <section className="rounded-2xl border bg-white p-5 dark:bg-stone-900">
         <h2 className="font-display text-base font-semibold">Recorded plan review</h2>
-        <p className="mt-1 text-sm text-muted-foreground">Open a sanitized <code>pgroles.review-artifact.v2</code> export locally. It is shown as recorded without loading the analyzer.</p>
+        <p className="mt-1 text-sm text-muted-foreground">Open a JSON file from <code>pgroles diff --review-out</code> (v2 or v3). Browse the recorded plan and roles without connecting to the database.</p>
         <input ref={reviewFileInput} aria-label="Recorded review file" type="file" accept="application/json,.json" onChange={importReview} className="sr-only" />
         <button type="button" onClick={() => reviewFileInput.current?.click()} className="mt-4 flex w-full items-center justify-center gap-2 rounded-lg border px-4 py-2.5 text-sm font-semibold hover:bg-stone-50 dark:hover:bg-stone-800"><IconFileUpload className="size-4" /> Open recorded review</button>
       </section>
@@ -481,7 +602,7 @@ export function PgrolesExplorer() {
             <p className="mt-1 text-xs text-muted-foreground">Authority graph: {authorityGraphComplete ? 'complete; a missing path proves no authority' : 'partial; missing paths are unknown'}</p>
             <input ref={fileInput} aria-label="Sanitized snapshot file" type="file" accept="application/json,.json" onChange={importSnapshot} className="sr-only" />
             <button type="button" onClick={() => fileInput.current?.click()} className="mt-4 flex w-full items-center justify-center gap-2 rounded-lg border px-4 py-2.5 text-sm font-semibold hover:bg-stone-50 dark:hover:bg-stone-800"><IconFileUpload className="size-4" /> Import sanitized JSON</button>
-            <p className="mt-2 text-xs leading-5 text-muted-foreground">No exporter produces this file yet. <Link href="/docs/explorer-snapshots" className="font-semibold text-amber-700 underline-offset-4 hover:underline dark:text-amber-300">Snapshot format and scrubbing</Link></p>
+            <p className="mt-2 text-xs leading-5 text-muted-foreground">For comparing YAML, use a hand-authored pgroles.explorer.v1 snapshot. CLI reviews open in read-only mode. <Link href="/docs/explorer-snapshots" className="font-semibold text-amber-700 underline-offset-4 hover:underline dark:text-amber-300">Snapshot format and scrubbing</Link></p>
           </section>
           <section className="space-y-4 rounded-2xl border bg-white p-5 dark:bg-stone-900">
             {scenarioVariants.length > 0 && (

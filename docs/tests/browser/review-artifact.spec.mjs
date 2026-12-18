@@ -1,16 +1,10 @@
 import { expect, test } from '@playwright/test'
-import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 
 import { touchProfiles } from './touch-profiles.mjs'
 
 const fixturePath = resolve(import.meta.dirname, '../fixtures/recorded-review.json')
-const fixtureVersion = JSON.parse(readFileSync(fixturePath, 'utf8')).schema_version
-
-// The explorer opens only the current artifact version; a stale fixture has to
-// be regenerated from the CLI rather than silently exercising the rejection path.
-test.skip(fixtureVersion !== 'pgroles.review-artifact.v2' && !process.env.CI, `${fixturePath} is ${fixtureVersion}; regenerate it as pgroles.review-artifact.v2`)
 
 async function uploadReview(page, body, name = 'review.json') {
   const buffer = Buffer.isBuffer(body)
@@ -130,3 +124,24 @@ for (const [name, mutate, message] of [
     await expect(page.getByRole('region', { name: 'Recorded plan review' })).toBeHidden()
   })
 }
+
+test('routes a CLI review from the snapshot picker and searches beyond the first page', async ({ page }) => {
+  const artifact = JSON.parse(await readFile(fixturePath, 'utf8'))
+  const { visual } = artifact.recorded
+  for (let i = 0; i < 50; i++) {
+    visual.nodes.push({ ...visual.nodes[0], id: `role:example_${i}`, label: `example_${i}` })
+  }
+  visual.meta.role_count += 50
+  await page.goto('docs/explorer/')
+  await page.getByLabel('Sanitized snapshot file').setInputFiles({
+    name: 'review.pgroles.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(artifact)),
+  })
+  const review = page.getByRole('region', { name: 'Recorded plan review' })
+  await expect(review.getByText('Showing 1–24 of 52 roles')).toBeVisible()
+  await review.getByRole('button', { name: 'Next roles' }).click()
+  await expect(review.getByText('Showing 25–48 of 52 roles')).toBeVisible()
+  const search = review.getByRole('searchbox', { name: 'Search roles' })
+  await search.fill('EXAMPLE_49')
+  await review.getByRole('button', { name: /example_49/ }).click()
+  await expect(page.getByRole('dialog')).toContainText('example_49')
+})
