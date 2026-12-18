@@ -1024,7 +1024,9 @@ pub(crate) fn remove_redundant_schema_owner_grants(graph: &mut RoleGraph) {
 // Tests
 // ---------------------------------------------------------------------------
 
-pub use membership_options::{MembershipPlanningError, resolve_membership_options};
+pub use membership_options::{
+    MembershipPlanningError, implicit_membership_grantor, resolve_membership_options,
+};
 
 #[cfg(test)]
 mod tests {
