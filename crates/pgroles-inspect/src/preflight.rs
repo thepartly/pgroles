@@ -405,6 +405,23 @@ pub async fn preflight_authority_issues(
             .fetch_one(pool)
             .await?;
     let server_major = (server_version_num / 10_000) as u32;
+    // The bootstrap superuser's name when this executor's plain membership
+    // statements act as it; such an executor manages non-superuser roles'
+    // bootstrap-attributed memberships without an ADMIN edge or GRANTED BY.
+    let implicit_grantor =
+        crate::membership_options::implicit_membership_grantor(pool, changes).await?;
+    let superuser_targets: BTreeSet<String> = if implicit_grantor.is_some() {
+        sqlx::query_scalar("SELECT rolname::text FROM pg_roles WHERE rolsuper")
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let acts_as = |role: &str, grantor: &str| {
+        implicit_grantor.as_deref() == Some(grantor) && !superuser_targets.contains(role)
+    };
 
     let created: Vec<String> = changes
         .iter()
@@ -573,7 +590,7 @@ pub async fn preflight_authority_issues(
                     member,
                     grantor,
                     ..
-                } if !usage.contains(grantor.as_str()) => {
+                } if !usage.contains(grantor.as_str()) && !acts_as(role, grantor) => {
                     issues.push(AuthorityIssue::MembershipOptionsBlocked {
                         role: role.clone(), member: member.clone(), grantor: grantor.clone(),
                         reason: format!("executor \"{executor}\" lacks the grantor's inherited privileges required by GRANTED BY"),
@@ -583,7 +600,7 @@ pub async fn preflight_authority_issues(
                     role,
                     member,
                     grantor: Some(grantor),
-                } if !usage.contains(grantor.as_str()) => {
+                } if !usage.contains(grantor.as_str()) && !acts_as(role, grantor) => {
                     issues.push(AuthorityIssue::ForeignGrantorMembershipRevoke {
                         role: role.clone(),
                         member: member.clone(),
@@ -726,7 +743,10 @@ pub async fn preflight_authority_issues(
             .await?;
             let removed_edges = &prior.inherit_lost;
             let admin_removed_edges = &prior.admin_lost;
-            if !executor_is_superuser && !prior.inherited_roles.contains(grantor) {
+            if !executor_is_superuser
+                && !acts_as(role, grantor)
+                && !prior.inherited_roles.contains(grantor)
+            {
                 if initially_inherited.is_none() {
                     initially_inherited = Some(
                         crate::membership_options::membership_removal_phase(pool, &[], &executor)
@@ -841,6 +861,7 @@ pub async fn preflight_authority_issues(
                 .collect()
             };
             let executor_admin = executor_is_superuser
+                || (acts_as(role, grantor) && role != &executor)
                 || (!target_superuser
                     && role != &executor
                     && admins.iter().any(|member| {

@@ -100,9 +100,12 @@ every exchange.
 Azure may attribute creator ADMIN memberships to `azuresu`; inspect and
 preserve their actual options. When a plan creates a role and declares the
 executor as its member with `admin: true`, pgroles grants that membership
-without ADMIN, because `CREATE ROLE` already gave it. Token authentication
-success alone does not certify the SQL lifecycle; see the Azure connection
-guide.
+without ADMIN, because `CREATE ROLE` already gave it. pgroles verifies that
+edge with a rolled-back probe first. On AlloyDB an executor holding
+`alloydbsuperuser` gets no creator edge and its grants are recorded as the
+bootstrap superuser's, so ADMIN stays in the grant and those memberships are
+changed or revoked without `GRANTED BY`. Token authentication success alone
+does not certify the SQL lifecycle; see the Azure connection guide.
 
 Observe-only and suspended policies do not block peers, since they cannot
 execute. An observe policy still reports its own conflict, and either kind runs
