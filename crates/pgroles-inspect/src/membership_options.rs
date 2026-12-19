@@ -1,4 +1,5 @@
 //! Read-only, concrete executor attribution for membership option intents.
+use crate::capabilities::{ExecutorCapabilities, executor_capabilities};
 use pgroles_core::{diff::Change, membership_options::MembershipAuthority, model::RoleGraph};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
@@ -98,7 +99,7 @@ pub async fn resolve_membership_options(
 async fn omit_creator_admin_grants(
     pool: &PgPool,
     changes: Vec<Change>,
-    attribution: &MembershipAttribution,
+    attribution: &ExecutorCapabilities,
 ) -> Result<Vec<Change>, sqlx::Error> {
     if !creator_admin_candidate(&changes) || !attribution.creator_admin {
         return Ok(changes);
@@ -126,55 +127,17 @@ fn creator_admin_candidate(changes: &[Change]) -> bool {
             .any(|c| matches!(c, Change::CreateRole { .. }))
 }
 
-/// How the server attributes this session's role-membership statements.
-///
-/// PostgreSQL 16+ gives a non-superuser creator an ADMIN edge on each role it
-/// creates and records the creator's grants under its own name. Some managed
-/// services instead treat a non-superuser as a superuser for role management:
-/// on Google AlloyDB, a session holding `alloydbsuperuser` gets no creator
-/// edge, and its `GRANT` and plain `REVOKE` act as the bootstrap superuser.
-/// Such an executor can't name that grantor in `GRANTED BY`, but it can
-/// change bootstrap-attributed memberships with plain statements.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct MembershipAttribution {
-    /// `CREATE ROLE` gives this session an ADMIN edge on the new role.
-    pub creator_admin: bool,
-    /// This non-superuser session's membership statements are recorded as
-    /// granted by the bootstrap superuser.
-    pub acts_as_bootstrap: bool,
-}
-
-impl Default for MembershipAttribution {
-    fn default() -> Self {
-        Self {
-            creator_admin: true,
-            acts_as_bootstrap: false,
-        }
-    }
-}
-
-/// Probe [`MembershipAttribution`] only when `changes` depend on it: a plan
-/// that creates a role and grants ADMIN, or one that changes a membership
-/// edge recorded as granted by the bootstrap superuser. Other plans, a
-/// superuser, a pre-16 server, and an executor that already holds the
-/// bootstrap superuser's privileges get PostgreSQL's behaviour without a
+/// The [`ExecutorCapabilities`] a plan depends on: probed when it creates a
+/// role and grants ADMIN, or changes a membership edge recorded as granted by
+/// the bootstrap superuser. Other plans get PostgreSQL's behaviour without a
 /// probe.
 pub(crate) async fn membership_attribution(
     pool: &PgPool,
     changes: &[Change],
-) -> Result<MembershipAttribution, sqlx::Error> {
-    let (superuser, server_version, bootstrap, bootstrap_usage): (bool, i32, String, bool) =
-        sqlx::query_as(
-            "SELECT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user), \
-                    current_setting('server_version_num')::int, \
-                    b.rolname::text, pg_has_role(current_user, b.oid, 'USAGE') \
-             FROM pg_roles b WHERE b.oid = 10",
-        )
+) -> Result<ExecutorCapabilities, sqlx::Error> {
+    let bootstrap: String = sqlx::query_scalar("SELECT rolname::text FROM pg_roles WHERE oid = 10")
         .fetch_one(pool)
         .await?;
-    if superuser || bootstrap_usage || server_version < 160000 {
-        return Ok(MembershipAttribution::default());
-    }
     let bootstrap_edge = changes.iter().any(|change| match change {
         Change::UpdateMemberOptions { grantor, .. }
         | Change::RemoveMember {
@@ -184,25 +147,14 @@ pub(crate) async fn membership_attribution(
         _ => false,
     });
     if !bootstrap_edge && !creator_admin_candidate(changes) {
-        return Ok(MembershipAttribution::default());
+        return Ok(ExecutorCapabilities {
+            creator_admin: true,
+            creator_inherit: false,
+            creator_set: false,
+            acts_as_bootstrap: false,
+        });
     }
-    match probe_membership_attribution(pool).await {
-        Ok(attribution) => Ok(attribution),
-        // A read-only session or one without CREATEROLE can't run the probe,
-        // and can't apply the plan either; review it with PostgreSQL's
-        // behaviour.
-        Err(sqlx::Error::Database(error))
-            if matches!(error.code().as_deref(), Some("25006" | "42501")) =>
-        {
-            tracing::warn!(
-                %error,
-                "cannot probe how CREATE ROLE and GRANT are attributed; \
-                 planning with PostgreSQL 16+ behaviour"
-            );
-            Ok(MembershipAttribution::default())
-        }
-        Err(error) => Err(error),
-    }
+    executor_capabilities(pool).await
 }
 
 /// The bootstrap superuser's name when this session's plain membership
@@ -223,59 +175,6 @@ pub async fn implicit_membership_grantor(
             .fetch_one(pool)
             .await?,
     ))
-}
-
-/// Create two roles and a membership between them in a transaction that is
-/// always rolled back, and read how the catalog recorded them.
-async fn probe_membership_attribution(pool: &PgPool) -> Result<MembershipAttribution, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let prefix: String = sqlx::query_scalar(
-        "SELECT 'pgroles_probe_' || substr(md5(random()::text || clock_timestamp()::text), 1, 16)",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    let (role, member) = (format!("{prefix}_r"), format!("{prefix}_m"));
-    let (quoted_role, quoted_member) = (
-        pgroles_core::sql::quote_ident(&role),
-        pgroles_core::sql::quote_ident(&member),
-    );
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE ROLE {quoted_role} NOLOGIN"
-    )))
-    .execute(&mut *tx)
-    .await?;
-    let creator_admin: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid
-            WHERE r.rolname = $1 AND m.member = (SELECT oid FROM pg_roles WHERE rolname = current_user)
-              AND m.admin_option
-        )",
-    )
-    .bind(&role)
-    .fetch_one(&mut *tx)
-    .await?;
-    for statement in [
-        format!("CREATE ROLE {quoted_member} NOLOGIN"),
-        format!("GRANT {quoted_role} TO {quoted_member}"),
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(statement))
-            .execute(&mut *tx)
-            .await?;
-    }
-    let acts_as_bootstrap: bool = sqlx::query_scalar(
-        "SELECT m.grantor = 10 FROM pg_auth_members m
-         JOIN pg_roles r ON r.oid = m.roleid JOIN pg_roles g ON g.oid = m.member
-         WHERE r.rolname = $1 AND g.rolname = $2",
-    )
-    .bind(&role)
-    .bind(&member)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.rollback().await?;
-    Ok(MembershipAttribution {
-        creator_admin,
-        acts_as_bootstrap,
-    })
 }
 
 /// Project existing catalog rows through the removal phase per grantor.
