@@ -7,7 +7,7 @@
 //! Google AlloyDB a session holding `alloydbsuperuser` gets no creation edges
 //! at all, and its `GRANT` and plain `REVOKE` act as the bootstrap superuser,
 //! which it can't name in `GRANTED BY`.
-use sqlx::{Connection, Executor, PgConnection, PgPool};
+use sqlx::{Connection, Executor, PgConnection, PgPool, Row};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -26,10 +26,12 @@ pub(crate) struct ExecutorCapabilities {
     pub acts_as_bootstrap: bool,
 }
 
-/// Probed capabilities, keyed by everything they depend on: the server
-/// instance and version, the executor, its attributes and the roles it
+/// Probed capabilities, keyed by a digest of everything they depend on: the
+/// server instance and version, the executor, its attributes and the roles it
 /// belongs to, and `createrole_self_grant`. A change to any of them probes
-/// again.
+/// again. The digest keeps each entry small for an executor that belongs to
+/// many roles, as one that created them on PostgreSQL 16+ does. It is SHA-256
+/// rather than MD5, which a server in FIPS mode refuses.
 static PROBED: LazyLock<Mutex<HashMap<String, ExecutorCapabilities>>> =
     LazyLock::new(Default::default);
 
@@ -53,12 +55,13 @@ pub(crate) async fn executor_capabilities(
         bool,
         String,
     ) = sqlx::query_as(
-        "SELECT concat_ws('|', inet_server_addr(), inet_server_port(), \
+        "SELECT encode(sha256(convert_to(concat_ws('|', inet_server_addr(), inet_server_port(), \
                     pg_postmaster_start_time(), current_setting('server_version_num'), \
                     current_user, r.rolsuper, r.rolcreaterole, \
                     current_setting('createrole_self_grant', true), \
                     (SELECT array_agg(g.oid ORDER BY g.oid) FROM pg_roles g \
                      WHERE g.oid <> r.oid AND pg_has_role(r.oid, g.oid, 'MEMBER'))), \
+                    'UTF8')), 'hex'), \
                 r.rolsuper, current_setting('server_version_num')::int, \
                 pg_has_role(r.oid, 10, 'USAGE'), \
                 coalesce(current_setting('createrole_self_grant', true), '') \
@@ -117,26 +120,33 @@ pub(crate) async fn executor_capabilities(
 /// transaction of its own. Either is always rolled back.
 async fn probe(pool: &PgPool) -> Result<ExecutorCapabilities, sqlx::Error> {
     let mut conn = pool.acquire().await?;
-    match conn.execute("SAVEPOINT pgroles_probe").await {
-        Ok(_) => {
-            let probed = probe_statements(&mut conn).await;
-            conn.execute("ROLLBACK TO SAVEPOINT pgroles_probe").await?;
-            conn.execute("RELEASE SAVEPOINT pgroles_probe").await?;
-            probed
-        }
-        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("25P01") => {
-            let mut tx = conn.begin().await?;
-            let probed = probe_statements(&mut tx).await;
-            tx.rollback().await?;
-            probed
-        }
-        Err(error) => Err(error),
+    // sqlx counts only the transactions it began, so ask the server. A
+    // statement sent on its own starts the transaction it runs in unless one
+    // is already open; trying `SAVEPOINT` instead would log an ERROR on every
+    // probe outside a transaction. `raw_sql` uses the simple protocol, where
+    // both timestamps are taken from the one message.
+    let in_transaction: bool =
+        sqlx::raw_sql("SELECT transaction_timestamp() <> statement_timestamp()")
+            .fetch_one(&mut *conn)
+            .await?
+            .try_get(0)?;
+    if in_transaction {
+        conn.execute("SAVEPOINT pgroles_probe").await?;
+        let probed = probe_statements(&mut conn).await;
+        conn.execute("ROLLBACK TO SAVEPOINT pgroles_probe").await?;
+        conn.execute("RELEASE SAVEPOINT pgroles_probe").await?;
+        probed
+    } else {
+        let mut tx = conn.begin().await?;
+        let probed = probe_statements(&mut tx).await;
+        tx.rollback().await?;
+        probed
     }
 }
 
 async fn probe_statements(conn: &mut PgConnection) -> Result<ExecutorCapabilities, sqlx::Error> {
     let prefix: String = sqlx::query_scalar(
-        "SELECT 'pgroles_probe_' || substr(md5(random()::text || clock_timestamp()::text), 1, 16)",
+        "SELECT 'pgroles_probe_' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 16)",
     )
     .fetch_one(&mut *conn)
     .await?;
