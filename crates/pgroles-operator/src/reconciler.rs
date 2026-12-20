@@ -2968,7 +2968,7 @@ pub(crate) async fn resolve_passwords_for_roles(
                 let existing = crate::password::get_generated_secret(
                     ctx.kube_client.clone(),
                     namespace,
-                    &resource.name_any(),
+                    resource,
                     &role_spec.name,
                     gen_spec,
                 )
@@ -3122,10 +3122,11 @@ fn recorded_source_version_was_real(resource: &PostgresPolicy, role: &str, senti
 /// adopts and applies; the reverse order could commit a password to the
 /// database that exists nowhere else.
 ///
-/// `ensure_generated_secret` is create-or-read, so a Secret written concurrently
-/// by another replica wins. When it does, the plan's `SetPassword` verifier is
-/// rebuilt from the Secret's cleartext so the database matches what the Secret
-/// hands to applications.
+/// `ensure_generated_secret` fails the current apply on a create collision, so
+/// no race winner's contents reach SQL. A retry may use the existing Secret only
+/// after its immutable operator identity and policy ownership are authenticated.
+/// The plan's `SetPassword` verifier is then rebuilt from trusted cleartext so
+/// the database matches what the Secret hands to applications.
 ///
 /// The returned source versions replace the planning-time `:missing` sentinels
 /// in `applied_password_source_versions`, so the status records the version the
@@ -3170,12 +3171,13 @@ async fn materialize_pending_generated_secrets(
             .insert(pending.role.clone(), materialized.source_version.clone());
 
         if materialized.password != resolved.cleartext {
-            // Another writer created the Secret first. The plan's verifier was
-            // computed from the password we generated, which nothing will ever
-            // read — set the database from the Secret's password instead.
+            // A trusted Secret survived an earlier interrupted execution. The
+            // plan's verifier was computed from a newly generated password,
+            // which nothing will ever read — set the database from the Secret's
+            // authenticated password instead.
             tracing::info!(
                 role = %pending.role,
-                "generated Secret already existed at execution time; \
+                "trusted generated Secret already existed at execution time; \
                  rebuilding password change from its contents"
             );
             let verifier = pgroles_core::scram::compute_verifier(
