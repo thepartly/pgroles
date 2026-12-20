@@ -26,13 +26,15 @@ pub(crate) struct ExecutorCapabilities {
     pub acts_as_bootstrap: bool,
 }
 
-/// Probed capabilities, keyed by a digest of everything they depend on: the
-/// server instance and version, the executor, its attributes and the roles it
-/// belongs to, and `createrole_self_grant`. A change to any of them probes
-/// again. The digest keeps each entry small for an executor that belongs to
-/// many roles, as one that created them on PostgreSQL 16+ does. It is SHA-256
-/// rather than MD5, which a server in FIPS mode refuses.
-static PROBED: LazyLock<Mutex<HashMap<String, ExecutorCapabilities>>> =
+/// Probed capabilities, one entry per server address, database and executor,
+/// with a digest of everything they depend on: the server instance and
+/// version, the executor's attributes and the roles it belongs to, and
+/// `createrole_self_grant`. A change to any of them probes again and replaces
+/// the entry. On PostgreSQL 16+ each role the executor creates adds to its
+/// memberships, so keying by the digest alone would keep a superseded entry
+/// for every plan that creates a role. The digest is SHA-256 rather than MD5,
+/// which a server in FIPS mode refuses.
+static PROBED: LazyLock<Mutex<HashMap<String, (String, ExecutorCapabilities)>>> =
     LazyLock::new(Default::default);
 
 /// This session's [`ExecutorCapabilities`].
@@ -48,14 +50,17 @@ static PROBED: LazyLock<Mutex<HashMap<String, ExecutorCapabilities>>> =
 pub(crate) async fn executor_capabilities(
     pool: &PgPool,
 ) -> Result<ExecutorCapabilities, sqlx::Error> {
-    let (fingerprint, superuser, server_version, bootstrap_usage, self_grant): (
+    let (identity, fingerprint, superuser, server_version, bootstrap_usage, self_grant): (
+        String,
         String,
         bool,
         i32,
         bool,
         String,
     ) = sqlx::query_as(
-        "SELECT encode(sha256(convert_to(concat_ws('|', inet_server_addr(), inet_server_port(), \
+        "SELECT concat_ws('|', inet_server_addr(), inet_server_port(), \
+                    current_database(), current_user), \
+                encode(sha256(convert_to(concat_ws('|', inet_server_addr(), inet_server_port(), \
                     pg_postmaster_start_time(), current_setting('server_version_num'), \
                     current_user, r.rolsuper, r.rolcreaterole, \
                     current_setting('createrole_self_grant', true), \
@@ -86,10 +91,11 @@ pub(crate) async fn executor_capabilities(
     if superuser || bootstrap_usage || server_version < 160000 {
         return Ok(documented());
     }
-    if let Some(probed) = PROBED
+    if let Some((_, probed)) = PROBED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&fingerprint)
+        .get(&identity)
+        .filter(|(probed_for, _)| *probed_for == fingerprint)
     {
         return Ok(*probed);
     }
@@ -98,7 +104,7 @@ pub(crate) async fn executor_capabilities(
             PROBED
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(fingerprint, probed);
+                .insert(identity, (fingerprint, probed));
             Ok(probed)
         }
         Err(sqlx::Error::Database(error))
