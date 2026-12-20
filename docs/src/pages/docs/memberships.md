@@ -86,10 +86,12 @@ Not every server attributes an executor's role management this way. Google
 AlloyDB treats a role holding `alloydbsuperuser` as a superuser for role
 management: `CREATE ROLE` gives it no ADMIN edge, and its `GRANT` and plain
 `REVOKE` act as the bootstrap superuser, which the executor can't name in
-`GRANTED BY`. When a plan creates a role and grants ADMIN, or changes a
-membership recorded as granted by the bootstrap superuser, pgroles first
-creates two roles and a membership in a transaction it always rolls back, and
-reads how the server recorded them. On such a server it keeps ADMIN in the
+`GRANTED BY`. When a plan creates a role, or changes a membership recorded as
+granted by the bootstrap superuser, pgroles first creates two roles and a
+membership in a transaction it always rolls back, and reads how the server
+recorded them. It probes once per executor and server, and again only when the
+executor's attributes, its memberships, `createrole_self_grant` or the server
+change. On such a server it keeps ADMIN in the
 executor's grant, and it changes and revokes bootstrap-attributed memberships
 with plain statements, which the server attributes to the same grantor. If the
 probe can't run, in a read-only session or without `CREATEROLE`, pgroles plans

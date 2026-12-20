@@ -430,25 +430,17 @@ pub async fn preflight_authority_issues(
             _ => None,
         })
         .collect();
-    // PostgreSQL 16+ can grant inherited authority immediately at CREATE ROLE.
-    // SET alone is insufficient: default-privilege SQL does not SET ROLE.
-    let inherits_created = if server_major >= 16
+    // PostgreSQL 16+ can grant inherited authority immediately at CREATE ROLE,
+    // per `createrole_self_grant`; some managed services grant none whatever
+    // it says. SET alone is insufficient: default-privilege SQL does not SET
+    // ROLE.
+    let inherits_created = server_major >= 16
         && executor_has_createrole
         && !executor_is_superuser
         && !created.is_empty()
-    {
-        let setting: String = sqlx::query_scalar("SHOW createrole_self_grant")
-            .fetch_one(pool)
-            .await?;
-        setting.split(',').any(|option| {
-            option
-                .trim()
-                .trim_matches('"')
-                .eq_ignore_ascii_case("inherit")
-        })
-    } else {
-        false
-    };
+        && crate::capabilities::executor_capabilities(pool)
+            .await?
+            .creator_inherit;
     let creation_edges: Vec<(String, String)> = if inherits_created {
         created
             .iter()
@@ -1488,18 +1480,14 @@ async fn schema_owner_issues(
             ((role, member, grantor), EdgeOptions { set, inherit })
         })
         .collect();
-    let self_grant = if server_major >= 16 {
-        let setting: String = sqlx::query_scalar("SHOW createrole_self_grant")
-            .fetch_one(pool)
-            .await?;
-        let has = |option: &str| {
-            setting
-                .split(',')
-                .any(|s| s.trim().trim_matches('"').eq_ignore_ascii_case(option))
-        };
+    let creates_roles = changes
+        .iter()
+        .any(|change| matches!(change, Change::CreateRole { .. }));
+    let self_grant = if server_major >= 16 && creates_roles {
+        let capabilities = crate::capabilities::executor_capabilities(pool).await?;
         EdgeOptions {
-            set: has("set"),
-            inherit: has("inherit"),
+            set: capabilities.creator_set,
+            inherit: capabilities.creator_inherit,
         }
     } else {
         EdgeOptions {

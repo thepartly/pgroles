@@ -7,6 +7,7 @@
 pub mod auth;
 #[cfg(feature = "azure")]
 pub mod azure_auth;
+mod capabilities;
 pub mod cloud;
 mod defaults;
 mod guards;
