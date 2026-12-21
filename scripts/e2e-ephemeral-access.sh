@@ -156,6 +156,10 @@ append_decision() {
   kubectl --as="$identity" patch pgear "$request" --subresource=status --type=json -p "$patch"
 }
 
+operator_logs() {
+  kubectl -n pgroles-system logs deployment/pgroles-operator --since=30m 2>/dev/null || true
+}
+
 request_field() {
   kubectl get pgear "$1" -o "jsonpath=$2" 2>/dev/null || true
 }
@@ -188,6 +192,8 @@ unentitled_requester_scenarios() {
   local approver=system:serviceaccount:default:ephemeral-approver
   local escalation_approver=system:serviceaccount:default:ephemeral-escalation-approver
   local self_approver=system:serviceaccount:default:ephemeral-self-approver
+  local reserved_error
+  reserved_error="$(mktemp)"
 
   echo "Admission records the entitlement of a requester without the use verb"
   kubectl --as="$untrusted" create -f - <<'EOF'
@@ -214,6 +220,24 @@ EOF
   wait_request_phase ephemeral-use-denied Denied
   # Admission replaces the reserved actor name with the authenticated writer.
   test "$(request_field ephemeral-use-denied '{.status.decidedBy.username}')" = "$operator"
+  # The lifecycle audit record names the stored identity, not the one sent.
+  local audited=false audit_records
+  for i in $(seq 1 30); do
+    # `grep -c` reads its whole input, so `pipefail` sees no broken pipe.
+    audit_records="$(operator_logs | grep -F '"request_name":"ephemeral-use-denied"' |
+      grep -F '"phase":"Denied"' | grep -Fc "\"decision_maker\":\"${operator}\"" || true)"
+    if [ "${audit_records:-0}" -gt 0 ]; then
+      audited=true
+      break
+    fi
+    echo "Waiting for the denial's lifecycle audit record (attempt $i/30)"
+    sleep 2
+  done
+  if [ "$audited" != true ]; then
+    echo "::error::the lifecycle audit record does not name the authenticated decision maker"
+    operator_logs | grep -F '"request_name":"ephemeral-use-denied"' || true
+    exit 1
+  fi
 
   echo "The requester cannot exempt a request from retention"
   if kubectl --as="$untrusted" create -f - <<'EOF'
@@ -242,6 +266,12 @@ EOF
   wait_request_phase ephemeral-operator-approval PendingApproval
   if append_decision ephemeral-operator-approval Approved "$operator"; then
     echo "::error::the operator identity approved a request"
+    exit 1
+  fi
+  echo "The manage waiver covers no denial but the controller's own"
+  if kubectl --as="$operator" patch pgear ephemeral-operator-approval --subresource=status --type=json \
+    -p '[{"op":"add","path":"/status/conditions/-","value":{"type":"Denied","status":"True","reason":"E2EDenied"}}]'; then
+    echo "::error::the operator identity recorded a denial with a reviewer's reason"
     exit 1
   fi
   echo "An approval must attest the resolved bundle"
@@ -319,6 +349,16 @@ EOF
     echo "::error::the ordinary approve verb denied a request from an unentitled requester"
     exit 1
   fi
+  # The controller's reason is reserved: retention prunes requests by it.
+  if kubectl --as="$escalation_approver" patch pgear ephemeral-open-1 --subresource=status --type=json \
+    -p '[{"op":"add","path":"/status/conditions/-","value":{"type":"Denied","status":"True","reason":"RequesterNotEntitled"}}]' \
+    2>"$reserved_error"; then
+    echo "::error::a reviewer recorded the controller's RequesterNotEntitled denial"
+    exit 1
+  fi
+  cat "$reserved_error" >&2
+  grep -Fq 'reserve-entitlement-denial-reason' "$reserved_error"
+  rm -f "$reserved_error"
   kubectl --as="$escalation_approver" patch pgear ephemeral-open-1 --subresource=status --type=json \
     -p '[{"op":"add","path":"/status/conditions/-","value":{"type":"Denied","status":"True","reason":"E2EDenied"}}]'
   test "$(request_field ephemeral-open-1 '{.status.decidedBy.username}')" = "$escalation_approver"

@@ -17,8 +17,10 @@
 # and withheld from reviewers.
 #
 # The ephemeral-access policy carries a narrower form of the same exemption:
-# a `manage` holder may record a denial (the operator denies a requester that
-# lacks `use`) but never an approval. Its assertions are at the end.
+# a `manage` holder may record the `RequesterNotEntitled` denial (the operator
+# denies a requester that lacks `use`), no other denial, and never an approval;
+# and only a `manage` holder may record that reason. Its assertions are at the
+# end.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -269,14 +271,41 @@ no_approval = ("&& length(request.object.status.conditions"
                "[?type == 'Approved' && status == 'True'] || `[]`) == `0`")
 if no_approval not in key:
     fail("the manage waiver is not limited to writes that carry no Approved=True")
+own_denial_only = ("&& length(request.object.status.conditions"
+                   "[?type == 'Denied' && status == 'True' && reason != 'RequesterNotEntitled']"
+                   " || `[]`) == `0`")
+if own_denial_only not in key:
+    fail("the manage waiver is not limited to the RequesterNotEntitled denial")
 if "||" in key.replace("|| `[]`", ""):
-    fail("the manage waiver has an alternative that could bypass the no-Approved clause")
+    fail("the manage waiver has an alternative that could bypass its clauses")
+
+# That reason is in turn reserved for `manage` holders, so a reviewer cannot
+# make their own denial look like the controller's and have retention prune it.
+reserve = rules.get("reserve-entitlement-denial-reason")
+if reserve is None:
+    fail("no rule reserves the RequesterNotEntitled reason")
+reserve_reviews = {entry["name"]: entry for entry in reserve.get("context") or []}
+reserve_attributes = [item["value"] for item in reserve_reviews["managereview"]["apiCall"]["data"]
+                      if item["key"] == "spec"][0]["resourceAttributes"]
+if reserve_attributes["verb"] != "manage" or reserve_attributes["resource"] != "ephemeralaccesspolicies":
+    fail("the reason reservation does not ask for manage on ephemeralaccesspolicies")
+denies = reserve["validate"]["deny"]["conditions"]["any"]
+if denies != [{"key": "{{ managereview.status.allowed }}", "operator": "NotEquals", "value": True}]:
+    fail("the reason reservation does not deny exactly when manage is missing")
+reason_filter = "[?type == 'Denied' && status == 'True' && reason == 'RequesterNotEntitled']"
+gates = (reserve.get("preconditions") or {}).get("all") or []
+if (len(gates) != 1 or (reserve.get("preconditions") or {}).get("any")
+        or gates[0].get("operator") != "GreaterThan"
+        or f"request.object.status.conditions{reason_filter}" not in str(gates[0].get("key"))
+        or f"request.oldObject.status.conditions{reason_filter}" not in str(gates[0].get("value"))):
+    fail("the reason reservation does not apply to every newly recorded RequesterNotEntitled denial")
 
 # Every other mention of the review would be a second way past the check.
 elsewhere = yaml.safe_dump({name: rule for name, rule in rules.items()
-                            if name != "require-approve-on-decision-change"})
+                            if name not in ("require-approve-on-decision-change",
+                                            "reserve-entitlement-denial-reason")})
 if "managereview" in elsewhere:
-    fail("managereview is consulted outside require-approve-on-decision-change")
+    fail("managereview is consulted outside the decision rules")
 
 stamp = rules["record-authenticated-decision-maker"]
 if stamp.get("context") or "review" in yaml.safe_dump(stamp):

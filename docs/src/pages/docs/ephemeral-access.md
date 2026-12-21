@@ -199,7 +199,10 @@ are kept. Nothing else deletes request objects.
 
 Only requests in phase `Denied` with reason `RequesterNotEntitled` are
 candidates, oldest first by `status.endedAt`. Label a request
-`pgroles.io/keep=true` to exempt it. The operator refuses to start when either
+`pgroles.io/keep=true` to exempt it; a label added while a pass is running is
+honoured, because each deletion is refused if the request changed after it was
+selected. The reference admission policy reserves that reason for the
+controller, so a reviewer's denial is never a candidate. The operator refuses to start when either
 value is not a non-negative integer or the ceiling is below the per-requester
 value.
 

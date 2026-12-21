@@ -766,7 +766,7 @@ async fn reconcile_access_request_apply(
         }
         let reason = resolution_reason(requirement);
         patch_request_index_labels(request, ctx, &resolved).await;
-        patch_request_status(request, ctx, &status).await?;
+        let status = patch_request_status(request, ctx, &status).await?;
         audit_transition(request, ctx, None, &status, reason);
         publish_request_event_best_effort(request, ctx, &status, reason).await;
         return Ok(Action::requeue(Duration::ZERO));
@@ -1364,12 +1364,12 @@ async fn prune_entitlement_denials(
     }
     let api: Api<EphemeralAccessRequest> = Api::namespaced(ctx.kube_client.clone(), &namespace);
     for stale in evict {
-        // The UID precondition keeps a cache that lags a delete-and-recreate
-        // from removing the new object of the same name.
-        let params = DeleteParams::default().preconditions(kube::api::Preconditions {
-            uid: stale.uid(),
-            resource_version: None,
-        });
+        // Selection read the cache. Pinning the delete to that exact copy
+        // makes the API server refuse when the request changed since (for
+        // example, it gained the keep label); the next pass judges it afresh.
+        let Some(params) = crate::request_retention::eviction_delete_params(&stale) else {
+            continue;
+        };
         match api.delete(&stale.name_any(), &params).await {
             Ok(_) => {}
             Err(kube::Error::Api(error)) if error.code == 404 || error.code == 409 => continue,
@@ -1572,20 +1572,35 @@ async fn patch_request_status(
     request: &EphemeralAccessRequest,
     ctx: &OperatorContext,
     status: &EphemeralAccessRequestStatus,
-) -> Result<(), kube::Error> {
+) -> Result<EphemeralAccessRequestStatus, kube::Error> {
     let namespace = request.namespace().unwrap_or_else(|| "default".to_string());
     let api: Api<EphemeralAccessRequest> = Api::namespaced(ctx.kube_client.clone(), &namespace);
     let status_patch = request_status_patch_value(status);
-    api.patch_status(
-        &request.name_any(),
-        &PatchParams::apply("pgroles-operator"),
-        &Patch::Merge(serde_json::json!({
-            "metadata": { "resourceVersion": request.resource_version() },
-            "status": status_patch,
-        })),
-    )
-    .await?;
-    Ok(())
+    let stored = api
+        .patch_status(
+            &request.name_any(),
+            &PatchParams::apply("pgroles-operator"),
+            &Patch::Merge(serde_json::json!({
+                "metadata": { "resourceVersion": request.resource_version() },
+                "status": status_patch,
+            })),
+        )
+        .await?;
+    Ok(stored_status(stored, status))
+}
+
+/// The status the API server stored for a write, which is what audit records
+/// and Events must describe.
+///
+/// Admission may change what was sent: the reference policy replaces
+/// `decidedBy` with the authenticated writer, so the operator's reserved actor
+/// name becomes its ServiceAccount. `sent` is used only if the response
+/// carries no status at all.
+fn stored_status(
+    stored: EphemeralAccessRequest,
+    sent: &EphemeralAccessRequestStatus,
+) -> EphemeralAccessRequestStatus {
+    stored.status.unwrap_or_else(|| sent.clone())
 }
 
 fn request_status_patch_value(status: &EphemeralAccessRequestStatus) -> serde_json::Value {
@@ -1689,7 +1704,8 @@ async fn transition_request(
     reason: &str,
 ) -> Result<(), EphemeralError> {
     let previous = enter_phase(status, phase);
-    patch_request_status(request, ctx, status).await?;
+    // Audit what was stored, not what was sent: admission can rewrite it.
+    *status = patch_request_status(request, ctx, status).await?;
     audit_transition(request, ctx, Some(previous), status, reason);
     publish_request_event_best_effort(request, ctx, status, reason).await;
     Ok(())
@@ -3277,6 +3293,36 @@ mod tests {
             mode,
             unentitled_requesters,
         }
+    }
+
+    #[test]
+    fn audit_describes_the_status_the_api_server_stored() {
+        let mut sent = EphemeralAccessRequestStatus::default();
+        mark_entitlement_denied(&mut sent, "2026-08-11T00:00:00Z".into());
+        assert_eq!(
+            sent.decided_by.as_ref().unwrap().username,
+            ENTITLEMENT_DENIAL_ACTOR
+        );
+
+        // Admission replaced the reserved actor with the authenticated writer.
+        let mut stored = request_with(Some(RequesterEntitlement::Unentitled));
+        let mut rewritten = sent.clone();
+        rewritten.decided_by = Some(actor(
+            "system:serviceaccount:pgroles-system:pgroles-operator",
+        ));
+        stored.status = Some(rewritten);
+        let audited = stored_status(stored, &sent);
+        assert_eq!(
+            audited.decided_by.unwrap().username,
+            "system:serviceaccount:pgroles-system:pgroles-operator"
+        );
+
+        // A response without a status falls back to what was sent.
+        let bare = request_with(Some(RequesterEntitlement::Unentitled));
+        assert_eq!(
+            stored_status(bare, &sent).decided_by.unwrap().username,
+            ENTITLEMENT_DENIAL_ACTOR
+        );
     }
 
     fn request_with(entitlement: Option<RequesterEntitlement>) -> EphemeralAccessRequest {

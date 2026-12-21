@@ -311,7 +311,7 @@ spec:
       preconditions:
         all:
           - key: >-
-              {{ managereview.status.allowed && length(request.object.status.conditions[?type == 'Approved' && status == 'True'] || `[]`) == `0` }}
+              {{ managereview.status.allowed && length(request.object.status.conditions[?type == 'Approved' && status == 'True'] || `[]`) == `0` && length(request.object.status.conditions[?type == 'Denied' && status == 'True' && reason != 'RequesterNotEntitled'] || `[]`) == `0` }}
             operator: NotEquals
             value: true
         any:
@@ -334,6 +334,53 @@ spec:
           conditions:
             any:
               - key: "{{ subjectaccessreview.status.allowed }}"
+                operator: NotEquals
+                value: true
+
+    # `RequesterNotEntitled` is the controller's own denial: retention prunes
+    # requests by it. An approver may deny an unentitled request, for a reason
+    # of their own; recording this one needs the logical `manage` verb.
+    - name: reserve-entitlement-denial-reason
+      match:
+        any:
+          - resources:
+              kinds: [pgroles.io/v1alpha1/EphemeralAccessRequest/status]
+              operations: [UPDATE]
+      context:
+        - name: managereview
+          apiCall:
+            urlPath: /apis/authorization.k8s.io/v1/subjectaccessreviews
+            method: POST
+            data:
+              - key: kind
+                value: SubjectAccessReview
+              - key: apiVersion
+                value: authorization.k8s.io/v1
+              - key: spec
+                value:
+                  resourceAttributes:
+                    group: pgroles.io
+                    resource: ephemeralaccesspolicies
+                    namespace: "{{ request.namespace }}"
+                    name: "{{ request.object.spec.accessPolicyRef.name }}"
+                    verb: manage
+                  user: "{{ request.userInfo.username }}"
+                  groups: "{{ request.userInfo.groups }}"
+      preconditions:
+        all:
+          - key: >-
+              {{ length(request.object.status.conditions[?type == 'Denied' && status == 'True' && reason == 'RequesterNotEntitled'] || `[]`) }}
+            operator: GreaterThan
+            value: >-
+              {{ length(request.oldObject.status.conditions[?type == 'Denied' && status == 'True' && reason == 'RequesterNotEntitled'] || `[]`) }}
+      validate:
+        message: >-
+          the Denied reason RequesterNotEntitled is reserved for the controller
+          and requires the manage verb on the referenced EphemeralAccessPolicy
+        deny:
+          conditions:
+            any:
+              - key: "{{ managereview.status.allowed }}"
                 operator: NotEquals
                 value: true
 

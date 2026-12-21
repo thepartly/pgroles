@@ -10,7 +10,8 @@
 #
 # None of these roles grants `manage`. That verb belongs to the operator's
 # controller role alone: the admission policy waives the approve check for a
-# `manage` holder that is recording a denial.
+# `manage` holder that is recording the `RequesterNotEntitled` denial, and
+# lets nobody else record that reason.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

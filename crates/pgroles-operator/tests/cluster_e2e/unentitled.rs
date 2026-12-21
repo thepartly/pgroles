@@ -743,3 +743,47 @@ async fn entitlement_denials_beyond_the_bound_are_deleted_oldest_first() {
     })
     .await;
 }
+
+/// Retention selects from a cache that can lag. The delete it issues for a
+/// selected copy must not remove a request that was labelled `keep` after the
+/// copy was taken.
+#[tokio::test]
+async fn a_delete_pinned_to_a_stale_copy_spares_a_request_labelled_since() {
+    scenario(|s| async move {
+        setup(&s).await;
+        let api = request(
+            &s,
+            "une-stale-copy",
+            "une-no-such-policy",
+            "latecomer",
+            Some("Unentitled"),
+        )
+        .await;
+        wait_phase(&s, &api, "une-stale-copy", Phase::Denied).await;
+        // The copy retention would have selected from its cache.
+        let selected = api.get("une-stale-copy").await.unwrap();
+        let pinned = pgroles_operator::request_retention::eviction_delete_params(&selected)
+            .expect("a stored request carries a UID and resourceVersion");
+
+        api.patch(
+            "une-stale-copy",
+            &PatchParams::default(),
+            &Patch::Merge(json!({"metadata":{"labels":{"pgroles.io/keep":"true"}}})),
+        )
+        .await
+        .unwrap();
+
+        match api.delete("une-stale-copy", &pinned).await {
+            Err(kube::Error::Api(status)) => assert_eq!(status.code, 409, "{status:?}"),
+            other => panic!("the stale delete was not refused: {other:?}"),
+        }
+        let kept = api.get("une-stale-copy").await.unwrap();
+        assert!(kept.metadata.deletion_timestamp.is_none());
+
+        // The same parameters built from the current copy do delete it, so the
+        // refusal above came from the resourceVersion and nothing else.
+        let current = pgroles_operator::request_retention::eviction_delete_params(&kept).unwrap();
+        api.delete("une-stale-copy", &current).await.unwrap();
+    })
+    .await;
+}

@@ -12,16 +12,26 @@
 //! whole floor period.
 //!
 //! Only denials the operator recorded for a missing entitlement are ever
-//! selected. A reviewer's denial, and every other phase, is left alone.
+//! selected. A reviewer's denial, and every other phase, is left alone. The
+//! operator's denial is recognised by its reason, `RequesterNotEntitled`; the
+//! reference admission policy reserves that reason for holders of `manage`,
+//! so under it a reviewer cannot give their own denial the same reason.
+//! Without admission enforcement every status writer is already trusted.
+//!
+//! Selection reads the request cache, which can lag. Each deletion therefore
+//! carries the selected copy's UID and resourceVersion as preconditions, so a
+//! request changed since (labelled `pgroles.io/keep=true`, say) is left for
+//! the next pass to judge afresh.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use kube::ResourceExt;
+use kube::api::{DeleteParams, Preconditions};
 
 use crate::crd::{
     EphemeralAccessRequest, EphemeralAccessRequestPhase, REASON_REQUESTER_NOT_ENTITLED,
-    is_retention_exempt,
+    RequesterEntitlement, is_retention_exempt,
 };
 
 /// How many entitlement denials are kept.
@@ -124,16 +134,37 @@ pub enum EntitlementDenialRetentionConfigError {
     NotUnicode { variable: &'static str },
 }
 
+/// Delete parameters that remove exactly the copy retention selected.
+///
+/// The UID keeps a delete-and-recreate under the same name from losing the new
+/// object; the resourceVersion makes the API server refuse with a conflict
+/// when anything about the object changed after it was selected. `None` when
+/// the copy carries neither, in which case nothing may be deleted.
+pub fn eviction_delete_params(selected: &EphemeralAccessRequest) -> Option<DeleteParams> {
+    let uid = selected.metadata.uid.clone()?;
+    let resource_version = selected.metadata.resource_version.clone()?;
+    Some(DeleteParams::default().preconditions(Preconditions {
+        uid: Some(uid),
+        resource_version: Some(resource_version),
+    }))
+}
+
 /// Is this a denial the operator recorded because the requester lacked `use`?
+///
+/// The entitlement and `decidedBy` checks are consistency checks against the
+/// CRD's own rules, not proof of who wrote the decision: that is admission's
+/// job.
 fn is_entitlement_denial(request: &EphemeralAccessRequest) -> bool {
-    request.status.as_ref().is_some_and(|status| {
-        status.phase == EphemeralAccessRequestPhase::Denied
-            && status.conditions.iter().any(|condition| {
-                condition.condition_type == "Denied"
-                    && condition.status == "True"
-                    && condition.reason.as_deref() == Some(REASON_REQUESTER_NOT_ENTITLED)
-            })
-    })
+    request.spec.entitlement == Some(RequesterEntitlement::Unentitled)
+        && request.status.as_ref().is_some_and(|status| {
+            status.phase == EphemeralAccessRequestPhase::Denied
+                && status.decided_by.is_some()
+                && status.conditions.iter().any(|condition| {
+                    condition.condition_type == "Denied"
+                        && condition.status == "True"
+                        && condition.reason.as_deref() == Some(REASON_REQUESTER_NOT_ENTITLED)
+                })
+        })
 }
 
 /// When the denial was recorded, as epoch seconds: `status.endedAt`, falling
@@ -203,9 +234,9 @@ pub fn entitlement_denials_to_evict(
 mod tests {
     use super::*;
     use crate::crd::{
-        DecisionActor, EphemeralAccessCondition, EphemeralAccessRequestSpec,
-        EphemeralAccessRequestStatus, EphemeralAccessSubject, LABEL_KEEP, LocalObjectReference,
-        RequesterEntitlement,
+        DecisionActor, ENTITLEMENT_DENIAL_ACTOR, EphemeralAccessCondition,
+        EphemeralAccessRequestSpec, EphemeralAccessRequestStatus, EphemeralAccessSubject,
+        LABEL_KEEP, LocalObjectReference,
     };
 
     fn denial(name: &str, requester: &str, ended_at_second: u8) -> Arc<EphemeralAccessRequest> {
@@ -246,8 +277,14 @@ mod tests {
         );
         request.metadata.namespace = Some("ns".into());
         request.metadata.uid = Some(format!("uid-{name}"));
+        request.metadata.resource_version = Some(format!("rv-{name}"));
         request.status = Some(EphemeralAccessRequestStatus {
             phase,
+            decided_by: denied_reason.map(|_| DecisionActor {
+                username: ENTITLEMENT_DENIAL_ACTOR.into(),
+                uid: None,
+                groups: Vec::new(),
+            }),
             conditions: denied_reason
                 .map(|reason| EphemeralAccessCondition {
                     condition_type: "Denied".into(),
@@ -396,6 +433,47 @@ mod tests {
             )),
         ];
         assert!(entitlement_denials_to_evict(&requests, bounds(0, 0)).is_empty());
+    }
+
+    #[test]
+    fn the_reason_alone_does_not_make_an_entitlement_denial() {
+        let retention = EntitlementDenialRetention {
+            per_requester: 0,
+            ceiling: 0,
+        };
+        let mut entitled = denial("entitled", "mallory", 1).as_ref().clone();
+        entitled.spec.entitlement = Some(RequesterEntitlement::Entitled);
+        let mut unrecorded = denial("unrecorded", "mallory", 2).as_ref().clone();
+        unrecorded.spec.entitlement = None;
+        let mut undecided = denial("undecided", "mallory", 3).as_ref().clone();
+        undecided.status.as_mut().unwrap().decided_by = None;
+        let requests = vec![
+            Arc::new(entitled),
+            Arc::new(unrecorded),
+            Arc::new(undecided),
+            denial("genuine", "mallory", 4),
+        ];
+        assert_eq!(
+            names(&entitlement_denials_to_evict(&requests, retention)),
+            ["genuine"]
+        );
+    }
+
+    #[test]
+    fn a_deletion_is_pinned_to_the_selected_uid_and_resource_version() {
+        let selected = denial("old", "mallory", 1);
+        let params = eviction_delete_params(&selected).expect("a pinned delete");
+        let preconditions = params.preconditions.expect("preconditions");
+        assert_eq!(preconditions.uid.as_deref(), Some("uid-old"));
+        assert_eq!(preconditions.resource_version.as_deref(), Some("rv-old"));
+
+        // Without either half there is nothing safe to pin to.
+        let mut no_version = selected.as_ref().clone();
+        no_version.metadata.resource_version = None;
+        assert!(eviction_delete_params(&no_version).is_none());
+        let mut no_uid = selected.as_ref().clone();
+        no_uid.metadata.uid = None;
+        assert!(eviction_delete_params(&no_uid).is_none());
     }
 
     #[test]

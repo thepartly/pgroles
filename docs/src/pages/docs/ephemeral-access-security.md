@@ -49,7 +49,11 @@ controls:
 4. Authorize a logical `approve` action before accepting an `Approved` or
    `Denied` condition, and the separate `approve-unentitled` action instead
    when the request is recorded as `Unentitled`. A holder of `manage` may
-   record a refusal without either; nothing waives the check for `Approved`.
+   record the controller's own refusal, reason `RequesterNotEntitled`, without
+   either. Reserve that reason for holders of `manage`: retention deletes
+   requests by it, so a reviewer must not be able to give their own decision
+   the same reason. Nothing waives the check for `Approved` or for a refusal
+   with any other reason.
 5. Record `status.decidedBy` from the same authenticated decision maker in the
    same update as the terminal condition, for every writer including the
    operator.
@@ -90,7 +94,7 @@ these differences:
 |---|---|
 | A decision is a terminal `Approved` or `Denied` condition plus `decidedBy`, in one status write; the phase follows the condition. | The same, including when the controller wrote the decision. |
 | The controller may author a decision; the reason names the mechanism (`AutoApproved`) and `decidedBy` the authenticated writer. | The controller authors refusals only, with reason `RequesterNotEntitled`. `decidedBy` is the operator's ServiceAccount under admission, or the reserved name `system:pgroles-operator(requester-entitlement)` without it. |
-| The `approve` check is waived for holders of `manage`, decided by SubjectAccessReview and never by account name. | The waiver covers a refusal only. The operator can record one through `manage`; it can never approve. |
+| The `approve` check is waived for holders of `manage`, decided by SubjectAccessReview and never by account name. | The waiver covers one refusal only, the controller's `RequesterNotEntitled`, and only a `manage` holder may record that reason. The operator can never approve. |
 | Under `approval: auto` the operator records `Approved`. | `Automatic` requests activate without a decision; `status.approvalRequirement: NotRequired` records why. |
 | A decision on a plan that cannot use it is accepted and signalled with `ApprovalIgnored`. | A decision that could have no effect is refused by the API server. |
 | A plan whose inputs change is superseded and a replacement is opened. | The request is cancelled with `AccessPolicyChanged`; the requester submits a new one. |
@@ -248,7 +252,9 @@ The reference implementation:
   already terminating, without admission blocking pgroles finalizer attempts;
 - requires `approve` for terminal decisions, or `approve-unentitled` when the
   request is recorded as `Unentitled`, except that a holder of `manage` may
-  record a refusal;
+  record the `RequesterNotEntitled` refusal;
+- requires `manage` to record that reason, so a reviewer's decision can never
+  be mistaken for the controller's and pruned;
 - replaces `status.decidedBy` with the authenticated decision maker;
 - requires `manage` to set or change the `pgroles.io/keep` label;
 - restricts approvers to their decision conditions;
@@ -444,6 +450,9 @@ after their durable audit records have been exported.
 - An escalated request discloses its resolved bundle, role names included, to a
   requester who lacks `use`. Leave `unentitledRequesters` at `Reject` where that
   matters.
+- Without admission enforcement any status writer can record the
+  `RequesterNotEntitled` reason, and retention will treat that request as the
+  controller's.
 - The retention bound deletes the controller's oldest refusals. The
   off-cluster audit stream is the record of those attempts.
 - OTLP logs, Kubernetes Events, and in-cluster status improve operations but do
