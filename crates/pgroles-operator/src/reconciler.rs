@@ -417,6 +417,10 @@ pub(crate) struct PendingSecretPin {
     pub(crate) role: String,
     pub(crate) secret_name: String,
     pub(crate) uid: String,
+    /// Trusted only through `adoptExistingSecret`. Such a pin is written
+    /// only when the plan applying the adopted password executes, so manual
+    /// approval still gates which Secret a role ends up bound to.
+    pub(crate) adopted: bool,
 }
 
 /// Everything needed to create a generated-password Secret at execution time.
@@ -1686,6 +1690,7 @@ async fn apply_under_lock(
         .record_processing_phase("diff", diff_started.elapsed());
 
     let resolved_passwords = resolve_passwords_from_secrets(ctx, resource, namespace).await?;
+    pin_trusted_generated_secrets(ctx, resource, namespace, &resolved_passwords, false).await?;
     let (password_changes, mut applied_password_source_versions) =
         select_password_changes(&changes, &resolved_passwords, resource.status.as_ref());
     if !password_changes.is_empty() {
@@ -2322,7 +2327,6 @@ async fn apply_under_lock(
                                     summary.clone(),
                                     plan_warnings.clone(),
                                     applied_password_source_versions.clone(),
-                                    &resolved_passwords,
                                 )
                                 .await?;
 
@@ -2668,7 +2672,6 @@ async fn apply_under_lock(
                                     summary.clone(),
                                     plan_warnings.clone(),
                                     applied_password_source_versions.clone(),
-                                    &resolved_passwords,
                                 )
                                 .await?;
 
@@ -2817,7 +2820,6 @@ async fn apply_under_lock(
                     summary,
                     plan_warnings,
                     applied_password_source_versions,
-                    &resolved_passwords,
                 )
                 .await?;
 
@@ -2998,15 +3000,37 @@ pub(crate) async fn resolve_passwords_for_roles(
 
                 let entry = match existing {
                     Some(existing) => {
-                        let pending_pin = existing.needs_pin.then(|| PendingSecretPin {
-                            role: role_spec.name.clone(),
-                            secret_name: crate::password::generated_secret_name(
-                                &resource.name_any(),
-                                &role_spec.name,
-                                gen_spec,
-                            ),
-                            uid: existing.uid.clone(),
-                        });
+                        let pending_pin = (existing.trust != crate::password::SecretTrust::Pinned)
+                            .then(|| PendingSecretPin {
+                                role: role_spec.name.clone(),
+                                secret_name: crate::password::generated_secret_name(
+                                    &resource.name_any(),
+                                    &role_spec.name,
+                                    gen_spec,
+                                ),
+                                uid: existing.uid.clone(),
+                                adopted: existing.trust == crate::password::SecretTrust::Adopted,
+                            });
+                        // Adoption trusts whatever Secret sits at the name, so
+                        // say which one, by UID, where a reviewer will see it
+                        // before approving the plan that applies its password.
+                        if warn_on_missing
+                            && let Some(pin) = pending_pin.as_ref().filter(|pin| pin.adopted)
+                        {
+                            emit_policy_warning(
+                                ctx,
+                                resource,
+                                "AdoptingGeneratedSecret",
+                                "PasswordGeneration",
+                                format!(
+                                    "role \"{}\" will use the password in existing Secret \
+                                     \"{}\" (uid {}) because adoptExistingSecret is set; \
+                                     remove the flag once the plan applies",
+                                    pin.role, pin.secret_name, pin.uid
+                                ),
+                            )
+                            .await;
+                        }
                         ResolvedPassword {
                             pending_pin,
                             ..ResolvedPassword::existing(existing.password, existing.source_version)
@@ -3148,23 +3172,29 @@ fn recorded_source_version_was_real(resource: &PostgresPolicy, role: &str, senti
         .is_some_and(|recorded| recorded != sentinel)
 }
 
-/// Record the UID of every trusted but unpinned generated Secret the active
-/// policy resolved, so it stays trusted after the reason it was first trusted
-/// (an `adoptExistingSecret` opt-in, or a status record from before pinning)
-/// goes away.
+/// Record the UID of trusted but unpinned generated Secrets the active policy
+/// resolved, so each stays trusted after the reason it was first trusted (a
+/// status record from before pinning, a creation commitment, or an
+/// `adoptExistingSecret` opt-in) goes away.
 ///
-/// Called only from the active policy's apply and in-sync paths, never while
-/// previewing a candidate: a candidate's spec must not be able to pin a Secret
-/// for its parent.
+/// Secrets the policy's own records vouch for are pinned on every reconcile
+/// of the active policy, whatever its approval mode or whether anything
+/// changed: pinning them changes no password. Adopted Secrets are pinned only
+/// when `include_adopted` is set, by the execution of an approved plan.
+///
+/// Never called while previewing a candidate: a candidate's spec must not be
+/// able to pin a Secret for its parent.
 async fn pin_trusted_generated_secrets(
     ctx: &OperatorContext,
     resource: &PostgresPolicy,
     namespace: &str,
     resolved_passwords: &std::collections::BTreeMap<String, ResolvedPassword>,
+    include_adopted: bool,
 ) -> Result<(), ReconcileError> {
     for pin in resolved_passwords
         .values()
         .filter_map(|resolved| resolved.pending_pin.as_ref())
+        .filter(|pin| include_adopted || !pin.adopted)
     {
         crate::password::pin_generated_secret_uid(
             &ctx.kube_client,
@@ -3207,7 +3237,7 @@ async fn materialize_pending_generated_secrets(
     changes: &mut [pgroles_core::diff::Change],
     applied_password_source_versions: &mut std::collections::BTreeMap<String, String>,
 ) -> Result<(), ReconcileError> {
-    pin_trusted_generated_secrets(ctx, resource, namespace, resolved_passwords).await?;
+    pin_trusted_generated_secrets(ctx, resource, namespace, resolved_passwords, true).await?;
 
     for resolved in resolved_passwords.values() {
         let Some(pending) = &resolved.pending_materialization else {
@@ -3531,11 +3561,7 @@ async fn mark_reconciled_no_changes(
     summary: crate::crd::ChangeSummary,
     plan_warnings: Vec<String>,
     applied_password_source_versions: std::collections::BTreeMap<String, String>,
-    resolved_passwords: &std::collections::BTreeMap<String, ResolvedPassword>,
 ) -> Result<(), ReconcileError> {
-    let namespace = resource.namespace().ok_or(ReconcileError::NoNamespace)?;
-    pin_trusted_generated_secrets(ctx, resource, &namespace, resolved_passwords).await?;
-
     update_status(ctx, resource, |status| {
         status.set_condition(ready_condition(true, "Reconciled", "No changes needed"));
         status.set_condition(drifted_condition(false, "InSync", "No pending changes"));

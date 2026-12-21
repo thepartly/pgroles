@@ -1201,6 +1201,13 @@ pub struct PostgresPolicyStatus {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub generated_secret_uids: BTreeMap<String, String>,
 
+    /// Per role, a commitment to the password of a generated Secret the
+    /// operator is creating, kept until the Secret's UID is recorded in
+    /// `generated_secret_uids`. Mirrored in the
+    /// `pgroles.io/generated-secret-pending` annotation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub generated_secret_pending: BTreeMap<String, String>,
+
     /// Consecutive transient operational failures used for exponential backoff.
     #[serde(default)]
     pub transient_failure_count: i32,
