@@ -22,6 +22,20 @@ metadata:
   name: ephemeral-untrusted-requester
   namespace: default
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ephemeral-escalation-approver
+  namespace: default
+---
+# Holds `approve-unentitled` but not `use`, and may create requests: the
+# identity that could otherwise approve its own escalated request.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ephemeral-self-approver
+  namespace: default
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -41,7 +55,7 @@ metadata:
 rules:
   - apiGroups: [pgroles.io]
     resources: [ephemeralaccessrequests]
-    verbs: [get, create, delete]
+    verbs: [get, list, watch, create, delete]
   - apiGroups: [pgroles.io]
     resources: [ephemeralaccesspolicies]
     verbs: [get]
@@ -92,6 +106,35 @@ metadata:
 subjects:
   - kind: ServiceAccount
     name: ephemeral-untrusted-requester
+    namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: pgroles-ephemeral-untrusted-requester-e2e
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pgroles-ephemeral-escalation-approver-e2e
+subjects:
+  - kind: ServiceAccount
+    name: ephemeral-escalation-approver
+    namespace: default
+  - kind: ServiceAccount
+    name: ephemeral-self-approver
+    namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: pgroles-ephemeral-access-escalation-approver
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pgroles-ephemeral-self-approver-requests-e2e
+subjects:
+  - kind: ServiceAccount
+    name: ephemeral-self-approver
     namespace: default
 roleRef:
   apiGroup: rbac.authorization.k8s.io

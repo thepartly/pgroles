@@ -135,7 +135,7 @@ EOF
 }
 
 append_decision() {
-  local request="$1" decision="$2" identity="$3" asserted_identity="${4:-$3}"
+  local request="$1" decision="$2" identity="$3" asserted_identity="${4:-$3}" requirement="${5:-}"
   local bundle_hash granted_duration patch
   bundle_hash="$(kubectl get pgear "$request" -o jsonpath='{.status.resolvedAccess.bundleHash}')"
   granted_duration="$(kubectl get pgear "$request" -o jsonpath='{.status.resolvedAccess.grantedDuration}')"
@@ -143,8 +143,203 @@ append_decision() {
     echo "::error::request $request has no resolved bundle to attest" >&2
     return 1
   fi
-  patch="[{\"op\":\"add\",\"path\":\"/status/conditions/-\",\"value\":{\"type\":\"${decision}\",\"status\":\"True\",\"reason\":\"E2E${decision}\",\"bundleHash\":\"${bundle_hash}\",\"grantedDuration\":\"${granted_duration}\"}},{\"op\":\"add\",\"path\":\"/status/decidedBy\",\"value\":{\"username\":\"${asserted_identity}\",\"groups\":[]}}]"
+  patch="$(jq -nc \
+    --arg decision "$decision" --arg hash "$bundle_hash" --arg duration "$granted_duration" \
+    --arg identity "$asserted_identity" --arg requirement "$requirement" '
+    [
+      {op: "add", path: "/status/conditions/-", value: ({
+        type: $decision, status: "True", reason: ("E2E" + $decision),
+        bundleHash: $hash, grantedDuration: $duration
+      } + (if $requirement == "" then {} else {approvalRequirement: $requirement} end))},
+      {op: "add", path: "/status/decidedBy", value: {username: $identity, groups: []}}
+    ]')"
   kubectl --as="$identity" patch pgear "$request" --subresource=status --type=json -p "$patch"
+}
+
+request_field() {
+  kubectl get pgear "$1" -o "jsonpath=$2" 2>/dev/null || true
+}
+
+create_request_as() {
+  local identity="$1" name="$2" policy="$3"
+  kubectl --as="$identity" create -f - <<EOF
+apiVersion: pgroles.io/v1alpha1
+kind: EphemeralAccessRequest
+metadata:
+  name: ${name}
+spec:
+  accessPolicyRef:
+    name: ${policy}
+  subject:
+    role: ephemeral_e2e_subject
+  requestedDuration: 30s
+  justification: E2E validation without the use verb
+EOF
+}
+
+# Requests from identities that lack the logical `use` verb: admission records
+# the fact, and the controller or an escalation approver decides.
+unentitled_requester_scenarios() {
+  local untrusted=system:serviceaccount:default:ephemeral-untrusted-requester
+  local operator=system:serviceaccount:pgroles-system:pgroles-operator
+  local approver=system:serviceaccount:default:ephemeral-approver
+  local escalation_approver=system:serviceaccount:default:ephemeral-escalation-approver
+  local self_approver=system:serviceaccount:default:ephemeral-self-approver
+
+  echo "A request without the use verb is recorded, then denied by the operator"
+  kubectl --as="$untrusted" create -f - <<'EOF'
+apiVersion: pgroles.io/v1alpha1
+kind: EphemeralAccessRequest
+metadata:
+  name: ephemeral-use-denied
+spec:
+  accessPolicyRef:
+    name: ephemeral-e2e-automatic
+  subject:
+    role: ephemeral_e2e_subject
+  requestedBy:
+    username: forged-requester
+    groups: [forged-group]
+  entitlement: Entitled
+  requestedDuration: 10s
+  justification: This caller lacks the logical use verb
+EOF
+  test "$(request_field ephemeral-use-denied '{.spec.entitlement}')" = "Unentitled"
+  test "$(request_field ephemeral-use-denied '{.spec.requestedBy.username}')" = "$untrusted"
+  wait_request_phase ephemeral-use-denied Denied
+  test "$(request_field ephemeral-use-denied '{.status.conditions[?(@.type=="Denied")].reason}')" = "RequesterNotEntitled"
+  # Admission stamps the authenticated writer over the reserved actor name.
+  test "$(request_field ephemeral-use-denied '{.status.decidedBy.username}')" = "$operator"
+  test -z "$(request_field ephemeral-use-denied '{.status.resolvedAccess}')"
+  test -z "$(request_field ephemeral-use-denied '{.status.approvalRequirement}')"
+  assert_membership ephemeral_e2e_editor ephemeral_e2e_subject 0
+
+  echo "A missing access policy is indistinguishable from one that declines"
+  create_request_as "$untrusted" ephemeral-use-missing-policy ephemeral-e2e-no-such-policy
+  wait_request_phase ephemeral-use-missing-policy Denied
+  test "$(request_field ephemeral-use-missing-policy '{.status.conditions[?(@.type=="Denied")].message}')" = \
+    "$(request_field ephemeral-use-denied '{.status.conditions[?(@.type=="Denied")].message}')"
+
+  echo "The requester cannot exempt a request from retention"
+  if kubectl --as="$untrusted" create -f - <<'EOF'
+apiVersion: pgroles.io/v1alpha1
+kind: EphemeralAccessRequest
+metadata:
+  name: ephemeral-keep-forged
+  labels:
+    pgroles.io/keep: "true"
+spec:
+  accessPolicyRef:
+    name: ephemeral-e2e-automatic
+  subject:
+    role: ephemeral_e2e_subject
+  requestedDuration: 10s
+  justification: This label needs the manage verb
+EOF
+  then
+    echo "::error::a requester without manage set the keep label"
+    exit 1
+  fi
+
+  echo "The operator can record a denial but can never approve"
+  test "$(kubectl auth can-i approve-unentitled ephemeralaccesspolicies.pgroles.io --as="$operator" -n default)" = "no"
+  create_request ephemeral-operator-approval ephemeral-e2e-required 45s
+  wait_request_phase ephemeral-operator-approval PendingApproval
+  if append_decision ephemeral-operator-approval Approved "$operator"; then
+    echo "::error::the operator identity approved a request"
+    exit 1
+  fi
+  echo "An approval must attest the resolved bundle"
+  if kubectl --as="$approver" patch pgear ephemeral-operator-approval --subresource=status --type=json \
+    -p '[{"op":"add","path":"/status/conditions/-","value":{"type":"Approved","status":"True","reason":"E2EApproved"}}]'; then
+    echo "::error::an approval without a bundle attestation was accepted"
+    exit 1
+  fi
+  test "$(request_field ephemeral-operator-approval '{.status.phase}')" = "PendingApproval"
+  kubectl delete pgear ephemeral-operator-approval --wait=true
+
+  echo "Escalated approval needs approve-unentitled, an attestation, and a second identity"
+  kubectl apply -f - <<'EOF'
+apiVersion: pgroles.io/v1alpha1
+kind: EphemeralAccessPolicy
+metadata:
+  name: ephemeral-e2e-escalation
+spec:
+  postgresPolicyRef:
+    name: ephemeral-e2e
+  memberships:
+    - role: ephemeral_e2e_editor
+      inherit: false
+  maximumDuration: 2m
+  defaultDuration: 30s
+  pendingRequestTTL: 1m
+  justification:
+    required: true
+  approval:
+    mode: Automatic
+    unentitledRequesters: RequireApproval
+EOF
+  wait_access_policy_accepted ephemeral-e2e-escalation
+  create_request_as "$untrusted" ephemeral-escalated ephemeral-e2e-escalation
+  wait_request_phase ephemeral-escalated PendingApproval
+  test "$(request_field ephemeral-escalated '{.status.approvalRequirement}')" = "Escalated"
+  assert_membership ephemeral_e2e_editor ephemeral_e2e_subject 0
+  if append_decision ephemeral-escalated Approved "$approver" "$approver" Escalated; then
+    echo "::error::the ordinary approve verb approved an escalated request"
+    exit 1
+  fi
+  if append_decision ephemeral-escalated Approved "$escalation_approver"; then
+    echo "::error::an escalated approval without the approvalRequirement attestation was accepted"
+    exit 1
+  fi
+  append_decision ephemeral-escalated Approved "$escalation_approver" "$escalation_approver" Escalated
+  test "$(request_field ephemeral-escalated '{.status.decidedBy.username}')" = "$escalation_approver"
+  wait_request_phase ephemeral-escalated Active
+  assert_membership ephemeral_e2e_editor ephemeral_e2e_subject 1
+  kubectl --as="$untrusted" delete pgear ephemeral-escalated --wait=true
+  assert_membership ephemeral_e2e_editor ephemeral_e2e_subject 0
+
+  create_request_as "$self_approver" ephemeral-self-approval ephemeral-e2e-escalation
+  wait_request_phase ephemeral-self-approval PendingApproval
+  if append_decision ephemeral-self-approval Approved "$self_approver" "$self_approver" Escalated; then
+    echo "::error::a requester approved their own escalated request"
+    exit 1
+  fi
+  append_decision ephemeral-self-approval Denied "$escalation_approver"
+  wait_request_phase ephemeral-self-approval Denied
+  kubectl delete pgear ephemeral-self-approval --wait=true
+
+  echo "Denied requests do not count towards the open-request limit"
+  for request_number in 1 2 3 4; do
+    create_request_as "$untrusted" "ephemeral-denied-flood-${request_number}" ephemeral-e2e-automatic
+    wait_request_phase "ephemeral-denied-flood-${request_number}" Denied
+  done
+
+  echo "An approver can deny a request before it resolves"
+  kubectl patch pgeap ephemeral-e2e-escalation --type=merge -p '{"spec":{"suspend":true}}'
+  wait_access_policy_condition ephemeral-e2e-escalation Suspended True
+  for request_number in 1 2 3; do
+    create_request_as "$untrusted" "ephemeral-open-${request_number}" ephemeral-e2e-escalation
+  done
+  if create_request_as "$untrusted" ephemeral-open-4 ephemeral-e2e-escalation; then
+    echo "::error::a fourth open request without the use verb was admitted"
+    exit 1
+  fi
+  sleep 4
+  test "$(request_field ephemeral-open-1 '{.status.phase}')" = "Pending"
+  test -z "$(request_field ephemeral-open-1 '{.status.resolvedAccess}')"
+  kubectl --as="$escalation_approver" patch pgear ephemeral-open-1 --subresource=status --type=json \
+    -p '[{"op":"add","path":"/status/conditions/-","value":{"type":"Denied","status":"True","reason":"E2EDenied"}}]'
+  wait_request_phase ephemeral-open-1 Denied
+  test "$(request_field ephemeral-open-1 '{.status.decidedBy.username}')" = "$escalation_approver"
+  # The denial freed one slot.
+  create_request_as "$untrusted" ephemeral-open-4 ephemeral-e2e-escalation
+  kubectl delete pgear ephemeral-open-1 ephemeral-open-2 ephemeral-open-3 ephemeral-open-4 --wait=true
+  # Retention may already have removed some of the operator's denials.
+  kubectl delete pgear ephemeral-use-denied ephemeral-use-missing-policy \
+    ephemeral-denied-flood-1 ephemeral-denied-flood-2 ephemeral-denied-flood-3 ephemeral-denied-flood-4 \
+    --ignore-not-found --wait=true
+  kubectl delete pgeap ephemeral-e2e-escalation --wait=true
 }
 
 kubectl apply -f k8s/samples/ephemeral-access-e2e.yaml
@@ -257,27 +452,8 @@ EOF
     exit 1
   fi
 
-  if kubectl --as=system:serviceaccount:default:ephemeral-untrusted-requester \
-    create -f - <<'EOF'
-apiVersion: pgroles.io/v1alpha1
-kind: EphemeralAccessRequest
-metadata:
-  name: ephemeral-use-denied
-spec:
-  accessPolicyRef:
-    name: ephemeral-e2e-automatic
-  subject:
-    role: ephemeral_e2e_subject
-  requestedBy:
-    username: forged-requester
-    groups: [forged-group]
-  requestedDuration: 10s
-  justification: This caller lacks the logical use verb
-EOF
-  then
-    echo "::error::request creation without the logical use verb unexpectedly succeeded"
-    exit 1
-  fi
+  unentitled_requester_scenarios
+
   kubectl --as=system:serviceaccount:default:ephemeral-requester create -f - <<'EOF'
 apiVersion: pgroles.io/v1alpha1
 kind: EphemeralAccessRequest
@@ -292,6 +468,7 @@ spec:
   justification: Logical use verb validation
 EOF
   wait_request_phase ephemeral-use-allowed Active
+  test "$(kubectl get pgear ephemeral-use-allowed -o jsonpath='{.spec.entitlement}')" = "Entitled"
   test "$(kubectl get pgear ephemeral-use-allowed -o jsonpath='{.spec.requestedBy.username}')" = \
     "system:serviceaccount:default:ephemeral-requester"
   test "$(kubectl get pgear ephemeral-use-allowed -o jsonpath='{.spec.requestedBy.groups}' | tr ' ' '\n' | grep -c '^forged-group$' || true)" = "0"
@@ -492,21 +669,34 @@ wait_access_policy_accepted ephemeral-e2e-required
 kubectl delete pgear ephemeral-bundle-change --wait=true
 
 echo "A status-only lifecycle forgery has no activation provenance"
+forgery_error="$(mktemp)"
 create_request ephemeral-phase-forgery ephemeral-e2e-required 45s
 wait_request_phase ephemeral-phase-forgery PendingApproval
 if [ "$secure_mode" = "true" ]; then
+  # The CRD itself refuses `Applying` here, so use a transition only the
+  # admission policy stands in front of.
   if kubectl --as=system:serviceaccount:default:ephemeral-status-writer \
     patch pgear ephemeral-phase-forgery --subresource=status --type=merge \
-    -p '{"status":{"phase":"Applying"}}'; then
+    -p '{"status":{"phase":"Cancelled"}}' 2>"$forgery_error"; then
     echo "::error::unauthorized lifecycle mutation unexpectedly passed Kyverno"
     exit 1
   fi
+  cat "$forgery_error" >&2
+  grep -Fq 'require-manage-on-lifecycle-status-change' "$forgery_error"
+  test "$(kubectl get pgear ephemeral-phase-forgery -o jsonpath='{.status.phase}')" = "PendingApproval"
 else
-  kubectl --as=system:serviceaccount:default:ephemeral-status-writer \
+  # Without the admission policies the API server itself still refuses to move
+  # a request that needs approval forward without one.
+  if kubectl --as=system:serviceaccount:default:ephemeral-status-writer \
     patch pgear ephemeral-phase-forgery --subresource=status --type=merge \
-    -p '{"status":{"phase":"Applying"}}'
-  wait_request_phase ephemeral-phase-forgery Cancelled
+    -p '{"status":{"phase":"Applying"}}'; then
+    echo "::error::activation without an approval unexpectedly passed the CRD rules"
+    exit 1
+  fi
+  test "$(kubectl get pgear ephemeral-phase-forgery -o jsonpath='{.status.phase}')" = "PendingApproval"
+  test -z "$(kubectl get pgear ephemeral-phase-forgery -o jsonpath='{.spec.entitlement}')"
 fi
+rm -f "$forgery_error"
 assert_membership ephemeral_e2e_editor ephemeral_e2e_subject 0
 kubectl delete pgear ephemeral-phase-forgery --wait=true
 

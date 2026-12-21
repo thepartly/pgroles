@@ -46,9 +46,10 @@ rules:
   - apiGroups: ["pgroles.io"]
     resources: ["postgrespolicycandidates/finalizers"]
     verbs: ["update"]
-  # Reconcile ephemeral access definitions and runtime requests. Approval is
-  # intentionally absent: secure deployments authorize decision-condition
-  # mutations through admission policy, not this controller role.
+  # Reconcile ephemeral access definitions and runtime requests. The `use`,
+  # `approve`, and `approve-unentitled` verbs are intentionally absent: the
+  # operator never approves a request. Secure deployments authorize
+  # decision-condition mutations through admission policy, not this role.
   - apiGroups: ["pgroles.io"]
     resources: ["ephemeralaccesspolicies", "ephemeralaccessrequests"]
     verbs: ["get", "list", "watch", "patch", "update", "delete"]
@@ -60,6 +61,8 @@ rules:
     verbs: ["update"]
   # Logical verb used by admission policy to authorize operator-owned request
   # lifecycle status and finalizer changes without hard-coding an SA identity.
+  # It also lets the operator record a denial for a requester without `use`;
+  # it never lets it record an approval. Grant it to no one else.
   - apiGroups: ["pgroles.io"]
     resources: ["ephemeralaccesspolicies"]
     verbs: ["manage"]
