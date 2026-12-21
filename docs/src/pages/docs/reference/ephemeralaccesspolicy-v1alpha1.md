@@ -15,7 +15,8 @@ For workflows, see [operator guidance](/docs/operator), [approval](/docs/operato
 | --- | --- |
 | ` spec ` | **object; required.** A GitOps-managed bundle of PostgreSQL memberships that may be requested. **Constraints:** ` {"required":["approval","justification","maximumDuration","memberships","postgresPolicyRef"]} `. |
 | ` spec.approval ` | **object; required.** Whether activation requires a recorded approval decision. **Constraints:** ` {"required":["mode"]} `. |
-| ` spec.approval.mode ` | **string; required.** Automatic activates without a human decision; Required waits for approval. **Constraints:** ` {"enum":["Automatic","Required"]} `. |
+| ` spec.approval.mode ` | **string; required.** Automatic activates without a human decision; Required waits for approval. Applies to requesters recorded as entitled, and to requests on which no admission layer recorded an entitlement. **Constraints:** ` {"enum":["Automatic","Required"]} `. |
+| ` spec.approval.unentitledRequesters ` | **string; optional.** How requests from requesters recorded as lacking the logical &#96;use&#96; verb are handled. Reject ends them as Rejected. RequireApproval holds them for a decision by a holder of the &#96;approve-unentitled&#96; verb, whatever &#96;mode&#96; says; it also discloses this policy's existence, bundle, and limits to anyone who can create requests in the namespace. **Default:** ` "Reject" `. **Constraints:** ` {"enum":["Reject","RequireApproval"]} `. |
 | ` spec.defaultDuration ` | **string; optional.** Duration used when a request omits requestedDuration; one of the two must be supplied. **Constraints:** ` {"maxLength":64,"nullable":true,"pattern":"^([0-9]+[smh])+$"} `. |
 | ` spec.description ` | **string; optional.** Optional explanation of the access this policy provides. **Constraints:** ` {"maxLength":2048,"nullable":true} `. |
 | ` spec.displayName ` | **string; optional.** Optional human-readable policy label. **Constraints:** ` {"maxLength":128,"nullable":true} `. |
@@ -29,6 +30,7 @@ For workflows, see [operator guidance](/docs/operator), [approval](/docs/operato
 | ` spec.pendingRequestTTL ` | **string; optional.** Time allowed for a pending request to receive approval before it expires. **Default:** ` "15m" `. **Constraints:** ` {"maxLength":64,"pattern":"^([0-9]+[smh])+$"} `. |
 | ` spec.postgresPolicyRef ` | **object; required.** PostgresPolicy in this namespace that manages the target database. **Constraints:** ` {"required":["name"]} `. |
 | ` spec.postgresPolicyRef.name ` | **string; required.** Name of the referenced resource in the same namespace. **Constraints:** ` {"maxLength":253,"minLength":1} `. |
+| ` spec.subjectMode ` | **string; optional.** Whether subject roles must be declared or may be existing PostgreSQL logins. **Default:** ` "Declared" `. **Constraints:** ` {"enum":["Declared","ExistingLogin"]} `. |
 | ` spec.suspend ` | **boolean; optional.** Stops admission of new access through this policy while retaining revocation handling. **Default:** ` false `. |
 
 ## Status (read-only except decisions)
@@ -38,6 +40,7 @@ For workflows, see [operator guidance](/docs/operator), [approval](/docs/operato
 | ` status ` | **object; optional.** Controller observations for an ephemeral access policy. **Constraints:** ` {"nullable":true} `. |
 | ` status.conditions ` | **array; optional.** Controller observations about acceptance and readiness. **Default:** ` [] `. **Constraints:** ` {"maxItems":16} `. |
 | ` status.conditions[] ` | **object; item or branch.** Constraints on this array item, map value, or conditional schema. **Constraints:** ` {"required":["status","type"]} `. |
+| ` status.conditions[].approvalRequirement ` | **string; optional.** Approval requirement to which an Approved decision attests. Required when the request's approvalRequirement is Escalated. **Constraints:** ` {"enum":["NotRequired","Standard","Escalated",null],"nullable":true} `. |
 | ` status.conditions[].bundleHash ` | **string; optional.** Digest of the membership bundle to which this decision applies. **Constraints:** ` {"maxLength":71,"nullable":true} `. |
 | ` status.conditions[].grantedDuration ` | **string; optional.** Access duration to which this decision applies. **Constraints:** ` {"maxLength":64,"nullable":true} `. |
 | ` status.conditions[].lastTransitionTime ` | **string; optional.** Timestamp of the last condition-state transition. **Constraints:** ` {"maxLength":64,"nullable":true} `. |

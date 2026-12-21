@@ -1149,6 +1149,64 @@ pub fn validate_bounds(manifest: &PolicyManifest) -> Result<(), ManifestError> {
     Ok(())
 }
 
+/// Bound the fully expanded policy before allocating any of its generated
+/// roles, grants, or default-privilege blocks. Each schema × profile × grant
+/// dimension fits its own bound, but their product does not.
+fn validate_expansion_bounds(manifest: &PolicyManifest) -> Result<(), ManifestError> {
+    let mut roles = manifest.roles.len();
+    let mut grants = manifest.grants.len();
+    let mut default_privileges = manifest.default_privileges.len();
+
+    for schema in &manifest.schemas {
+        for profile_name in &schema.profiles {
+            let profile = manifest.profiles.get(profile_name).ok_or_else(|| {
+                ManifestError::UndefinedProfile(profile_name.clone(), schema.name.clone())
+            })?;
+
+            roles = checked_expansion_count("expanded roles", roles, 1, MAX_EXPANDED_ROLES)?;
+            grants = checked_expansion_count(
+                "expanded grants",
+                grants,
+                profile.grants.len(),
+                MAX_EXPANDED_GRANTS,
+            )?;
+            if !profile.default_privileges.is_empty() {
+                default_privileges = checked_expansion_count(
+                    "expanded default_privileges",
+                    default_privileges,
+                    1,
+                    MAX_EXPANDED_DEFAULT_PRIVILEGES,
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn checked_expansion_count(
+    collection: &str,
+    current: usize,
+    additional: usize,
+    limit: u32,
+) -> Result<usize, ManifestError> {
+    let actual = current
+        .checked_add(additional)
+        .ok_or_else(|| ManifestError::TooManyEntries {
+            collection: collection.to_string(),
+            actual: usize::MAX,
+            limit,
+        })?;
+    if actual > limit as usize {
+        return Err(ManifestError::TooManyEntries {
+            collection: collection.to_string(),
+            actual,
+            limit,
+        });
+    }
+    Ok(actual)
+}
+
 // ---------------------------------------------------------------------------
 // Expanded manifest — the result of profile expansion
 // ---------------------------------------------------------------------------
@@ -1254,6 +1312,8 @@ pub(crate) fn expand_manifest_unchecked_grantees(
             return Err(ManifestError::DuplicateSchema(schema_binding.name.clone()));
         }
     }
+
+    validate_expansion_bounds(manifest)?;
 
     let schemas: Vec<ExpandedSchema> = manifest
         .schemas
@@ -1906,6 +1966,12 @@ fn is_valid_iso8601_timestamp(value: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn schema_bindings(count: usize, profiles: &str) -> String {
+        (0..count)
+            .map(|index| format!("  - name: s{index}\n    profiles: [{profiles}]\n"))
+            .collect()
+    }
+
     /// The CLI must reject exactly what the CRD schema rejects, so a user
     /// never learns about a limit for the first time from `kubectl`.
     #[test]
@@ -1963,6 +2029,131 @@ mod tests {
             expand_manifest(&manifest),
             Err(ManifestError::TooManyEntries { collection, limit, .. })
                 if collection == "roles" && limit == 1024
+        ));
+    }
+
+    fn reader_profile_grants() -> String {
+        (0..MAX_PROFILE_GRANTS)
+            .map(|index| {
+                format!(
+                    "      - privileges: [SELECT]\n        object: {{ type: table, name: table{index} }}\n"
+                )
+            })
+            .collect()
+    }
+
+    fn assert_too_many(
+        result: Result<ExpandedManifest, ManifestError>,
+        expected_collection: &str,
+        expected_actual: u32,
+        expected_limit: u32,
+    ) {
+        match result {
+            Err(ManifestError::TooManyEntries {
+                collection,
+                actual,
+                limit,
+            }) => {
+                assert_eq!(collection, expected_collection);
+                assert_eq!(actual, expected_actual as usize);
+                assert_eq!(limit, expected_limit);
+            }
+            other => panic!("expected TooManyEntries for {expected_collection}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expansion_bounds_accept_grants_at_aggregate_limit() {
+        let grants = reader_profile_grants();
+        let binding_count = MAX_EXPANDED_GRANTS / MAX_PROFILE_GRANTS;
+        let schemas = schema_bindings(binding_count as usize, "reader");
+        let manifest = parse_manifest(&format!(
+            "profiles:\n  reader:\n    grants:\n{grants}schemas:\n{schemas}"
+        ))
+        .expect("manifest parses");
+
+        let expanded = expand_manifest(&manifest).expect("aggregate boundary expands");
+
+        assert_eq!(expanded.roles.len(), binding_count as usize);
+        assert_eq!(expanded.grants.len(), MAX_EXPANDED_GRANTS as usize);
+    }
+
+    #[test]
+    fn expansion_bounds_count_one_off_grants_with_profile_grants() {
+        let grants = reader_profile_grants();
+        let schemas = schema_bindings(
+            (MAX_EXPANDED_GRANTS / MAX_PROFILE_GRANTS) as usize,
+            "reader",
+        );
+        let manifest = parse_manifest(&format!(
+            "profiles:\n  reader:\n    grants:\n{grants}schemas:\n{schemas}\
+             grants:\n  - role: s0-reader\n    privileges: [SELECT]\n    object: {{ type: table, schema: s0, name: extra }}\n"
+        ))
+        .expect("manifest parses");
+
+        assert_too_many(
+            expand_manifest(&manifest),
+            "expanded grants",
+            MAX_EXPANDED_GRANTS + 1,
+            MAX_EXPANDED_GRANTS,
+        );
+    }
+
+    #[test]
+    fn expansion_bounds_reject_profile_role_product() {
+        let profiles_per_schema = MAX_EXPANDED_ROLES / MAX_SCHEMAS + 1;
+        let profile_names: Vec<String> =
+            (0..profiles_per_schema).map(|i| format!("p{i}")).collect();
+        let profiles: String = profile_names
+            .iter()
+            .map(|name| format!("  {name}: {{ grants: [] }}\n"))
+            .collect();
+        let schemas = schema_bindings(MAX_SCHEMAS as usize, &profile_names.join(", "));
+        let manifest = parse_manifest(&format!("profiles:\n{profiles}schemas:\n{schemas}"))
+            .expect("manifest parses");
+
+        assert_too_many(
+            expand_manifest(&manifest),
+            "expanded roles",
+            MAX_EXPANDED_ROLES + 1,
+            MAX_EXPANDED_ROLES,
+        );
+    }
+
+    #[test]
+    fn expansion_bounds_reject_default_privilege_product() {
+        let profiles_per_schema = MAX_EXPANDED_DEFAULT_PRIVILEGES / MAX_SCHEMAS + 1;
+        let profile_names: Vec<String> =
+            (0..profiles_per_schema).map(|i| format!("p{i}")).collect();
+        let profiles: String = profile_names
+            .iter()
+            .map(|name| {
+                format!(
+                    "  {name}:\n    grants: []\n    default_privileges:\n      - privileges: [SELECT]\n        on_type: table\n"
+                )
+            })
+            .collect();
+        let schemas = schema_bindings(MAX_SCHEMAS as usize, &profile_names.join(", "));
+        let manifest = parse_manifest(&format!("profiles:\n{profiles}schemas:\n{schemas}"))
+            .expect("manifest parses");
+
+        assert_too_many(
+            expand_manifest(&manifest),
+            "expanded default_privileges",
+            MAX_EXPANDED_DEFAULT_PRIVILEGES + 1,
+            MAX_EXPANDED_DEFAULT_PRIVILEGES,
+        );
+    }
+
+    #[test]
+    fn expansion_count_rejects_checked_overflow() {
+        assert!(matches!(
+            checked_expansion_count("grants", usize::MAX, 1, MAX_GRANTS),
+            Err(ManifestError::TooManyEntries {
+                collection,
+                actual: usize::MAX,
+                limit,
+            }) if collection == "grants" && limit == MAX_GRANTS
         ));
     }
 

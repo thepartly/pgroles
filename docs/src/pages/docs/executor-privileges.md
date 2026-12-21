@@ -70,7 +70,11 @@ If the connection uses `connection.params.setRole`, configure the login
 identity or the session, not just the target role:
 [`SET ROLE` does not load the target role's settings](https://www.postgresql.org/docs/18/sql-set-role.html).
 Verify `SHOW createrole_self_grant` using the same connection configuration
-as pgroles. pgroles reads this setting; it does not enable it automatically.
+as pgroles. pgroles does not enable it. It checks what `CREATE ROLE` actually
+gives the executor with a role it creates and rolls back, so a service that
+ignores the setting is caught in preflight rather than at apply: on Google
+AlloyDB, an executor holding `alloydbsuperuser` gets no edges on roles it
+creates whatever the setting says.
 
 Creating a schema owned by another role also needs a usable `SET ROLE` path
 before the schema statement; use `'set, inherit'` when both kinds of authority

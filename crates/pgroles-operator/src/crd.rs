@@ -991,6 +991,14 @@ pub struct GeneratePasswordSpec {
     #[serde(default)]
     #[schemars(length(min = 1, max = MAX_SECRET_KEY))]
     pub secret_key: Option<String>,
+    /// Use the password in a Secret this policy did not create, such as one
+    /// restored from a backup or created ahead of time to keep an existing
+    /// password. Without it, a pre-existing Secret at the generated name is
+    /// refused, because anyone able to create Secrets in the namespace could
+    /// otherwise choose the role's password. Once the operator applies the
+    /// password it records the Secret's UID, and the flag can be removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopt_existing_secret: Option<bool>,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -1187,6 +1195,18 @@ pub struct PostgresPolicyStatus {
     /// Last applied password source version for each password-managed role.
     #[serde(default)]
     pub applied_password_source_versions: BTreeMap<String, String>,
+
+    /// UID of the generated password Secret this policy trusts, per role.
+    /// Mirrored in the `pgroles.io/generated-secret-uids` annotation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub generated_secret_uids: BTreeMap<String, String>,
+
+    /// Per role, a commitment to the password of a generated Secret the
+    /// operator is creating, kept until the Secret's UID is recorded in
+    /// `generated_secret_uids`. Mirrored in the
+    /// `pgroles.io/generated-secret-pending` annotation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub generated_secret_pending: BTreeMap<String, String>,
 
     /// Consecutive transient operational failures used for exponential backoff.
     #[serde(default)]
@@ -1652,6 +1672,14 @@ impl std::fmt::Display for PlanPhase {
 pub const EPHEMERAL_BUNDLE_ENCODING_V1: &str = "pgroles.io/ephemeral-membership-bundle-v1";
 pub const EPHEMERAL_MEMBERSHIP_SEMANTICS_V1: &str =
     "postgres-membership-v1-admin-false-set-server-default";
+/// `decidedBy.username` the operator asserts when it denies a request because
+/// its requester is not entitled. The reference admission policy replaces it
+/// with the operator's authenticated identity; without that policy this
+/// reserved name is what the record shows. Mirrors the plan lifecycle's
+/// auto-approval actor.
+pub const ENTITLEMENT_DENIAL_ACTOR: &str = "system:pgroles-operator(requester-entitlement)";
+/// `Denied` reason the operator records for a requester without the `use` verb.
+pub const REASON_REQUESTER_NOT_ENTITLED: &str = "RequesterNotEntitled";
 /// A GitOps-managed bundle of PostgreSQL memberships that may be requested.
 #[derive(CustomResource, KubeSchema, Debug, Clone, Serialize, Deserialize)]
 #[kube(
@@ -1665,6 +1693,7 @@ pub const EPHEMERAL_MEMBERSHIP_SEMANTICS_V1: &str =
     printcolumn = r#"{"name":"Target","type":"string","jsonPath":".spec.postgresPolicyRef.name"}"#,
     printcolumn = r#"{"name":"Accepted","type":"string","jsonPath":".status.conditions[?(@.type==\"Accepted\")].status"}"#,
     printcolumn = r#"{"name":"Suspended","type":"boolean","jsonPath":".spec.suspend"}"#,
+    printcolumn = r#"{"name":"Unentitled","type":"string","jsonPath":".spec.approval.unentitledRequesters","priority":1}"#,
     printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#
 )]
 #[serde(rename_all = "camelCase")]
@@ -1674,6 +1703,9 @@ pub struct EphemeralAccessPolicySpec {
     #[schemars(length(min = 1, max = 32))]
     /// Role memberships that this policy permits a subject to request.
     pub memberships: Vec<EphemeralMembership>,
+    #[serde(default)]
+    /// Whether subject roles must be declared or may be existing PostgreSQL logins.
+    pub subject_mode: EphemeralSubjectMode,
     #[schemars(length(max = 64), regex(pattern = r"^([0-9]+[smh])+$"))]
     /// Longest permitted access duration, using s, m, and h units.
     pub maximum_duration: String,
@@ -1700,6 +1732,19 @@ pub struct EphemeralAccessPolicySpec {
     #[schemars(length(max = 2048))]
     /// Optional explanation of the access this policy provides.
     pub description: Option<String>,
+}
+
+#[derive(JsonSchema, Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum EphemeralSubjectMode {
+    #[default]
+    Declared,
+    ExistingLogin,
+}
+
+impl EphemeralSubjectMode {
+    fn is_declared(&self) -> bool {
+        *self == Self::Declared
+    }
 }
 
 fn default_pending_request_ttl() -> String {
@@ -1729,9 +1774,27 @@ pub struct EphemeralJustificationPolicy {
 }
 
 #[derive(KubeSchema, Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EphemeralApprovalPolicy {
     /// Automatic activates without a human decision; Required waits for approval.
+    /// Applies to requesters recorded as entitled, and to requests on which no
+    /// admission layer recorded an entitlement.
     pub mode: EphemeralApprovalMode,
+    /// How requests from requesters recorded as lacking the logical `use` verb
+    /// are handled. Reject ends them as Rejected. RequireApproval holds them for
+    /// a decision by a holder of the `approve-unentitled` verb, whatever `mode`
+    /// says; it also discloses this policy's existence, bundle, and limits to
+    /// anyone who can create requests in the namespace.
+    #[serde(default)]
+    pub unentitled_requesters: UnentitledRequesterHandling,
+}
+
+/// Handling of requests whose requester does not hold the logical `use` verb.
+#[derive(JsonSchema, Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum UnentitledRequesterHandling {
+    #[default]
+    Reject,
+    RequireApproval,
 }
 
 #[derive(JsonSchema, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1770,8 +1833,37 @@ pub struct EphemeralAccessPolicyStatus {
     printcolumn = r#"{"name":"Access Policy","type":"string","jsonPath":".spec.accessPolicyRef.name"}"#,
     printcolumn = r#"{"name":"Subject","type":"string","jsonPath":".spec.subject.role"}"#,
     printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#,
+    printcolumn = r#"{"name":"Approval","type":"string","jsonPath":".status.approvalRequirement"}"#,
+    printcolumn = r#"{"name":"Entitlement","type":"string","jsonPath":".spec.entitlement","priority":1}"#,
     printcolumn = r#"{"name":"Expires","type":"date","jsonPath":".status.expiresAt"}"#,
-    printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#
+    printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#,
+    // Root-level rules: they read `spec.entitlement` and `status` together,
+    // which neither struct can do alone. They bind an unentitled request to an
+    // escalated approval in the API server itself, so they hold against an
+    // older or faulty controller and without any admission layer.
+    validation = Rule::new(
+        "!(has(self.spec.entitlement) && self.spec.entitlement == 'Unentitled') || !has(self.status) || !has(self.status.resolvedAccess) || (has(self.status.approvalRequirement) && self.status.approvalRequirement == 'Escalated')"
+    ).message("a resolved request from an unentitled requester must record approvalRequirement Escalated"),
+    validation = Rule::new(
+        "!has(self.status) || !has(self.status.approvalRequirement) || self.status.approvalRequirement != 'Escalated' || (has(self.spec.entitlement) && self.spec.entitlement == 'Unentitled')"
+    ).message("approvalRequirement Escalated is reserved for unentitled requesters"),
+    validation = Rule::new(
+        "!has(self.status) || !((has(self.spec.entitlement) && self.spec.entitlement == 'Unentitled') || (has(self.status.approvalRequirement) && self.status.approvalRequirement != 'NotRequired')) || !(self.status.phase in ['Applying', 'Active'] || has(self.status.activatedAt)) || self.status.conditions.exists(c, c.type == 'Approved' && c.status == 'True')"
+    ).message("a request that requires approval cannot activate without Approved=True"),
+    validation = Rule::new(
+        "!(has(self.spec.entitlement) && self.spec.entitlement == 'Unentitled') || !has(self.status) || !has(self.status.decidedBy) || !self.status.conditions.exists(c, c.type == 'Approved' && c.status == 'True') || self.status.decidedBy.username != self.spec.requestedBy.username"
+    ).message("a requester cannot approve their own escalated request"),
+    validation = Rule::new(
+        "!has(self.status) || self.status.conditions.filter(c, c.type == 'Approved' && c.status == 'True').all(c, has(c.approvalRequirement) ? (has(self.status.approvalRequirement) && c.approvalRequirement == self.status.approvalRequirement) : !(has(self.status.approvalRequirement) && self.status.approvalRequirement == 'Escalated'))"
+    ).message("an approval must attest the request's approvalRequirement: required when it is Escalated, and equal to it whenever present"),
+    // `AutoApproved` is reserved for a controller-authored approval. Until the
+    // controller writes one, a request that needs no approval accepts none.
+    validation = Rule::new(
+        "!has(self.status) || !has(self.status.approvalRequirement) || self.status.approvalRequirement != 'NotRequired' || self.status.conditions.filter(c, c.type == 'Approved' && c.status == 'True').all(c, has(c.reason) && c.reason == 'AutoApproved')"
+    ).message("a request that needs no approval accepts Approved=True only with reason AutoApproved"),
+    validation = Rule::new(
+        "(has(self.spec.entitlement) && self.spec.entitlement == 'Unentitled') || !has(self.status) || !self.status.conditions.exists(c, c.type == 'Denied' && c.status == 'True' && has(c.reason) && c.reason == 'RequesterNotEntitled')"
+    ).message("Denied reason RequesterNotEntitled is valid only on a request from an unentitled requester")
 )]
 #[x_kube(
     validation = Rule::new("self == oldSelf").message("request spec is immutable")
@@ -1791,8 +1883,48 @@ pub struct EphemeralAccessRequestSpec {
     pub requested_duration: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 2048))]
-    /// Reason for requesting access; required when the policy demands it.
+    /// Reason for requesting access; required when the policy demands it, and
+    /// always for a request from an unentitled requester.
     pub justification: Option<String>,
+    /// Whether the requester held the logical `use` verb on the referenced
+    /// policy when the request was created. Like `requestedBy`, this is only as
+    /// trustworthy as the admission layer that records it. Omitted means no
+    /// admission layer recorded a result; the request is handled as entitled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entitlement: Option<RequesterEntitlement>,
+}
+
+/// Admission-time outcome of the logical `use` check for a request.
+#[derive(JsonSchema, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RequesterEntitlement {
+    Entitled,
+    Unentitled,
+}
+
+impl std::fmt::Display for RequesterEntitlement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+/// Approval a request needs before it may activate, decided at resolution.
+///
+/// `NotRequired` activates without a decision. `Standard` needs a decision from
+/// a holder of the `approve` verb. `Escalated` needs one from a holder of the
+/// `approve-unentitled` verb who is not the requester.
+// Variants carry no doc comments: schemars would turn a documented variant
+// into a `oneOf` of constants, which is not a structural enum.
+#[derive(JsonSchema, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum EphemeralApprovalRequirement {
+    NotRequired,
+    Standard,
+    Escalated,
+}
+
+impl std::fmt::Display for EphemeralApprovalRequirement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
 }
 
 #[derive(KubeSchema, Debug, Clone, Serialize, Deserialize)]
@@ -1846,8 +1978,19 @@ pub struct DecisionActor {
         "self.conditions.exists(c, (c.type == 'Approved' || c.type == 'Denied') && c.status == 'True') == has(self.decidedBy)"
     ).message("a terminal approval decision and decidedBy identity must be recorded together"),
     validation = Rule::new(
-        "self.conditions.all(c, c.type in ['Approved', 'Denied', 'Resolved', 'Ready', 'Applied'])"
-    ).message("request conditions must use a declared lifecycle or decision type")
+        "self.conditions.all(c, c.type in ['Approved', 'Denied', 'Resolved', 'Ready', 'Applied', 'EphemeralMembershipConflict'])"
+    ).message("request conditions must use a declared lifecycle or decision type"),
+    validation = Rule::new(
+        "!has(oldSelf.approvalRequirement) || (has(self.approvalRequirement) && self.approvalRequirement == oldSelf.approvalRequirement)"
+    ).message("approvalRequirement is write-once"),
+    validation = Rule::new(
+        "!has(self.approvalRequirement) || has(self.resolvedAccess)"
+    ).message("approvalRequirement is recorded only with resolvedAccess"),
+    // The request-side answer to a decision that could have no effect: it is
+    // refused, not accepted and ignored.
+    validation = Rule::new(
+        "oldSelf.conditions.filter(c, (c.type == 'Approved' || c.type == 'Denied') && c.status == 'True').size() > 0 || self.conditions.filter(c, (c.type == 'Approved' || c.type == 'Denied') && c.status == 'True').size() == 0 || oldSelf.phase in ['Pending', 'PendingApproval', 'Applying', 'Active']"
+    ).message("a decision is accepted only while the request is Pending, PendingApproval, Applying, or Active")
 )]
 #[serde(rename_all = "camelCase")]
 /// Controller lifecycle state and approval decisions for an access request.
@@ -1863,6 +2006,11 @@ pub struct EphemeralAccessRequestStatus {
     /// Write-once snapshot of the resolved target, duration, and exact memberships,
     /// recorded before approval so the decision binds to this access bundle.
     pub resolved_access: Option<ResolvedEphemeralAccess>,
+    /// Write-once approval requirement decided at resolution and recorded in
+    /// the same status write as `resolvedAccess`. Escalated marks a request
+    /// from an unentitled requester.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_requirement: Option<EphemeralApprovalRequirement>,
     /// Kubernetes identity which approved or denied the request. The supplied
     /// Kyverno reference policy overwrites this from authenticated admission
     /// `userInfo` in the same status update as the terminal decision.
@@ -1946,6 +2094,10 @@ pub struct EphemeralAccessCondition {
     #[schemars(length(max = 64))]
     /// Access duration to which this decision applies.
     pub granted_duration: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Approval requirement to which an Approved decision attests. Required
+    /// when the request's approvalRequirement is Escalated.
+    pub approval_requirement: Option<EphemeralApprovalRequirement>,
 }
 
 #[derive(KubeSchema, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1974,6 +2126,12 @@ pub struct ResolvedEphemeralAccess {
     #[schemars(length(max = 71))]
     /// SHA-256 digest of the canonical target and membership bundle.
     pub bundle_hash: String,
+    #[serde(default, skip_serializing_if = "EphemeralSubjectMode::is_declared")]
+    /// Subject eligibility mode at resolution.
+    pub subject_mode: EphemeralSubjectMode,
+    /// PostgreSQL identity of an ExistingLogin subject at resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_oid: Option<i64>,
     #[schemars(length(max = 32))]
     /// Exact membership edges frozen for activation and revocation.
     pub memberships: Vec<ResolvedEphemeralMembership>,
@@ -1999,6 +2157,10 @@ struct CanonicalEphemeralBundle<'a> {
     membership_semantics: &'a str,
     target_database_fingerprint: &'a str,
     memberships: &'a [ResolvedEphemeralMembership],
+    #[serde(skip_serializing_if = "EphemeralSubjectMode::is_declared")]
+    subject_mode: EphemeralSubjectMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject_oid: Option<i64>,
 }
 
 impl ResolvedEphemeralAccess {
@@ -2010,6 +2172,8 @@ impl ResolvedEphemeralAccess {
             membership_semantics: EPHEMERAL_MEMBERSHIP_SEMANTICS_V1,
             target_database_fingerprint: &self.target_database_fingerprint,
             memberships: &memberships,
+            subject_mode: self.subject_mode,
+            subject_oid: self.subject_oid,
         })
         .expect("canonical ephemeral bundle is serializable")
     }
@@ -2028,7 +2192,8 @@ impl ResolvedEphemeralAccess {
     }
 
     pub fn has_valid_bundle_hash(&self) -> bool {
-        self.bundle_encoding == EPHEMERAL_BUNDLE_ENCODING_V1
+        (self.subject_mode == EphemeralSubjectMode::ExistingLogin) == self.subject_oid.is_some()
+            && self.bundle_encoding == EPHEMERAL_BUNDLE_ENCODING_V1
             && self.bundle_hash == self.compute_bundle_hash()
     }
 }
@@ -6568,6 +6733,7 @@ retirements:
                         length: Some(32),
                         secret_name: None,
                         secret_key: None,
+                        adopt_existing_secret: None,
                     }),
                 }),
                 password_valid_until: None,
@@ -6626,6 +6792,7 @@ retirements:
                         length: Some(8),
                         secret_name: None,
                         secret_key: None,
+                        adopt_existing_secret: None,
                     }),
                 }),
                 password_valid_until: None,
@@ -6684,6 +6851,7 @@ retirements:
                         length: Some(32),
                         secret_name: None,
                         secret_key: Some("bad/key".to_string()),
+                        adopt_existing_secret: None,
                     }),
                 }),
                 password_valid_until: None,
@@ -6743,6 +6911,7 @@ retirements:
                         length: Some(32),
                         secret_name: Some("Bad_Name".to_string()),
                         secret_key: None,
+                        adopt_existing_secret: None,
                     }),
                 }),
                 password_valid_until: None,
@@ -6801,6 +6970,7 @@ retirements:
                         length: Some(32),
                         secret_name: None,
                         secret_key: Some("verifier".to_string()),
+                        adopt_existing_secret: None,
                     }),
                 }),
                 password_valid_until: None,
@@ -7142,6 +7312,8 @@ retirements:
             target_database_fingerprint: "sha256:database".into(),
             granted_duration: "1800s".into(),
             bundle_encoding: EPHEMERAL_BUNDLE_ENCODING_V1.into(),
+            subject_mode: EphemeralSubjectMode::Declared,
+            subject_oid: None,
             bundle_hash: String::new(),
             memberships,
         }
@@ -7189,6 +7361,37 @@ retirements:
     }
 
     #[test]
+    fn ephemeral_subject_mode_is_bound_without_changing_legacy_hashes() {
+        let declared = resolved_bundle(Vec::new());
+        let mut existing_login = declared.clone();
+        existing_login.subject_mode = EphemeralSubjectMode::ExistingLogin;
+        assert_ne!(
+            declared.compute_bundle_hash(),
+            existing_login.compute_bundle_hash()
+        );
+
+        existing_login.subject_oid = Some(42);
+        existing_login.bundle_hash = existing_login.compute_bundle_hash();
+        assert!(existing_login.has_valid_bundle_hash());
+        existing_login.subject_oid = Some(43);
+        assert!(!existing_login.has_valid_bundle_hash());
+
+        let legacy = serde_json::to_value(&declared).unwrap();
+        assert!(legacy.get("subjectMode").is_none());
+        let round_trip: ResolvedEphemeralAccess = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            round_trip.compute_bundle_hash(),
+            declared.compute_bundle_hash()
+        );
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&declared.canonical_bundle_bytes())
+                .unwrap()
+                .get("subjectMode")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn ephemeral_bundle_hash_covers_database_target() {
         let original = resolved_bundle(Vec::new());
         let mut retargeted = original.clone();
@@ -7211,6 +7414,30 @@ retirements:
         assert!(json.contains(
             "a terminal approval decision and decidedBy identity must be recorded together"
         ));
+        assert!(json.contains("approvalRequirement is write-once"));
+        assert!(json.contains("approvalRequirement is recorded only with resolvedAccess"));
+        assert!(json.contains(
+            "a decision is accepted only while the request is Pending, PendingApproval, Applying, or Active"
+        ));
+        assert!(json.contains(
+            "a resolved request from an unentitled requester must record approvalRequirement Escalated"
+        ));
+        assert!(
+            json.contains("approvalRequirement Escalated is reserved for unentitled requesters")
+        );
+        assert!(
+            json.contains("a request that requires approval cannot activate without Approved=True")
+        );
+        assert!(json.contains("a requester cannot approve their own escalated request"));
+        assert!(json.contains(
+            "a request that needs no approval accepts Approved=True only with reason AutoApproved"
+        ));
+        assert!(json.contains(
+            "Denied reason RequesterNotEntitled is valid only on a request from an unentitled requester"
+        ));
+        assert!(!json.contains("Rejected"));
+        assert!(json.contains(r#""entitlement""#));
+        assert!(json.contains(r#""approvalRequirement""#));
         assert!(json.contains(r#""requestedBy""#));
         assert!(json.contains(r#""decidedBy""#));
         assert!(json.contains(r#""maxItems":8"#));
@@ -7531,5 +7758,225 @@ retirements:
         assert!(json.contains("Accepted"));
         assert!(json.contains(r#""minItems":1"#));
         assert!(json.contains(r#""pattern":"^([0-9]+[smh])+$""#));
+        assert!(json.contains(r#"".spec.approval.unentitledRequesters""#));
+    }
+
+    fn request_schema() -> serde_json::Value {
+        let value =
+            serde_json::to_value(EphemeralAccessRequest::crd()).expect("CRD should serialize");
+        value["spec"]["versions"][0]["schema"]["openAPIV3Schema"].clone()
+    }
+
+    fn rule_for<'a>(rules: &'a serde_json::Value, message: &str) -> &'a str {
+        rules
+            .as_array()
+            .expect("x-kubernetes-validations")
+            .iter()
+            .find(|rule| rule["message"] == message)
+            .unwrap_or_else(|| panic!("no rule with message {message:?}"))["rule"]
+            .as_str()
+            .expect("rule text")
+    }
+
+    /// The rules that bind an unentitled request to an escalated approval read
+    /// `spec` and `status` together, so they must sit on the resource root; a
+    /// rule emitted on either child could not evaluate.
+    #[test]
+    fn ephemeral_request_crd_binds_entitlement_to_approval_at_the_root() {
+        let schema = request_schema();
+        let root = &schema["x-kubernetes-validations"];
+        let unentitled = "(has(self.spec.entitlement) && self.spec.entitlement == 'Unentitled')";
+
+        let resolved_is_escalated = rule_for(
+            root,
+            "a resolved request from an unentitled requester must record approvalRequirement Escalated",
+        );
+        assert!(resolved_is_escalated.starts_with(&format!("!{unentitled}")));
+        assert!(resolved_is_escalated.contains("!has(self.status.resolvedAccess)"));
+        assert!(
+            resolved_is_escalated.ends_with(
+                "(has(self.status.approvalRequirement) && self.status.approvalRequirement == 'Escalated')"
+            )
+        );
+
+        let escalated_is_unentitled = rule_for(
+            root,
+            "approvalRequirement Escalated is reserved for unentitled requesters",
+        );
+        assert!(escalated_is_unentitled.ends_with(unentitled));
+        assert!(escalated_is_unentitled.contains("self.status.approvalRequirement != 'Escalated'"));
+
+        let activation = rule_for(
+            root,
+            "a request that requires approval cannot activate without Approved=True",
+        );
+        assert!(activation.contains(unentitled));
+        assert!(activation.contains("self.status.approvalRequirement != 'NotRequired'"));
+        assert!(activation.contains(
+            "!(self.status.phase in ['Applying', 'Active'] || has(self.status.activatedAt))"
+        ));
+        assert!(activation.ends_with(
+            "self.status.conditions.exists(c, c.type == 'Approved' && c.status == 'True')"
+        ));
+
+        let self_approval = rule_for(
+            root,
+            "a requester cannot approve their own escalated request",
+        );
+        assert!(self_approval.starts_with(&format!("!{unentitled}")));
+        assert!(
+            self_approval
+                .ends_with("self.status.decidedBy.username != self.spec.requestedBy.username")
+        );
+
+        let attestation = rule_for(
+            root,
+            "an approval must attest the request's approvalRequirement: required when it is Escalated, and equal to it whenever present",
+        );
+        assert!(attestation.contains("c.approvalRequirement == self.status.approvalRequirement"));
+        assert!(attestation.contains("self.status.approvalRequirement == 'Escalated'"));
+
+        let auto_approved = rule_for(
+            root,
+            "a request that needs no approval accepts Approved=True only with reason AutoApproved",
+        );
+        assert!(auto_approved.contains("self.status.approvalRequirement != 'NotRequired'"));
+        assert!(auto_approved.ends_with("c.reason == 'AutoApproved')"));
+
+        let denial_reason = rule_for(
+            root,
+            "Denied reason RequesterNotEntitled is valid only on a request from an unentitled requester",
+        );
+        assert!(denial_reason.starts_with(unentitled));
+        assert!(denial_reason.contains(&format!("c.reason == '{REASON_REQUESTER_NOT_ENTITLED}'")));
+
+        assert_eq!(root.as_array().expect("root rules").len(), 7);
+        // Every root rule tolerates an object that has no status yet, which is
+        // every object at CREATE.
+        for rule in root.as_array().expect("root rules") {
+            assert!(
+                rule["rule"]
+                    .as_str()
+                    .expect("rule")
+                    .contains("!has(self.status)"),
+                "{rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn ephemeral_request_crd_makes_the_approval_requirement_write_once() {
+        let schema = request_schema();
+        let status = &schema["properties"]["status"];
+        let rules = &status["x-kubernetes-validations"];
+        assert_eq!(
+            rule_for(rules, "approvalRequirement is write-once"),
+            "!has(oldSelf.approvalRequirement) || (has(self.approvalRequirement) && self.approvalRequirement == oldSelf.approvalRequirement)"
+        );
+        assert_eq!(
+            rule_for(
+                rules,
+                "approvalRequirement is recorded only with resolvedAccess"
+            ),
+            "!has(self.approvalRequirement) || has(self.resolvedAccess)"
+        );
+        let live_only = rule_for(
+            rules,
+            "a decision is accepted only while the request is Pending, PendingApproval, Applying, or Active",
+        );
+        assert!(
+            live_only
+                .ends_with("oldSelf.phase in ['Pending', 'PendingApproval', 'Applying', 'Active']")
+        );
+        // The pre-existing rules are still there.
+        assert_eq!(rules.as_array().expect("status rules").len(), 9);
+
+        assert_eq!(
+            status["properties"]["approvalRequirement"]["enum"],
+            serde_json::json!(["NotRequired", "Standard", "Escalated", null])
+        );
+        assert_eq!(
+            status["properties"]["conditions"]["items"]["properties"]["approvalRequirement"]["enum"],
+            serde_json::json!(["NotRequired", "Standard", "Escalated", null])
+        );
+        assert_eq!(
+            schema["properties"]["spec"]["properties"]["entitlement"]["enum"],
+            serde_json::json!(["Entitled", "Unentitled", null])
+        );
+        // Admission records the entitlement; a client need not send it.
+        assert!(
+            !schema["properties"]["spec"]["required"]
+                .as_array()
+                .expect("required")
+                .contains(&serde_json::json!("entitlement"))
+        );
+        // No request phase was added for an entitlement denial.
+        assert_eq!(
+            status["properties"]["phase"]["enum"],
+            serde_json::json!([
+                "Pending",
+                "PendingApproval",
+                "Applying",
+                "Active",
+                "Revoking",
+                "Ended",
+                "Revoked",
+                "Cancelled",
+                "Denied",
+                "ApprovalExpired",
+                "Failed"
+            ])
+        );
+    }
+
+    #[test]
+    fn unentitled_handling_is_optional_and_defaults_to_reject() {
+        let value =
+            serde_json::to_value(EphemeralAccessPolicy::crd()).expect("CRD should serialize");
+        let approval = &value["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
+            ["properties"]["approval"];
+        assert_eq!(approval["required"], serde_json::json!(["mode"]));
+        assert_eq!(
+            approval["properties"]["unentitledRequesters"]["enum"],
+            serde_json::json!(["Reject", "RequireApproval"])
+        );
+        assert_eq!(
+            approval["properties"]["unentitledRequesters"]["default"],
+            "Reject"
+        );
+    }
+
+    #[test]
+    fn ephemeral_request_crd_shows_approval_and_entitlement_columns() {
+        let value =
+            serde_json::to_value(EphemeralAccessRequest::crd()).expect("CRD should serialize");
+        let columns = value["spec"]["versions"][0]["additionalPrinterColumns"]
+            .as_array()
+            .expect("columns")
+            .clone();
+        let column = |name: &str| {
+            columns
+                .iter()
+                .find(|column| column["name"] == name)
+                .unwrap_or_else(|| panic!("no {name} column"))
+                .clone()
+        };
+        assert_eq!(
+            column("Approval")["jsonPath"],
+            ".status.approvalRequirement"
+        );
+        assert_eq!(column("Entitlement")["jsonPath"], ".spec.entitlement");
+        assert_eq!(column("Entitlement")["priority"], 1);
+    }
+
+    #[test]
+    fn entitlement_denial_actor_is_a_reserved_non_user_name() {
+        // Kubernetes usernames for people and service accounts never take this
+        // shape, so the name cannot collide with an authenticated identity.
+        assert_eq!(
+            ENTITLEMENT_DENIAL_ACTOR,
+            "system:pgroles-operator(requester-entitlement)"
+        );
+        assert!(!ENTITLEMENT_DENIAL_ACTOR.starts_with("system:serviceaccount:"));
     }
 }

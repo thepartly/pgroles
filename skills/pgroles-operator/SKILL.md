@@ -100,9 +100,12 @@ every exchange.
 Azure may attribute creator ADMIN memberships to `azuresu`; inspect and
 preserve their actual options. When a plan creates a role and declares the
 executor as its member with `admin: true`, pgroles grants that membership
-without ADMIN, because `CREATE ROLE` already gave it. Token authentication
-success alone does not certify the SQL lifecycle; see the Azure connection
-guide.
+without ADMIN, because `CREATE ROLE` already gave it. pgroles verifies that
+edge with a rolled-back probe first. On AlloyDB an executor holding
+`alloydbsuperuser` gets no creator edge and its grants are recorded as the
+bootstrap superuser's, so ADMIN stays in the grant and those memberships are
+changed or revoked without `GRANTED BY`. Token authentication success alone
+does not certify the SQL lifecycle; see the Azure connection guide.
 
 Observe-only and suspended policies do not block peers, since they cannot
 execute. An observe policy still reports its own conflict, and either kind runs
@@ -316,7 +319,9 @@ Interpretation:
 
 Use `EphemeralAccessPolicy` for a GitOps-managed, bounded bundle of concrete
 memberships and `EphemeralAccessRequest` for one runtime lease. Do not patch
-`PostgresPolicy` memberships for just-in-time access.
+`PostgresPolicy` memberships for just-in-time access. When a provider provisions logins
+independently, `subjectMode: ExistingLogin` allows them without declaring them
+in the target policy. Enforce requester-to-login mapping before enabling it.
 
 For `approval.mode: Required`, first choose an admission-enforced or trusted
 broker model. Kubernetes RBAC cannot isolate approval writes on a CRD's
@@ -324,9 +329,9 @@ broker model. Kubernetes RBAC cannot isolate approval writes on a CRD's
 `k8s/security/` are the CI-tested reference implementation, not an operator
 runtime dependency. Any alternative must authenticate requester and decision
 identities, define who may select each PostgreSQL subject, authorize the logical
-`use`, `approve`, and `manage` actions, bind the exact resolved bundle hash and
-duration, restrict cross-request deletion, reject client-owned finalizers, and
-protect controller-owned lifecycle state. The reference `use` check delegates
+`use`, `approve`, `approve-unentitled`, and `manage` actions, bind the exact
+resolved bundle hash and duration, restrict cross-request deletion, reject
+client-owned finalizers, and protect controller-owned lifecycle state. The reference `use` check delegates
 selection of any concrete subject; add an identity mapping where that is too
 broad. Verify `status.observedGeneration`, request phase, expiry, request-owned
 scoped plan, and database membership rather than treating creation or approval
@@ -336,6 +341,19 @@ Every request supplies `spec.requestedBy`. The supplied Kyverno reference policy
 replaces it from authenticated admission `userInfo` and records the identity
 which approves or denies in write-once `status.decidedBy`. Without that
 admission boundary both fields are broker assertions, not independent proof.
+A requester without `use` still gets a request object: admission records
+`spec.entitlement: Unentitled` and the controller decides. Under the default
+`approval.unentitledRequesters: Reject` the request ends in phase `Denied` with
+reason `RequesterNotEntitled` and no resolved bundle; that is the expected
+answer, not a fault. With `RequireApproval` it waits in `PendingApproval` with
+`status.approvalRequirement: Escalated`, and only a holder of
+`approve-unentitled` other than the requester can approve it, with
+`approvalRequirement: Escalated` on the `Approved` condition. Never set
+`spec.entitlement` by hand, and do not grant `use` merely to make a denial go
+away. The controller keeps the newest entitlement denials only
+(`EPHEMERAL_REQUEST_RETENTION_UNENTITLED`, default 5 per requester); label a
+request `pgroles.io/keep=true` to retain it.
+
 Apply a namespace `ResourceQuota` for
 `count/ephemeralaccessrequests.pgroles.io` and
 `count/ephemeralaccesspolicies.pgroles.io`; the repository ships

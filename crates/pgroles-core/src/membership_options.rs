@@ -151,7 +151,10 @@ pub fn resolve_membership_options(
 /// grantor". The creation edge already supplies ADMIN, and inspection combines
 /// a pair's edges, so the declared membership holds without it.
 ///
-/// Callers apply this only for a non-superuser executor on PostgreSQL 16+.
+/// Callers apply this only for a non-superuser executor on PostgreSQL 16+, and
+/// only once they have seen `CREATE ROLE` give the executor that edge: some
+/// managed services treat a non-superuser as a superuser for role management
+/// and add none.
 pub fn omit_creator_admin_grants(changes: Vec<Change>, executor: &str) -> Vec<Change> {
     let created: BTreeSet<String> = changes
         .iter()

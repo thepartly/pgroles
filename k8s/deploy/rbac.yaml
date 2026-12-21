@@ -48,7 +48,8 @@ rules:
   - apiGroups: ["pgroles.io"]
     resources: ["postgrespolicycandidates/finalizers"]
     verbs: ["update"]
-  # Ephemeral access lifecycle. The operator is not an approver; a validating
+  # Ephemeral access lifecycle. The operator is not an approver: it holds
+  # neither `use`, `approve`, nor `approve-unentitled`, and a validating
   # admission policy protects Approved/Denied condition mutations.
   - apiGroups: ["pgroles.io"]
     resources: ["ephemeralaccesspolicies", "ephemeralaccessrequests"]
@@ -60,7 +61,9 @@ rules:
     resources: ["ephemeralaccesspolicies/finalizers", "ephemeralaccessrequests/finalizers"]
     verbs: ["update"]
   # Logical verb consumed by secure admission policy for controller-owned
-  # lifecycle status and finalizer changes.
+  # lifecycle status and finalizer changes. It also lets the operator record
+  # a denial for a requester without `use`; it never lets it record an
+  # approval. Grant it to no one else.
   - apiGroups: ["pgroles.io"]
     resources: ["ephemeralaccesspolicies"]
     verbs: ["manage"]

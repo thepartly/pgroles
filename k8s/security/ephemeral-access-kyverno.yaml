@@ -20,11 +20,12 @@ rules:
       - ephemeralaccessrequests/status
     verbs: [get, list, watch]
 ---
-# The `use`/`approve`/`manage` verb checks below post SubjectAccessReviews
-# using the Kyverno admission controller's own credentials, and the delete
-# rule looks up the request's namespace to detect namespace teardown. Without
-# this role it cannot, and because the policy is enforcing, a failed context
-# lookup blocks every matched write.
+# The `use`/`approve`/`approve-unentitled`/`manage` verb checks below post
+# SubjectAccessReviews using the Kyverno admission controller's own
+# credentials, the delete rule looks up the request's namespace to detect
+# namespace teardown, and the request limit lists the namespace's requests.
+# Without this role it cannot, and because the policies are enforcing, a failed
+# context lookup blocks every matched write.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -45,7 +46,7 @@ rules:
 # Kyverno's CEL ValidatingPolicy environment does not expose Kubernetes'
 # `authorizer` variable. Keep the structural checks in CEL, and use the
 # documented API-call context to perform real SubjectAccessReviews for the
-# logical `use` and `approve` verbs.
+# logical `use`, `approve`, `approve-unentitled`, and `manage` verbs.
 apiVersion: kyverno.io/v1
 kind: ClusterPolicy
 metadata:
@@ -73,7 +74,49 @@ spec:
               uid: "{{ request.userInfo.uid || '' }}"
               groups: "{{ request.userInfo.groups }}"
 
-    - name: require-use-on-access-policy
+    # Evaluate the logical `use` verb once, at creation, with the caller's live
+    # userInfo, and record the outcome instead of refusing the request. A
+    # caller without `use` still gets an object: the operator then denies it
+    # with a visible reason, or holds it for an escalated approval when the
+    # referenced policy says so. This replaces any client-supplied value, as
+    # record-authenticated-requester does for requestedBy.
+    - name: record-requester-entitlement
+      match:
+        any:
+          - resources:
+              kinds: [pgroles.io/v1alpha1/EphemeralAccessRequest]
+              operations: [CREATE]
+      context:
+        - name: subjectaccessreview
+          apiCall:
+            urlPath: /apis/authorization.k8s.io/v1/subjectaccessreviews
+            method: POST
+            data:
+              - key: kind
+                value: SubjectAccessReview
+              - key: apiVersion
+                value: authorization.k8s.io/v1
+              - key: spec
+                value:
+                  resourceAttributes:
+                    group: pgroles.io
+                    resource: ephemeralaccesspolicies
+                    namespace: "{{ request.namespace }}"
+                    name: "{{ request.object.spec.accessPolicyRef.name }}"
+                    verb: use
+                  user: "{{ request.userInfo.username }}"
+                  groups: "{{ request.userInfo.groups }}"
+      mutate:
+        patchStrategicMerge:
+          spec:
+            entitlement: "{{ subjectaccessreview.status.allowed && 'Entitled' || 'Unentitled' }}"
+
+    # Runs in the validating webhook, after mutation. If the mutation above
+    # was skipped, or an older CRD pruned the field, the stored object would
+    # carry no entitlement and the operator would handle it as entitled; this
+    # rule refuses that request instead. A review that does not answer `true`
+    # is recorded as Unentitled, and a failed review fails the rule.
+    - name: verify-recorded-entitlement
       match:
         any:
           - resources:
@@ -101,14 +144,14 @@ spec:
                   groups: "{{ request.userInfo.groups }}"
       validate:
         message: >-
-          creating a request requires the use verb on the referenced
-          EphemeralAccessPolicy
+          spec.entitlement must equal the admission-time use authorization on
+          the referenced EphemeralAccessPolicy
         deny:
           conditions:
             any:
-              - key: "{{ subjectaccessreview.status.allowed }}"
+              - key: "{{ request.object.spec.entitlement || '' }}"
                 operator: NotEquals
-                value: true
+                value: "{{ subjectaccessreview.status.allowed && 'Entitled' || 'Unentitled' }}"
 
     # A requester may cancel their own request. Deleting a request created by
     # another identity is a lifecycle-management action. This check relies on
@@ -207,25 +250,45 @@ spec:
               uid: "{{ request.userInfo.uid || '' }}"
               groups: "{{ request.userInfo.groups }}"
 
+    # A decision on a request from an unentitled requester needs the distinct
+    # `approve-unentitled` verb; plain `approve` is not enough. spec is
+    # immutable, so the verb a request needs never changes.
+    #
+    # The operator records a denial for an unentitled requester its policy
+    # does not accept. That write is told apart from a reviewer's by
+    # authorization, not identity: the check is waived for a holder of the
+    # logical `manage` verb, and only when the written object carries no
+    # Approved=True. Decisions are terminal and mutually exclusive, so such a
+    # write can only be recording a denial. A `manage` holder can never
+    # approve through this waiver.
     - name: require-approve-on-decision-change
       match:
         any:
           - resources:
               kinds: [pgroles.io/v1alpha1/EphemeralAccessRequest/status]
               operations: [UPDATE]
-      preconditions:
-        any:
-          - key: >-
-              {{ to_string(request.object.status.conditions[?type == 'Approved'] || `[]`) }}
-            operator: NotEquals
-            value: >-
-              {{ to_string(request.oldObject.status.conditions[?type == 'Approved'] || `[]`) }}
-          - key: >-
-              {{ to_string(request.object.status.conditions[?type == 'Denied'] || `[]`) }}
-            operator: NotEquals
-            value: >-
-              {{ to_string(request.oldObject.status.conditions[?type == 'Denied'] || `[]`) }}
       context:
+        # Kyverno resolves context before preconditions, so this review is
+        # available to the waiver below.
+        - name: managereview
+          apiCall:
+            urlPath: /apis/authorization.k8s.io/v1/subjectaccessreviews
+            method: POST
+            data:
+              - key: kind
+                value: SubjectAccessReview
+              - key: apiVersion
+                value: authorization.k8s.io/v1
+              - key: spec
+                value:
+                  resourceAttributes:
+                    group: pgroles.io
+                    resource: ephemeralaccesspolicies
+                    namespace: "{{ request.namespace }}"
+                    name: "{{ request.object.spec.accessPolicyRef.name }}"
+                    verb: manage
+                  user: "{{ request.userInfo.username }}"
+                  groups: "{{ request.userInfo.groups }}"
         - name: subjectaccessreview
           apiCall:
             urlPath: /apis/authorization.k8s.io/v1/subjectaccessreviews
@@ -242,17 +305,82 @@ spec:
                     resource: ephemeralaccesspolicies
                     namespace: "{{ request.namespace }}"
                     name: "{{ request.object.spec.accessPolicyRef.name }}"
-                    verb: approve
+                    verb: "{{ request.object.spec.entitlement == 'Unentitled' && 'approve-unentitled' || 'approve' }}"
                   user: "{{ request.userInfo.username }}"
                   groups: "{{ request.userInfo.groups }}"
+      preconditions:
+        all:
+          - key: >-
+              {{ managereview.status.allowed && length(request.object.status.conditions[?type == 'Approved' && status == 'True'] || `[]`) == `0` && length(request.object.status.conditions[?type == 'Denied' && status == 'True' && reason != 'RequesterNotEntitled'] || `[]`) == `0` }}
+            operator: NotEquals
+            value: true
+        any:
+          - key: >-
+              {{ to_string(request.object.status.conditions[?type == 'Approved'] || `[]`) }}
+            operator: NotEquals
+            value: >-
+              {{ to_string(request.oldObject.status.conditions[?type == 'Approved'] || `[]`) }}
+          - key: >-
+              {{ to_string(request.object.status.conditions[?type == 'Denied'] || `[]`) }}
+            operator: NotEquals
+            value: >-
+              {{ to_string(request.oldObject.status.conditions[?type == 'Denied'] || `[]`) }}
       validate:
         message: >-
           changing Approved or Denied requires the approve verb on the referenced
-          EphemeralAccessPolicy
+          EphemeralAccessPolicy, or approve-unentitled when the requester is
+          unentitled
         deny:
           conditions:
             any:
               - key: "{{ subjectaccessreview.status.allowed }}"
+                operator: NotEquals
+                value: true
+
+    # `RequesterNotEntitled` is the controller's own denial: retention prunes
+    # requests by it. An approver may deny an unentitled request, for a reason
+    # of their own; recording this one needs the logical `manage` verb.
+    - name: reserve-entitlement-denial-reason
+      match:
+        any:
+          - resources:
+              kinds: [pgroles.io/v1alpha1/EphemeralAccessRequest/status]
+              operations: [UPDATE]
+      context:
+        - name: managereview
+          apiCall:
+            urlPath: /apis/authorization.k8s.io/v1/subjectaccessreviews
+            method: POST
+            data:
+              - key: kind
+                value: SubjectAccessReview
+              - key: apiVersion
+                value: authorization.k8s.io/v1
+              - key: spec
+                value:
+                  resourceAttributes:
+                    group: pgroles.io
+                    resource: ephemeralaccesspolicies
+                    namespace: "{{ request.namespace }}"
+                    name: "{{ request.object.spec.accessPolicyRef.name }}"
+                    verb: manage
+                  user: "{{ request.userInfo.username }}"
+                  groups: "{{ request.userInfo.groups }}"
+      preconditions:
+        all:
+          - key: >-
+              {{ length(request.object.status.conditions[?type == 'Denied' && status == 'True' && reason == 'RequesterNotEntitled'] || `[]`) }}
+            operator: GreaterThan
+            value: >-
+              {{ length(request.oldObject.status.conditions[?type == 'Denied' && status == 'True' && reason == 'RequesterNotEntitled'] || `[]`) }}
+      validate:
+        message: >-
+          the Denied reason RequesterNotEntitled is reserved for the controller
+          and requires the manage verb on the referenced EphemeralAccessPolicy
+        deny:
+          conditions:
+            any:
+              - key: "{{ managereview.status.allowed }}"
                 operator: NotEquals
                 value: true
 
@@ -273,6 +401,9 @@ spec:
           - key: "{{ to_string(request.object.status.resolvedAccess || `{}`) }}"
             operator: NotEquals
             value: "{{ to_string(request.oldObject.status.resolvedAccess || `{}`) }}"
+          - key: "{{ request.object.status.approvalRequirement || '' }}"
+            operator: NotEquals
+            value: "{{ request.oldObject.status.approvalRequirement || '' }}"
           - key: "{{ request.object.status.approvalExpiresAt || '' }}"
             operator: NotEquals
             value: "{{ request.oldObject.status.approvalExpiresAt || '' }}"
@@ -333,6 +464,52 @@ spec:
         message: >-
           changing operator-owned EphemeralAccessRequest status requires the
           manage verb on the referenced EphemeralAccessPolicy
+        deny:
+          conditions:
+            any:
+              - key: "{{ subjectaccessreview.status.allowed }}"
+                operator: NotEquals
+                value: true
+
+    # `pgroles.io/keep=true` exempts a request from the operator's bounded
+    # retention of entitlement denials. A requester controls metadata at
+    # creation, so without this rule they could exempt their own denials and
+    # hold object quota with them.
+    - name: require-manage-to-set-keep-label
+      match:
+        any:
+          - resources:
+              kinds: [pgroles.io/v1alpha1/EphemeralAccessRequest]
+              operations: [CREATE, UPDATE]
+      preconditions:
+        all:
+          - key: "{{ request.object.metadata.labels.\"pgroles.io/keep\" || '' }}"
+            operator: NotEquals
+            value: "{{ request.oldObject.metadata.labels.\"pgroles.io/keep\" || '' }}"
+      context:
+        - name: subjectaccessreview
+          apiCall:
+            urlPath: /apis/authorization.k8s.io/v1/subjectaccessreviews
+            method: POST
+            data:
+              - key: kind
+                value: SubjectAccessReview
+              - key: apiVersion
+                value: authorization.k8s.io/v1
+              - key: spec
+                value:
+                  resourceAttributes:
+                    group: pgroles.io
+                    resource: ephemeralaccesspolicies
+                    namespace: "{{ request.namespace }}"
+                    name: "{{ request.object.spec.accessPolicyRef.name }}"
+                    verb: manage
+                  user: "{{ request.userInfo.username }}"
+                  groups: "{{ request.userInfo.groups }}"
+      validate:
+        message: >-
+          setting or changing the pgroles.io/keep label on a request requires
+          lifecycle management permission
         deny:
           conditions:
             any:
@@ -444,15 +621,73 @@ spec:
         operations: [UPDATE]
         resources: [ephemeralaccessrequests/status]
   variables:
-    - name: newDecisions
+    # A denial needs no bundle: the operator denies an unentitled requester
+    # without resolving one, and a reviewer may deny before resolution. Only
+    # an approval grants anything, so only an approval must attest.
+    - name: newApprovals
       expression: >-
         object.?status.conditions.orValue([]).filter(c,
-          c.type in ['Approved', 'Denied'] && c.status == 'True')
+          c.type == 'Approved' && c.status == 'True')
   validations:
-    - message: approval decisions must attest to the resolved bundle and duration
+    - message: an approval must attest to the resolved bundle and duration
       expression: >-
-        variables.newDecisions.all(c,
+        variables.newApprovals.all(c,
           has(object.status.resolvedAccess) &&
           has(c.bundleHash) && c.bundleHash == object.status.resolvedAccess.bundleHash &&
           has(c.grantedDuration) &&
             c.grantedDuration == object.status.resolvedAccess.grantedDuration)
+    - message: >-
+        an approval of an escalated request must attest approvalRequirement
+        Escalated
+      expression: >-
+        object.?status.approvalRequirement.orValue('') != 'Escalated' ||
+        variables.newApprovals.all(c,
+          has(c.approvalRequirement) && c.approvalRequirement == 'Escalated')
+---
+# A requester without the logical `use` verb can still create requests, and a
+# policy may hold them for an escalated approval. Bound how many such requests
+# one caller can have open, so a flood cannot crowd approvers or exhaust the
+# namespace object quota. Requests the operator has already denied or that
+# have otherwise ended do not count; the operator bounds those by retention.
+#
+# The limit below is a reference value. The usernames are compared as values:
+# never build this as a filter with the username interpolated into the
+# expression, where a quote in a username could change what it matches.
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: pgroles-ephemeral-access-unentitled-request-limit
+  labels:
+    app.kubernetes.io/name: pgroles-operator
+    app.kubernetes.io/component: admission-policy
+spec:
+  failurePolicy: Fail
+  validationActions: [Deny]
+  evaluation:
+    admission:
+      enabled: true
+    background:
+      enabled: false
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [pgroles.io]
+        apiVersions: [v1alpha1]
+        operations: [CREATE]
+        resources: [ephemeralaccessrequests]
+  matchConditions:
+    - name: requester-is-unentitled
+      expression: "object.spec.?entitlement.orValue('') == 'Unentitled'"
+  variables:
+    - name: openUnentitledRequests
+      expression: >-
+        dyn(resource.List("pgroles.io/v1alpha1", "ephemeralaccessrequests",
+          object.metadata.namespace).items).filter(r,
+            has(r.spec.entitlement) && r.spec.entitlement == 'Unentitled' &&
+            r.spec.requestedBy.username == request.userInfo.username &&
+            (!has(r.status) || !has(r.status.phase) ||
+              r.status.phase in ['Pending', 'PendingApproval', 'Applying', 'Active', 'Revoking']))
+  validations:
+    - message: >-
+        this requester already has the maximum number of open requests that
+        lack the use verb on their access policy
+      expression: "variables.openUnentitledRequests.size() < 3"

@@ -70,6 +70,7 @@ release or namespace names.
 | `OwnerTransferBlocked` | An adopt-mode apply would transfer schema ownership the policy does not allow. [Decide the owner](#schema-ownership-transfer-refused). |
 | `Planned`, `Drifted=True`, plan `Pending` | A preview or manual approval gate is working. [Inspect the plan](#a-plan-does-not-execute). |
 | `ApprovalIgnored`, `ApprovalUnset` | Approval configuration is ineffective or implicit. [Fix the execution gates](#a-plan-does-not-execute). |
+| Request `PendingApproval`, `RequesterNotEntitled` | An ephemeral access request is waiting for an approver, or its requester lacks `use`. [Check the request](#an-ephemeral-request-does-not-activate). |
 | `ApplyFailed`, `DatabaseInspectionFailed` | A transient or uncategorized PostgreSQL operation failed. [Check transient failures](#transient-and-infrastructure-failures). |
 | `KubernetesApiError`, `PlanSqlStorageFailed` | Kubernetes state or large-plan storage failed. [Check infrastructure](#transient-and-infrastructure-failures). |
 | `LockContention` | Another reconcile owns the same database lock. [Check contention](#lock-contention). |
@@ -381,6 +382,40 @@ effects changed, effects cleared, replaced by a newer plan, the policy stopped
 referencing it, another candidate's content was promoted and applied (reason
 `SupersededByPromotion`), or the target moved (reason `TargetChanged`,
 `TargetIdentityUnavailable`, or `TargetIdentityAppeared`).
+
+## An ephemeral request does not activate
+
+Read the request's phase, the approval it needs, and who asked for it:
+
+```bash
+kubectl get ephemeralaccessrequest "$REQUEST" --namespace "$NAMESPACE" \
+  -o jsonpath='phase={.status.phase}{" approval="}{.status.approvalRequirement}{" entitlement="}{.spec.entitlement}{"\n"}'
+```
+
+### Approval pending on a request
+
+`PendingApproval` means the bundle resolved and the request is waiting for a
+decision until `status.approvalExpiresAt`.
+
+- `approval=Standard`: the access policy sets `approval.mode: Required`. Someone
+  holding `approve` on the policy records the approval.
+- `approval=Escalated`: the requester lacks `use` and the policy sets
+  `approval.unentitledRequesters: RequireApproval`. Only someone holding
+  `approve-unentitled`, other than the requester, can approve, and the approval
+  must carry `approvalRequirement: Escalated`. If nobody holds that verb the
+  request waits until it becomes `ApprovalExpired`.
+
+An approval the API server refuses names the rule in its error. See
+[approve a request](/docs/ephemeral-access#approve-a-request) for the patch.
+
+### Requester without `use`
+
+Phase `Denied` with reason `RequesterNotEntitled` is the controller's answer to
+a requester who does not hold `use` on the access policy, or who named a policy
+that does not exist. It is terminal. Grant `use` through the requester role, or
+set `approval.unentitledRequesters: RequireApproval` on the policy, then submit
+a new request. See
+[requesters without `use`](/docs/ephemeral-access#requesters-without-use).
 
 ## Transient and infrastructure failures
 
