@@ -175,6 +175,10 @@ const generatedCrdPages = [
   destination: 'docs',
   section: 'Reference',
   navigationParent: '/docs/operator-api-reference',
+  // A generated field table repeats API vocabulary (phase names, condition
+  // types) far more densely than prose does, so without this it outranks the
+  // guide that explains the same words.
+  searchWeight: 0.5,
 }))
 
 function buildPageRegistry(pages) {

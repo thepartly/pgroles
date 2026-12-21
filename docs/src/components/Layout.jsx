@@ -304,6 +304,11 @@ export function Layout({ children, title, tableOfContents }) {
           >
             <article
               data-pagefind-body={!isExplorerTool && page ? '' : undefined}
+              data-pagefind-weight={
+                !isExplorerTool && page?.searchWeight
+                  ? String(page.searchWeight)
+                  : undefined
+              }
               data-content-type={page?.contentType}
               data-destination={destination.label}
               data-pagefind-meta={

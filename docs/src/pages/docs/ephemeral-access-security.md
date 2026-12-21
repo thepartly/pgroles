@@ -27,7 +27,7 @@ and records decisions itself.
 requester boundary: whoever holds `use` and can create a request can activate
 the bundle. `approval.mode: Required` additionally needs an independently
 authorized decision maker. A requester without `use` never activates anything
-alone: their request is denied by the controller, or, where the policy sets
+alone: the controller refuses their request, or, where the policy sets
 `approval.unentitledRequesters: RequireApproval`, waits for someone else who
 holds `approve-unentitled`.
 
@@ -49,7 +49,7 @@ controls:
 4. Authorize a logical `approve` action before accepting an `Approved` or
    `Denied` condition, and the separate `approve-unentitled` action instead
    when the request is recorded as `Unentitled`. A holder of `manage` may
-   record `Denied` without either; nothing waives the check for `Approved`.
+   record a refusal without either; nothing waives the check for `Approved`.
 5. Record `status.decidedBy` from the same authenticated decision maker in the
    same update as the terminal condition, for every writer including the
    operator.
@@ -88,19 +88,19 @@ these differences:
 
 | Plan decisions | Request decisions |
 |---|---|
-| A decision is a terminal `Approved` or `Denied` condition plus `decidedBy`, in one status write; the phase follows the condition. | The same. A request in phase `Denied` always carries `Denied=True`, including when the controller wrote it. |
-| The controller may author a decision; the reason names the mechanism (`AutoApproved`) and `decidedBy` the authenticated writer. | The controller authors denials only, with reason `RequesterNotEntitled`. `decidedBy` is the operator's ServiceAccount under admission, or the reserved name `system:pgroles-operator(requester-entitlement)` without it. |
-| The `approve` check is waived for holders of `manage`, decided by SubjectAccessReview and never by account name. | The waiver covers `Denied` only. The operator can record a denial through `manage`; it can never approve. |
+| A decision is a terminal `Approved` or `Denied` condition plus `decidedBy`, in one status write; the phase follows the condition. | The same, including when the controller wrote the decision. |
+| The controller may author a decision; the reason names the mechanism (`AutoApproved`) and `decidedBy` the authenticated writer. | The controller authors refusals only, with reason `RequesterNotEntitled`. `decidedBy` is the operator's ServiceAccount under admission, or the reserved name `system:pgroles-operator(requester-entitlement)` without it. |
+| The `approve` check is waived for holders of `manage`, decided by SubjectAccessReview and never by account name. | The waiver covers a refusal only. The operator can record one through `manage`; it can never approve. |
 | Under `approval: auto` the operator records `Approved`. | `Automatic` requests activate without a decision; `status.approvalRequirement: NotRequired` records why. |
 | A decision on a plan that cannot use it is accepted and signalled with `ApprovalIgnored`. | A decision that could have no effect is refused by the API server. |
 | A plan whose inputs change is superseded and a replacement is opened. | The request is cancelled with `AccessPolicyChanged`; the requester submits a new one. |
-| Terminal plans are pruned by count; `pgroles.io/keep=true` exempts one. | The same, for the controller's entitlement denials only. |
+| Terminal plans are pruned by count; `pgroles.io/keep=true` exempts one. | The same, for the controller's `RequesterNotEntitled` refusals only. |
 
 ### Who may change approval settings
 
 `approval.mode` and `approval.unentitledRequesters` decide whether a person
 gates access, so treat write access to `EphemeralAccessPolicy` as a platform
-permission: its author already chooses the memberships in the bundle.
+responsibility: its author already chooses the memberships in the bundle.
 
 - `unentitledRequesters: RequireApproval` widens who can reach an approver but
   grants nothing until someone holds `approve-unentitled`. That verb is RBAC, so
@@ -226,7 +226,7 @@ independent: holding `approve` does not let someone approve an escalated
 request. A role that grants `*` verbs on `ephemeralaccesspolicies` confers
 both. The pgroles operator service account deliberately has none of `use`,
 `approve`, or `approve-unentitled`; its controller ClusterRole carries `manage`,
-through which it can record a denial and can never approve.
+through which it can refuse a request and can never approve one.
 
 Any authenticated identity that can `create` requests in the namespace can now
 have one stored, and can read back whatever the controller writes to it. Grant
@@ -248,7 +248,7 @@ The reference implementation:
   already terminating, without admission blocking pgroles finalizer attempts;
 - requires `approve` for terminal decisions, or `approve-unentitled` when the
   request is recorded as `Unentitled`, except that a holder of `manage` may
-  record `Denied`;
+  record a refusal;
 - replaces `status.decidedBy` with the authenticated decision maker;
 - requires `manage` to set or change the `pgroles.io/keep` label;
 - restricts approvers to their decision conditions;
@@ -413,10 +413,10 @@ grants; policy-level concurrency limits are tracked separately in
 
 Admitting requests from identities without `use` adds two bounds of its own.
 The reference admission policy caps open requests per such requester, and the
-controller keeps only the newest entitlement denials per requester and per
+controller keeps only its newest `RequesterNotEntitled` refusals per requester and per
 namespace (`EPHEMERAL_REQUEST_RETENTION_UNENTITLED`, default 5, and
 `EPHEMERAL_REQUEST_RETENTION_UNENTITLED_CEILING`, default 200), deleting older
-ones. Each denial also emits one Warning Event and one lifecycle log record.
+ones. Each refusal also emits one Warning Event and one lifecycle log record.
 Size the namespace quota above the ceiling plus expected legitimate volume.
 
 Delete other terminal request objects according to an explicit retention policy
@@ -436,7 +436,7 @@ after their durable audit records have been exported.
   Choose a conservative quota until policy-level concurrency ceilings exist.
 - `use` is evaluated at request creation and recorded. Removing that
   permission later does not cancel a pending request or revoke an active one,
-  and granting it later does not revive a denied one; delete the request or its
+  and granting it later does not revive a refused one; delete the request or its
   access policy to trigger revocation, or submit a new request.
 - `spec.entitlement` is trustworthy only under admission enforcement or a
   trusted broker. Without one, any writer can record `Entitled`, exactly as
@@ -444,7 +444,7 @@ after their durable audit records have been exported.
 - An escalated request discloses its resolved bundle, role names included, to a
   requester who lacks `use`. Leave `unentitledRequesters` at `Reject` where that
   matters.
-- The retention bound deletes the controller's oldest entitlement denials. The
+- The retention bound deletes the controller's oldest refusals. The
   off-cluster audit stream is the record of those attempts.
 - OTLP logs, Kubernetes Events, and in-cluster status improve operations but do
   not replace authenticated, independently retained audit evidence.
