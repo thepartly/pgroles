@@ -1,4 +1,5 @@
 //! Read-only, concrete executor attribution for membership option intents.
+use crate::capabilities::{ExecutorCapabilities, executor_capabilities};
 use pgroles_core::{diff::Change, membership_options::MembershipAuthority, model::RoleGraph};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +17,8 @@ pub async fn resolve_membership_options(
     changes: Vec<Change>,
     current: &RoleGraph,
 ) -> Result<Vec<Change>, MembershipPlanningError> {
-    let changes = omit_creator_admin_grants(pool, changes).await?;
+    let attribution = membership_attribution(pool, &changes).await?;
+    let changes = omit_creator_admin_grants(pool, changes, &attribution).await?;
     let targets: BTreeSet<String> = changes
         .iter()
         .filter_map(|c| match c {
@@ -61,19 +63,23 @@ pub async fn resolve_membership_options(
         SELECT target.rolname, bootstrap.rolname
         FROM pg_roles target CROSS JOIN pg_roles bootstrap
         WHERE target.rolname = ANY($1) AND bootstrap.oid = 10
-          AND (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+          AND ((SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+               OR ($2 AND NOT target.rolsuper))
         ORDER BY 1, 2
     "#,
     )
     .bind(targets.into_iter().collect::<Vec<_>>())
+    .bind(attribution.acts_as_bootstrap)
     .fetch_all(pool)
     .await?;
     let mut usable_grantors: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (role, grantor) in rows {
+        // An executor that acts as the bootstrap superuser needs no ADMIN
+        // edge of its own, exactly like a superuser.
+        let as_bootstrap = (superuser || attribution.acts_as_bootstrap) && grantor == bootstrap;
         if !dropped.contains(&grantor)
-            && (superuser || phase.inherited_roles.contains(&grantor))
-            && (superuser && grantor == bootstrap
-                || !phase.admin_lost.contains(&(role.clone(), grantor.clone())))
+            && (as_bootstrap || phase.inherited_roles.contains(&grantor))
+            && (as_bootstrap || !phase.admin_lost.contains(&(role.clone(), grantor.clone())))
         {
             usable_grantors.entry(role).or_default().insert(grantor);
         }
@@ -93,14 +99,9 @@ pub async fn resolve_membership_options(
 async fn omit_creator_admin_grants(
     pool: &PgPool,
     changes: Vec<Change>,
+    attribution: &ExecutorCapabilities,
 ) -> Result<Vec<Change>, sqlx::Error> {
-    let candidate = changes
-        .iter()
-        .any(|c| matches!(c, Change::AddMember { admin: true, .. }))
-        && changes
-            .iter()
-            .any(|c| matches!(c, Change::CreateRole { .. }));
-    if !candidate {
+    if !creator_admin_candidate(&changes) || !attribution.creator_admin {
         return Ok(changes);
     }
     let (executor, superuser, server_version): (String, bool, i32) = sqlx::query_as(
@@ -114,6 +115,65 @@ async fn omit_creator_admin_grants(
     }
     Ok(pgroles_core::membership_options::omit_creator_admin_grants(
         changes, &executor,
+    ))
+}
+
+fn creator_admin_candidate(changes: &[Change]) -> bool {
+    changes
+        .iter()
+        .any(|c| matches!(c, Change::AddMember { admin: true, .. }))
+        && changes
+            .iter()
+            .any(|c| matches!(c, Change::CreateRole { .. }))
+}
+
+/// The [`ExecutorCapabilities`] a plan depends on: probed when it creates a
+/// role and grants ADMIN, or changes a membership edge recorded as granted by
+/// the bootstrap superuser. Other plans get PostgreSQL's behaviour without a
+/// probe.
+pub(crate) async fn membership_attribution(
+    pool: &PgPool,
+    changes: &[Change],
+) -> Result<ExecutorCapabilities, sqlx::Error> {
+    let bootstrap: String = sqlx::query_scalar("SELECT rolname::text FROM pg_roles WHERE oid = 10")
+        .fetch_one(pool)
+        .await?;
+    let bootstrap_edge = changes.iter().any(|change| match change {
+        Change::UpdateMemberOptions { grantor, .. }
+        | Change::RemoveMember {
+            grantor: Some(grantor),
+            ..
+        } => *grantor == bootstrap,
+        _ => false,
+    });
+    if !bootstrap_edge && !creator_admin_candidate(changes) {
+        return Ok(ExecutorCapabilities {
+            creator_admin: true,
+            creator_inherit: false,
+            creator_set: false,
+            acts_as_bootstrap: false,
+        });
+    }
+    executor_capabilities(pool).await
+}
+
+/// The bootstrap superuser's name when this session's plain membership
+/// statements act as it, for [`pgroles_core::sql::SqlContext`]: there they
+/// must not name it in `GRANTED BY`.
+pub async fn implicit_membership_grantor(
+    pool: &PgPool,
+    changes: &[Change],
+) -> Result<Option<String>, sqlx::Error> {
+    if !membership_attribution(pool, changes)
+        .await?
+        .acts_as_bootstrap
+    {
+        return Ok(None);
+    }
+    Ok(Some(
+        sqlx::query_scalar("SELECT rolname::text FROM pg_roles WHERE oid = 10")
+            .fetch_one(pool)
+            .await?,
     ))
 }
 

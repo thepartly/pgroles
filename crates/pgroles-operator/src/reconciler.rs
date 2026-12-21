@@ -1749,7 +1749,11 @@ async fn apply_under_lock(
     let summary = summarize_changes(&changes);
     ctx.observability
         .record_processing_phase("summary", summary_started.elapsed());
-    let sql_ctx = detect_sql_context(pool, &inspect_config).await?;
+    let sql_ctx = detect_sql_context(pool, &inspect_config)
+        .await?
+        .with_implicit_membership_grantor(
+            pgroles_inspect::implicit_membership_grantor(pool, &changes).await?,
+        );
 
     let effective_approval = resource.spec.effective_approval();
 

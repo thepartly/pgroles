@@ -998,7 +998,11 @@ async fn plan_against_target(
     let candidate_pairs = effect_pairs(&changes);
     let overlapping = intersecting_pairs(&candidate_pairs, overlay_pairs);
 
-    let sql_ctx = crate::reconciler::detect_sql_context(target.pool(), &inspect_config).await?;
+    let sql_ctx = crate::reconciler::detect_sql_context(target.pool(), &inspect_config)
+        .await?
+        .with_implicit_membership_grantor(
+            pgroles_inspect::implicit_membership_grantor(target.pool(), &changes).await?,
+        );
     let content_digest = content_digest(candidate);
     // The base pin: the policy content this plan is being computed against.
     // Promotion refuses to adopt a plan pinned to any other base, so an

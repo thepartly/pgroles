@@ -1636,7 +1636,13 @@ async fn cmd_diff(
         let drop_safety = &guards.drop_safety;
         let summary = PlanSummary::from_changes(&changes);
         let sql_context = if matches!(format, OutputFormat::Sql) || review_out.is_some() {
-            Some(detect_sql_context_with_config(&pool, &inspect_config).await?)
+            Some(
+                detect_sql_context_with_config(&pool, &inspect_config)
+                    .await?
+                    .with_implicit_membership_grantor(
+                        detect_implicit_membership_grantor(&pool, &changes).await?,
+                    ),
+            )
         } else {
             None
         };
@@ -1747,7 +1753,13 @@ async fn cmd_diff(
     let drop_safety = &guards.drop_safety;
     let summary = PlanSummary::from_changes(&changes);
     let sql_context = if matches!(format, OutputFormat::Sql) || review_out.is_some() {
-        Some(detect_sql_context(&pool, &validated.expanded).await?)
+        Some(
+            detect_sql_context(&pool, &validated.expanded)
+                .await?
+                .with_implicit_membership_grantor(
+                    detect_implicit_membership_grantor(&pool, &changes).await?,
+                ),
+        )
     } else {
         None
     };
@@ -1850,6 +1862,9 @@ async fn cmd_apply(
             .context("failed to resolve role passwords")?;
         let changes = inject_password_changes(changes, &resolved_passwords);
         let changes = pgroles_inspect::resolve_membership_options(&pool, changes, &current).await?;
+        let sql_ctx = sql_ctx.with_implicit_membership_grantor(
+            detect_implicit_membership_grantor(&pool, &changes).await?,
+        );
         validate_changes_against_managed_surface(
             &changes,
             &validated.composed.managed_change_surface,
@@ -1955,6 +1970,9 @@ async fn cmd_apply(
         resolve_passwords(&validated.expanded).context("failed to resolve role passwords")?;
     let changes = inject_password_changes(changes, &resolved_passwords);
     let changes = pgroles_inspect::resolve_membership_options(&pool, changes, &current).await?;
+    let sql_ctx = sql_ctx.with_implicit_membership_grantor(
+        detect_implicit_membership_grantor(&pool, &changes).await?,
+    );
     // Validate changes against privilege level.
     let priv_warnings =
         pgroles_inspect::cloud::validate_changes_for_privilege_level(&changes, &privilege_level);
@@ -2542,6 +2560,15 @@ async fn detect_sql_context_with_config(
             .with_owned_relations(owned_relations)
             .with_execution_role(execution_role),
     )
+}
+
+async fn detect_implicit_membership_grantor(
+    pool: &PgPool,
+    changes: &[pgroles_core::diff::Change],
+) -> Result<Option<String>> {
+    pgroles_inspect::implicit_membership_grantor(pool, changes)
+        .await
+        .context("failed to detect how membership changes are attributed")
 }
 
 async fn inspect_current(
