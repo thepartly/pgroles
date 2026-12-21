@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useSyncExternalStore } from 'react'
 import { IconDeviceDesktop, IconMoon, IconSun } from '@tabler/icons-react'
 import { Button } from '@partly/pitstop/button'
 import { Menu, MenuContent, MenuGroup, MenuItem } from '@partly/pitstop/menu'
@@ -9,35 +9,43 @@ const themes = [
   { id: 'system', name: 'System', icon: IconDeviceDesktop },
 ]
 
+// The `data-theme` attribute is the source of truth: the inline script in
+// `_document` sets it before hydration, and its observer persists changes and
+// toggles the `dark` class.
+function subscribeToTheme(onChange) {
+  const observer = new MutationObserver(onChange)
+  observer.observe(document.documentElement, {
+    attributeFilter: ['data-theme'],
+  })
+  return () => observer.disconnect()
+}
+
+function getTheme() {
+  return document.documentElement.getAttribute('data-theme') ?? 'system'
+}
+
+function getServerTheme() {
+  return 'system'
+}
+
 export function ThemeSelector({ className, ...props }) {
-  // `system` matches what the inline script in `_document` renders, so the
-  // first client render agrees with the server; the effect below then adopts
-  // whatever the script actually resolved.
-  let [theme, setTheme] = useState('system')
+  const theme = useSyncExternalStore(subscribeToTheme, getTheme, getServerTheme)
 
-  useEffect(() => {
-    setTheme(document.documentElement.getAttribute('data-theme') ?? 'system')
-  }, [])
-
-  // A theme picked in another tab arrives as a storage event. The attribute
-  // drives the page's colors, so it has to be updated too, not just the menu's
-  // selection.
+  // A theme picked in another tab arrives as a storage event.
   useEffect(() => {
     let handler = () => {
-      let stored = window.localStorage.theme ?? 'system'
-      setTheme(stored)
-      document.documentElement.setAttribute('data-theme', stored)
+      document.documentElement.setAttribute(
+        'data-theme',
+        window.localStorage.theme ?? 'system'
+      )
     }
     window.addEventListener('storage', handler)
     return () => window.removeEventListener('storage', handler)
   }, [])
 
-  // The `data-theme` attribute is the source of truth: the observer installed
-  // in `_document` persists it and toggles the `dark` class.
   function selectTheme(keys) {
     let [next] = keys
     if (!next) return
-    setTheme(next)
     document.documentElement.setAttribute('data-theme', next)
   }
 

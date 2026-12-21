@@ -147,7 +147,7 @@ export function Navigation({
   pathname,
   readerChoices,
   onExpandedChange,
-  restoredNavigation,
+  restoredPath,
   className,
 }) {
   const activeLinkRef = useRef(null)
@@ -177,7 +177,7 @@ export function Navigation({
       window.cancelAnimationFrame(frame)
       window.removeEventListener('resize', scrollActiveLink)
     }
-  }, [pathname, navigation, restoredNavigation, scrollActiveLink])
+  }, [pathname, navigation, restoredPath, scrollActiveLink])
 
   return (
     <nav

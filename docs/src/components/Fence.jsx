@@ -35,12 +35,13 @@ function HighlightedCode({ code, language, schema }) {
     [code, isPgrolesManifest]
   )
   const lineStarts = useMemo(() => {
+    const starts = []
     let offset = 0
-    return code.split('\n').map((line) => {
-      const start = offset
+    for (const line of code.split('\n')) {
+      starts.push(offset)
       offset += line.length + 1
-      return start
-    })
+    }
+    return starts
   }, [code])
 
   return (

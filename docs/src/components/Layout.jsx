@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/router'
 import { IconBrandGithub } from '@tabler/icons-react'
@@ -26,7 +32,7 @@ function Header({
   destination,
   pathname,
   readerChoices,
-  restoredNavigation,
+  restoredPath,
   onExpandedChange,
 }) {
   const [isScrolled, setIsScrolled] = useState(false)
@@ -53,7 +59,7 @@ function Header({
           destination={destination}
           pathname={pathname}
           readerChoices={readerChoices}
-          restoredNavigation={restoredNavigation}
+          restoredPath={restoredPath}
           onExpandedChange={onExpandedChange}
         />
       </div>
@@ -202,6 +208,33 @@ function navigationWithGeneratedPage(navigation, page) {
   }))
 }
 
+function restoreReaderChoices(navigation, destination, pathname) {
+  const choices = {}
+  for (const section of navigation) {
+    const key = `${destination.id}.${section.title}`
+    try {
+      const stored = window.sessionStorage.getItem(`pgroles.navigation.${key}`)
+      if (stored !== null) choices[key] = stored === 'true'
+    } catch {}
+    const links = [
+      ...(section.links ?? []),
+      ...(section.groups ?? []).flatMap((group) => group.links),
+    ]
+    if (
+      links.some(
+        (link) =>
+          link.href === pathname ||
+          link.children?.some((child) => child.href === pathname)
+      )
+    ) {
+      choices[key] = true
+    }
+  }
+  return choices
+}
+
+const subscribeToNothing = () => () => {}
+
 export function Layout({ children, title, tableOfContents }) {
   const router = useRouter()
   const pathname = router.pathname
@@ -214,34 +247,19 @@ export function Layout({ children, title, tableOfContents }) {
     [pathname, page]
   )
   const [readerChoices, setReaderChoices] = useState({})
-  const [restoredNavigation, setRestoredNavigation] = useState(null)
-  useEffect(() => {
-    const choices = {}
-    for (const section of navigation) {
-      const key = `${destination.id}.${section.title}`
-      try {
-        const stored = window.sessionStorage.getItem(
-          `pgroles.navigation.${key}`
-        )
-        if (stored !== null) choices[key] = stored === 'true'
-      } catch {}
-      const links = [
-        ...(section.links ?? []),
-        ...(section.groups ?? []).flatMap((group) => group.links),
-      ]
-      if (
-        links.some(
-          (link) =>
-            link.href === pathname ||
-            link.children?.some((child) => child.href === pathname)
-        )
-      ) {
-        choices[key] = true
-      }
-    }
-    setReaderChoices(choices)
-    setRestoredNavigation(navigation)
-  }, [destination.id, navigation, pathname])
+  const [restoredPath, setRestoredPath] = useState(null)
+  // Session storage is unavailable to the static render, so the first client
+  // render matches it and the reader's choices are restored straight after.
+  // Restoring again on each page keeps that page's own section open.
+  const isHydrated = useSyncExternalStore(
+    subscribeToNothing,
+    () => true,
+    () => false
+  )
+  if (isHydrated && restoredPath !== pathname) {
+    setRestoredPath(pathname)
+    setReaderChoices(restoreReaderChoices(navigation, destination, pathname))
+  }
   function onExpandedChange(key, isExpanded) {
     setReaderChoices((current) => ({ ...current, [key]: isExpanded }))
     try {
@@ -270,7 +288,7 @@ export function Layout({ children, title, tableOfContents }) {
         destination={destination}
         pathname={pathname}
         readerChoices={readerChoices}
-        restoredNavigation={restoredNavigation}
+        restoredPath={restoredPath}
         onExpandedChange={onExpandedChange}
       />
       {isHomePage && <Hero />}
@@ -287,7 +305,7 @@ export function Layout({ children, title, tableOfContents }) {
                   destination={destination}
                   pathname={pathname}
                   readerChoices={readerChoices}
-                  restoredNavigation={restoredNavigation}
+                  restoredPath={restoredPath}
                   onExpandedChange={onExpandedChange}
                   className="dark:bg-stone-950/40 w-64 rounded-r-[2rem] border-r border-stone-300/80 bg-stone-50/70 pr-8 shadow-[8px_0_24px_-24px_rgba(28,25,23,0.3)] dark:border-stone-800 dark:shadow-none xl:w-72 xl:pr-16"
                 />

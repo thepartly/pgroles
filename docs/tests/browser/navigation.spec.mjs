@@ -267,3 +267,26 @@ test('documentation identifies its source build and minimum review export versio
   await expect(page.getByLabel('Documentation build').getByRole('link')).toHaveAttribute('href', /\/commit\/[0-9a-f]{40}$/)
   await expect(page.locator('article')).toContainText('Requires pgroles v0.13.0 or later')
 })
+
+test('a chosen theme survives reload and follows into other open tabs', async ({ page, context }) => {
+  await page.goto('docs/quick-start/')
+  const other = await context.newPage()
+  await other.goto('docs/quick-start/')
+  const chooseTheme = async (tab, name) => {
+    await tab.getByRole('button', { name: 'Theme', exact: true }).click()
+    await tab.getByRole('menuitemradio', { name, exact: true }).click()
+  }
+  const expectTheme = async (tab, name) => {
+    await expect(tab.locator('html')).toHaveAttribute('data-theme', name.toLowerCase())
+    await tab.getByRole('button', { name: 'Theme', exact: true }).click()
+    await expect(tab.getByRole('menuitemradio', { name, exact: true })).toHaveAttribute('aria-checked', 'true')
+    await tab.keyboard.press('Escape')
+    await expect(tab.getByRole('menu')).toBeHidden()
+  }
+
+  await chooseTheme(page, 'Dark')
+  await expectTheme(page, 'Dark')
+  await expectTheme(other, 'Dark')
+  await page.reload()
+  await expectTheme(page, 'Dark')
+})
