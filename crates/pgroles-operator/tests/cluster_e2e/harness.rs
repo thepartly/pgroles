@@ -76,7 +76,18 @@ where
 
 /// The cluster's PostgreSQL, reached through a port-forward to `postgres-0`
 /// that this process owns, so no `kubectl` subprocess is involved.
+///
+/// `PGROLES_E2E_DATABASE_URL` replaces the port-forward with a direct
+/// connection, for running the scenarios against an operator and a PostgreSQL
+/// that are not in the cluster (an API server with no nodes, for example).
 async fn connect_postgres(client: Client) -> PgPool {
+    if let Ok(url) = std::env::var("PGROLES_E2E_DATABASE_URL") {
+        return PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("PostgreSQL at PGROLES_E2E_DATABASE_URL");
+    }
     let pods: Api<Pod> = Api::namespaced(client, NAMESPACE);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

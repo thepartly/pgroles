@@ -8,10 +8,19 @@
           "description": "Whether activation requires a recorded approval decision.",
           "properties": {
             "mode": {
-              "description": "Automatic activates without a human decision; Required waits for approval.",
+              "description": "Automatic activates without a human decision; Required waits for approval.\nApplies to requesters recorded as entitled, and to requests on which no\nadmission layer recorded an entitlement.",
               "enum": [
                 "Automatic",
                 "Required"
+              ],
+              "type": "string"
+            },
+            "unentitledRequesters": {
+              "default": "Reject",
+              "description": "How requests from requesters recorded as lacking the logical `use` verb\nare handled. Reject ends them as Rejected. RequireApproval holds them for\na decision by a holder of the `approve-unentitled` verb, whatever `mode`\nsays; it also discloses this policy's existence, bundle, and limits to\nanyone who can create requests in the namespace.",
+              "enum": [
+                "Reject",
+                "RequireApproval"
               ],
               "type": "string"
             }
@@ -139,6 +148,17 @@
           "description": "Controller observations about acceptance and readiness.",
           "items": {
             "properties": {
+              "approvalRequirement": {
+                "description": "Approval requirement to which an Approved decision attests. Required\nwhen the request's approvalRequirement is Escalated.",
+                "enum": [
+                  "NotRequired",
+                  "Standard",
+                  "Escalated",
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              },
               "bundleHash": {
                 "description": "Digest of the membership bundle to which this decision applies.",
                 "maxLength": 71,

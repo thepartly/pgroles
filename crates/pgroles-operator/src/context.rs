@@ -18,6 +18,7 @@ use crate::crd::{ConnectionAuth, ConnectionSpec, GcpWorkloadIdentityAuth, Secret
 use crate::observability::OperatorObservability;
 use crate::plan::PlanRetention;
 use crate::request_index::RequestIndex;
+use crate::request_retention::EntitlementDenialRetention;
 use pgroles_inspect::auth::{AccessToken, truncate_for_error};
 use pgroles_inspect::azure_auth::{AzureTokenSource, WorkloadIdentityConfig};
 
@@ -452,6 +453,9 @@ pub struct OperatorContext {
     /// Terminal-plan retention bounds, shared by every policy reconcile.
     pub plan_retention: PlanRetention,
 
+    /// Bounds on retained entitlement denials of ephemeral access requests.
+    pub entitlement_denial_retention: EntitlementDenialRetention,
+
     /// Fetches short-lived provider-backed database passwords.
     token_provider: Arc<dyn ConnectionTokenProvider>,
 }
@@ -474,6 +478,7 @@ impl OperatorContext {
             request_index,
             watch_namespace,
             plan_retention: PlanRetention::default(),
+            entitlement_denial_retention: EntitlementDenialRetention::default(),
             database_locks: Arc::new(Mutex::new(HashMap::new())),
             token_provider: Arc::new(DefaultConnectionTokenProvider::default()),
         }
@@ -484,6 +489,17 @@ impl OperatorContext {
     /// [`PlanRetention::from_env`].
     pub fn with_plan_retention(mut self, plan_retention: PlanRetention) -> Self {
         self.plan_retention = plan_retention;
+        self
+    }
+
+    /// Replace the default entitlement-denial retention bounds, typically
+    /// with the values [`EntitlementDenialRetention::from_env`] resolved at
+    /// startup.
+    pub fn with_entitlement_denial_retention(
+        mut self,
+        retention: EntitlementDenialRetention,
+    ) -> Self {
+        self.entitlement_denial_retention = retention;
         self
     }
 
