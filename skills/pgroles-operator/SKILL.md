@@ -329,9 +329,9 @@ broker model. Kubernetes RBAC cannot isolate approval writes on a CRD's
 `k8s/security/` are the CI-tested reference implementation, not an operator
 runtime dependency. Any alternative must authenticate requester and decision
 identities, define who may select each PostgreSQL subject, authorize the logical
-`use`, `approve`, and `manage` actions, bind the exact resolved bundle hash and
-duration, restrict cross-request deletion, reject client-owned finalizers, and
-protect controller-owned lifecycle state. The reference `use` check delegates
+`use`, `approve`, `approve-unentitled`, and `manage` actions, bind the exact
+resolved bundle hash and duration, restrict cross-request deletion, reject
+client-owned finalizers, and protect controller-owned lifecycle state. The reference `use` check delegates
 selection of any concrete subject; add an identity mapping where that is too
 broad. Verify `status.observedGeneration`, request phase, expiry, request-owned
 scoped plan, and database membership rather than treating creation or approval
@@ -341,6 +341,19 @@ Every request supplies `spec.requestedBy`. The supplied Kyverno reference policy
 replaces it from authenticated admission `userInfo` and records the identity
 which approves or denies in write-once `status.decidedBy`. Without that
 admission boundary both fields are broker assertions, not independent proof.
+A requester without `use` still gets a request object: admission records
+`spec.entitlement: Unentitled` and the controller decides. Under the default
+`approval.unentitledRequesters: Reject` the request ends in phase `Denied` with
+reason `RequesterNotEntitled` and no resolved bundle; that is the expected
+answer, not a fault. With `RequireApproval` it waits in `PendingApproval` with
+`status.approvalRequirement: Escalated`, and only a holder of
+`approve-unentitled` other than the requester can approve it, with
+`approvalRequirement: Escalated` on the `Approved` condition. Never set
+`spec.entitlement` by hand, and do not grant `use` merely to make a denial go
+away. The controller keeps the newest entitlement denials only
+(`EPHEMERAL_REQUEST_RETENTION_UNENTITLED`, default 5 per requester); label a
+request `pgroles.io/keep=true` to retain it.
+
 Apply a namespace `ResourceQuota` for
 `count/ephemeralaccessrequests.pgroles.io` and
 `count/ephemeralaccesspolicies.pgroles.io`; the repository ships

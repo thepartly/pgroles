@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A requester without the `use` verb now gets a request with an outcome instead of a refused `create`.** The reference admission policy records whether the creator holds `use` on the access policy in the new `spec.entitlement` (`Entitled` or `Unentitled`) and admits the request; the controller decides what happens. `EphemeralAccessPolicy.spec.approval.unentitledRequesters` chooses: `Reject` (the default) ends the request in phase `Denied` with `Denied=True`, reason `RequesterNotEntitled`, without resolving anything, and `RequireApproval` resolves it and waits in `PendingApproval` for an approver who holds the new `approve-unentitled` verb and is not the requester. `status.approvalRequirement` (`NotRequired`, `Standard`, `Escalated`) records which decision a request needs, and an approval of an escalated request must attest it. A request naming a policy that does not exist is denied identically, so the response does not reveal which policies exist. (#289)
+
+  New CRD rules back this on the API server itself: a resolved unentitled request is always `Escalated`, nothing that needs approval reaches `Applying` or `Active` without `Approved=True`, a requester cannot approve their own escalated request, and a decision is refused once the request is no longer `Pending`, `PendingApproval`, `Applying`, or `Active`.
+
+- The controller keeps only its newest entitlement denials: 5 per requester and 200 per namespace by default, set with `EPHEMERAL_REQUEST_RETENTION_UNENTITLED` and `EPHEMERAL_REQUEST_RETENTION_UNENTITLED_CEILING`. Label a request `pgroles.io/keep=true` to exempt it. `pgroles.ephemeral_access.retention_deletions` counts deletions. No other request is deleted by the controller.
+
+- The reference Kyverno profile gains a `ValidatingPolicy` admitting at most three open requests per unentitled requester in a namespace, a rule reserving the `pgroles.io/keep` label for holders of `manage`, and a `pgroles-ephemeral-access-escalation-approver` ClusterRole. `scripts/check-kyverno-operator-exemption.sh` now also checks the ephemeral policy.
+
+### Changed
+
+- **Behaviour change under the reference admission policy:** creating a request without `use` succeeds, where it used to be refused. Anyone who can `create` requests in a namespace can therefore store one and read its status; with the default `Reject` it is denied by the controller and grants nothing. To keep refusing at admission, add the `ValidatingAdmissionPolicy` shown in the ephemeral access guide.
+- A holder of `manage` may now record `Denied=True` on a request without holding `approve`; the operator uses this for entitlement denials, and `status.decidedBy` is still stamped with the authenticated writer. Nothing waives the check for `Approved`. A `Denied` condition no longer needs a bundle attestation, so a request can be denied before it resolves.
+- A status write that moves a request needing approval to `Applying` or `Active` without `Approved=True`, or that records a decision on a request already in a terminal phase, is now refused by the API server. Earlier releases accepted the write and the controller cancelled the request.
+
+  **Upgrade order:** apply the CRDs, then the operator, then the admission policies. The updated admission policy writes `spec.entitlement`, which an older CRD prunes, and an older operator would treat an unentitled request as entitled. **Rolling back:** restore the previous admission policy first, and delete any request with `spec.entitlement: Unentitled` or `status.approvalRequirement: Escalated` before downgrading the operator or the CRDs.
+
 ### Security
 
 - **A pre-existing Secret can no longer choose a generated password.** The operator used any Secret at a role's generated name, so anyone able to create Secrets in the policy's namespace could set the password of a `password.generate` role before the operator created it. The operator now records the UID of each generated Secret, in `status.generated_secret_uids` and the `pgroles.io/generated-secret-uids` annotation, before the password reaches PostgreSQL, and uses an existing Secret only when it is the recorded one. A commitment to the password, recorded just before the Secret is created, keeps a Secret left by a crash before its UID was recorded usable. Generated Secrets are now immutable and hold the password the approved plan was computed from. `password.secretRef` is unchanged.
