@@ -2491,8 +2491,10 @@ mod tests {
                         length: None,
                         secret_name: None,
                         secret_key: None,
+                        adopt_existing_secret: None,
                     },
                 }),
+                pending_pin: None,
             },
         )]);
         let changes = vec![pgroles_core::diff::Change::CreateRole {
@@ -2540,6 +2542,8 @@ mod tests {
         for writer in [
             "ensure_generated_secret",
             "materialize_pending_generated_secrets",
+            "pin_generated_secret_uid",
+            "pin_trusted_generated_secrets",
             "execute_changes_in_transaction",
             "execute_plan",
         ] {

@@ -4,7 +4,7 @@ use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::Secret;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 use kube::ResourceExt;
-use kube::api::{Api, ObjectMeta, PostParams};
+use kube::api::{Api, ObjectMeta, Patch, PatchParams, PostParams};
 use rand::RngExt;
 use std::collections::BTreeMap;
 
@@ -26,11 +26,18 @@ pub const MAX_SECRET_NAME_LENGTH: usize = crate::k8s_names::MAX_RESOURCE_NAME_LE
 /// Fixed key used to store the SCRAM verifier in generated Secrets.
 pub const GENERATED_VERIFIER_KEY: &str = "verifier";
 
-const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
-const MANAGED_BY_VALUE: &str = "pgroles-operator";
-const POLICY_LABEL: &str = "pgroles.io/policy";
-const ROLE_LABEL: &str = "pgroles.io/role";
-const POLICY_UID_ANNOTATION: &str = "pgroles.io/policy-uid";
+/// Policy annotation holding the UIDs of the generated Secrets the policy
+/// trusts, as a JSON object keyed by role name.
+///
+/// The operator keeps the same map in `status.generated_secret_uids` and
+/// trusts a Secret pinned in either copy. The annotation survives an API
+/// server whose installed CRD predates the status field and prunes it; the
+/// status survives a `kubectl replace` of the policy, which drops annotations
+/// the manifest does not name.
+pub const GENERATED_SECRET_UIDS_ANNOTATION: &str = "pgroles.io/generated-secret-uids";
+
+/// Extra attempts at pinning a just-created Secret before giving up.
+const PIN_RETRIES: u32 = 3;
 
 /// Character set for generated passwords: alphanumeric + common symbols.
 const CHARSET: &[u8] =
@@ -95,136 +102,96 @@ pub fn missing_generated_secret_source_version(secret_name: &str, secret_key: &s
 pub struct GeneratedPasswordSecret {
     pub password: String,
     pub source_version: String,
+    /// Server-assigned UID of the Secret the password came from.
+    pub uid: String,
+    /// The Secret is trusted but its UID is not yet recorded in both pin
+    /// stores. The apply path records it so later reconciles keep trusting the
+    /// Secret after the reason it was first trusted (an adoption opt-in, or a
+    /// pre-pin status record) goes away.
+    pub needs_pin: bool,
 }
 
-struct GeneratedSecretIdentity {
-    policy_name: String,
-    policy_uid: String,
-    role_name: String,
+/// What the PostgresPolicy says about which generated Secret it trusts.
+///
+/// Every anchor is read from the policy, never from the Secret: whoever can
+/// create a Secret controls everything on it except its server-assigned UID
+/// and resourceVersion, so labels, annotations and ownerReferences on the
+/// Secret prove nothing. Writing to the policy, on the other hand, already
+/// lets a caller choose the role's password through `secretRef`.
+#[derive(Debug, Default)]
+struct TrustAnchors {
+    status_uid: Option<String>,
+    annotation_uid: Option<String>,
+    recorded_source_version: Option<String>,
+    adopt_existing: bool,
 }
 
-impl GeneratedSecretIdentity {
-    fn from_policy(
-        policy: &PostgresPolicy,
-        role_name: &str,
-        secret_name: &str,
-    ) -> Result<Self, PasswordError> {
-        let policy_uid = policy
-            .metadata
-            .uid
-            .clone()
-            .filter(|uid| !uid.is_empty())
-            .ok_or_else(|| PasswordError::MissingPolicyUid {
-                secret: secret_name.to_string(),
-                policy: policy.name_any(),
-            })?;
-        Ok(Self {
-            policy_name: policy.name_any(),
-            policy_uid,
-            role_name: role_name.to_string(),
-        })
-    }
-
-    fn owner_reference(&self) -> OwnerReference {
-        OwnerReference {
-            api_version: <PostgresPolicy as kube::Resource>::api_version(&()).to_string(),
-            kind: <PostgresPolicy as kube::Resource>::kind(&()).to_string(),
-            name: self.policy_name.clone(),
-            uid: self.policy_uid.clone(),
-            controller: Some(true),
-            block_owner_deletion: Some(true),
+impl TrustAnchors {
+    fn from_policy(policy: &PostgresPolicy, role_name: &str, spec: &GeneratePasswordSpec) -> Self {
+        let status = policy.status.as_ref();
+        Self {
+            status_uid: status
+                .and_then(|status| status.generated_secret_uids.get(role_name))
+                .cloned(),
+            annotation_uid: annotation_pins(policy).remove(role_name),
+            recorded_source_version: status
+                .and_then(|status| status.applied_password_source_versions.get(role_name))
+                .cloned(),
+            adopt_existing: spec.adopt_existing_secret.unwrap_or(false),
         }
     }
-
-    fn labels(&self) -> BTreeMap<String, String> {
-        BTreeMap::from([
-            (MANAGED_BY_LABEL.to_string(), MANAGED_BY_VALUE.to_string()),
-            (POLICY_LABEL.to_string(), self.policy_name.clone()),
-            (ROLE_LABEL.to_string(), self.role_name.clone()),
-        ])
-    }
 }
 
-fn has_expected_controller_owner(secret: &Secret, identity: &GeneratedSecretIdentity) -> bool {
-    let expected = identity.owner_reference();
-    let mut controllers = secret
+/// Parse the UID pins kept in [`GENERATED_SECRET_UIDS_ANNOTATION`].
+///
+/// A value that does not parse pins nothing, so a hand-mangled annotation
+/// fails closed rather than trusting anything.
+fn annotation_pins(policy: &PostgresPolicy) -> BTreeMap<String, String> {
+    policy
         .metadata
-        .owner_references
-        .as_deref()
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get(GENERATED_SECRET_UIDS_ANNOTATION))
+        .and_then(|raw| serde_json::from_str(raw).ok())
         .unwrap_or_default()
-        .iter()
-        .filter(|owner| owner.controller == Some(true));
-    matches!(
-        (controllers.next(), controllers.next()),
-        (Some(owner), None) if owner == &expected
-    )
 }
 
-fn has_expected_identity_labels(secret: &Secret, identity: &GeneratedSecretIdentity) -> bool {
-    let labels = secret.metadata.labels.as_ref();
-    labels
-        .and_then(|labels| labels.get(MANAGED_BY_LABEL))
-        .map(String::as_str)
-        == Some(MANAGED_BY_VALUE)
-        && labels
-            .and_then(|labels| labels.get(POLICY_LABEL))
-            .map(String::as_str)
-            == Some(identity.policy_name.as_str())
-        && labels
-            .and_then(|labels| labels.get(ROLE_LABEL))
-            .map(String::as_str)
-            == Some(identity.role_name.as_str())
-}
-
-fn validate_generated_secret_identity(
-    secret: &Secret,
-    secret_name: &str,
-    identity: &GeneratedSecretIdentity,
-    recorded_source_version: Option<&str>,
+/// Decide whether an existing Secret may supply the role's password.
+///
+/// Returns `None` when it may not, otherwise whether its UID still has to be
+/// pinned. A Secret is trusted when its UID is pinned in either store, when
+/// the policy status records that this exact Secret version was applied
+/// before pinning existed, or when the role opts in to adopting it.
+fn decide_secret_trust(
+    secret_uid: Option<&str>,
     source_version: &str,
-) -> Result<(), PasswordError> {
-    let ownership_matches = has_expected_controller_owner(secret, identity)
-        && has_expected_identity_labels(secret, identity);
-    let hardened_identity = secret.immutable == Some(true)
-        && secret
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|annotations| annotations.get(POLICY_UID_ANNOTATION))
-            .map(String::as_str)
-            == Some(identity.policy_uid.as_str());
-    // Secrets created before identity hardening remain usable only when the
-    // policy status pins this exact resourceVersion. A same-name Secret placed
-    // before first reconciliation, or changed after a successful apply, cannot
-    // satisfy that condition.
-    let recorded_legacy_version = recorded_source_version == Some(source_version);
-
-    if ownership_matches && (hardened_identity || recorded_legacy_version) {
-        Ok(())
-    } else {
-        Err(PasswordError::UntrustedGeneratedSecret {
-            secret: secret_name.to_string(),
-            policy: identity.policy_name.clone(),
-            role: identity.role_name.clone(),
-        })
+    anchors: &TrustAnchors,
+) -> Option<bool> {
+    let uid = secret_uid.filter(|uid| !uid.is_empty())?;
+    let in_status = anchors.status_uid.as_deref() == Some(uid);
+    let in_annotation = anchors.annotation_uid.as_deref() == Some(uid);
+    if in_status && in_annotation {
+        return Some(false);
     }
+    let recorded = anchors.recorded_source_version.as_deref() == Some(source_version);
+    (in_status || in_annotation || recorded || anchors.adopt_existing).then_some(true)
 }
 
 fn generated_password_from_existing_secret(
     secret: &Secret,
     secret_name: &str,
     secret_key: &str,
-    identity: &GeneratedSecretIdentity,
-    recorded_source_version: Option<&str>,
+    policy_name: &str,
+    role_name: &str,
+    anchors: &TrustAnchors,
 ) -> Result<GeneratedPasswordSecret, PasswordError> {
     let source_version = secret_source_version(secret, secret_name, secret_key);
-    validate_generated_secret_identity(
-        secret,
-        secret_name,
-        identity,
-        recorded_source_version,
-        &source_version,
-    )?;
+    let needs_pin = decide_secret_trust(secret.metadata.uid.as_deref(), &source_version, anchors)
+        .ok_or_else(|| PasswordError::UntrustedGeneratedSecret {
+        secret: secret_name.to_string(),
+        policy: policy_name.to_string(),
+        role: role_name.to_string(),
+    })?;
 
     let data = secret
         .data
@@ -254,33 +221,71 @@ fn generated_password_from_existing_secret(
     Ok(GeneratedPasswordSecret {
         password,
         source_version,
+        uid: secret.metadata.uid.clone().unwrap_or_default(),
+        needs_pin,
     })
 }
 
-async fn get_generated_secret_opt(
-    secrets_api: &Api<Secret>,
-    secret_name: &str,
-    secret_key: &str,
-    identity: &GeneratedSecretIdentity,
-    recorded_source_version: Option<&str>,
-) -> Result<Option<GeneratedPasswordSecret>, PasswordError> {
-    match secrets_api.get_opt(secret_name).await {
-        Ok(Some(existing)) => generated_password_from_existing_secret(
-            &existing,
-            secret_name,
-            secret_key,
-            identity,
-            recorded_source_version,
-        )
-        .map(Some),
-        Ok(None) => Ok(None),
-        Err(err) => Err(PasswordError::KubeApi {
-            secret: secret_name.to_string(),
-            source: Box::new(err),
-        }),
+fn kube_error(secret_name: &str, err: kube::Error) -> PasswordError {
+    PasswordError::KubeApi {
+        secret: secret_name.to_string(),
+        source: Box::new(err),
     }
 }
 
+/// Read an existing generated Secret, if any, and authenticate it against
+/// `policy`.
+///
+/// `policy` may be a slightly stale cached copy. A pin written by the previous
+/// reconcile may not have reached it yet, so a rejection is re-checked once
+/// against the policy as the API server holds it now.
+async fn read_trusted_generated_secret(
+    client: &kube::Client,
+    namespace: &str,
+    policy: &PostgresPolicy,
+    role_name: &str,
+    spec: &GeneratePasswordSpec,
+) -> Result<Option<GeneratedPasswordSecret>, PasswordError> {
+    let secrets_api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let policy_name = policy.name_any();
+    let secret_name = generated_secret_name(&policy_name, role_name, spec);
+    let secret_key = generated_secret_key(spec);
+
+    let Some(existing) = secrets_api
+        .get_opt(&secret_name)
+        .await
+        .map_err(|err| kube_error(&secret_name, err))?
+    else {
+        return Ok(None);
+    };
+
+    let read = |anchors: &TrustAnchors| {
+        generated_password_from_existing_secret(
+            &existing,
+            &secret_name,
+            &secret_key,
+            &policy_name,
+            role_name,
+            anchors,
+        )
+    };
+    match read(&TrustAnchors::from_policy(policy, role_name, spec)) {
+        Err(PasswordError::UntrustedGeneratedSecret { .. }) => {
+            let policies: Api<PostgresPolicy> = Api::namespaced(client.clone(), namespace);
+            let latest = policies
+                .get(&policy_name)
+                .await
+                .map_err(|err| kube_error(&secret_name, err))?;
+            read(&TrustAnchors::from_policy(&latest, role_name, spec)).map(Some)
+        }
+        other => other.map(Some),
+    }
+}
+
+/// Read the generated Secret for a role without writing anything.
+///
+/// Returns `None` when no Secret exists. An existing Secret that the policy
+/// does not trust is an error: its contents must never reach PostgreSQL.
 pub async fn get_generated_secret(
     client: kube::Client,
     namespace: &str,
@@ -288,31 +293,72 @@ pub async fn get_generated_secret(
     role_name: &str,
     spec: &GeneratePasswordSpec,
 ) -> Result<Option<GeneratedPasswordSecret>, PasswordError> {
-    let secrets_api: Api<Secret> = Api::namespaced(client, namespace);
-    let secret_name = generated_secret_name(&policy.name_any(), role_name, spec);
-    let secret_key = generated_secret_key(spec);
-    let identity = GeneratedSecretIdentity::from_policy(policy, role_name, &secret_name)?;
-    let recorded_source_version = policy
-        .status
-        .as_ref()
-        .and_then(|status| status.applied_password_source_versions.get(role_name))
-        .map(String::as_str);
-    get_generated_secret_opt(
-        &secrets_api,
-        &secret_name,
-        &secret_key,
-        &identity,
-        recorded_source_version,
-    )
-    .await
+    read_trusted_generated_secret(&client, namespace, policy, role_name, spec).await
 }
 
-/// Ensure a Kubernetes Secret exists for a generated password.
+/// Record `uid` as the generated Secret this policy trusts for `role_name`.
 ///
-/// If an authenticated Secret already exists, returns the existing password.
-/// If the Secret does not exist, generates a new password, creates the Secret
-/// with `ownerReferences` back to the `PostgresPolicy` CR, and returns the
-/// new password.
+/// Written to both the policy annotation and `status.generated_secret_uids`;
+/// see [`GENERATED_SECRET_UIDS_ANNOTATION`] for why there are two copies.
+/// Each write is skipped when the pin is already there.
+pub async fn pin_generated_secret_uid(
+    client: &kube::Client,
+    namespace: &str,
+    policy_name: &str,
+    role_name: &str,
+    secret_name: &str,
+    uid: &str,
+) -> Result<(), PasswordError> {
+    let policies: Api<PostgresPolicy> = Api::namespaced(client.clone(), namespace);
+    let latest = policies
+        .get(policy_name)
+        .await
+        .map_err(|err| kube_error(secret_name, err))?;
+
+    let mut pins = annotation_pins(&latest);
+    if pins.get(role_name).map(String::as_str) != Some(uid) {
+        pins.insert(role_name.to_string(), uid.to_string());
+        let encoded = serde_json::to_string(&pins).expect("a string map always serializes");
+        let patch = serde_json::json!({
+            "metadata": { "annotations": { GENERATED_SECRET_UIDS_ANNOTATION: encoded } }
+        });
+        policies
+            .patch(policy_name, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .map_err(|err| kube_error(secret_name, err))?;
+    }
+
+    let status_uid = latest
+        .status
+        .as_ref()
+        .and_then(|status| status.generated_secret_uids.get(role_name))
+        .map(String::as_str);
+    if status_uid != Some(uid) {
+        let patch = serde_json::json!({
+            "status": { "generated_secret_uids": { role_name: uid } }
+        });
+        policies
+            .patch_status(policy_name, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .map_err(|err| kube_error(secret_name, err))?;
+    }
+
+    tracing::info!(
+        secret = %secret_name,
+        role = %role_name,
+        "pinned generated password Secret UID"
+    );
+    Ok(())
+}
+
+/// Ensure a Kubernetes Secret exists for a generated password, immediately
+/// before the plan that uses it executes.
+///
+/// An existing Secret is used only if the policy trusts it (see
+/// [`get_generated_secret`]); a trusted but unpinned one is pinned here.
+/// Otherwise the Secret is created holding `planned_password`, the cleartext
+/// the plan's verifier was computed from, with `ownerReferences` back to the
+/// `PostgresPolicy`, and its UID is pinned before any SQL runs.
 ///
 /// The generated Secret includes both the cleartext password (for application
 /// consumption) and the SCRAM-SHA-256 verifier, and its data is immutable.
@@ -322,107 +368,160 @@ pub async fn ensure_generated_secret(
     policy: &PostgresPolicy,
     role_name: &str,
     spec: &GeneratePasswordSpec,
+    planned_password: &str,
 ) -> Result<GeneratedPasswordSecret, PasswordError> {
     let secrets_api: Api<Secret> = Api::namespaced(client.clone(), namespace);
-    let secret_name = generated_secret_name(&policy.name_any(), role_name, spec);
+    let policy_name = policy.name_any();
+    let secret_name = generated_secret_name(&policy_name, role_name, spec);
     let secret_key = generated_secret_key(spec);
-    let identity = GeneratedSecretIdentity::from_policy(policy, role_name, &secret_name)?;
-    let recorded_source_version = policy
-        .status
-        .as_ref()
-        .and_then(|status| status.applied_password_source_versions.get(role_name))
-        .map(String::as_str);
 
-    // Try to read the existing Secret first.
-    match get_generated_secret_opt(
-        &secrets_api,
-        &secret_name,
-        &secret_key,
-        &identity,
-        recorded_source_version,
-    )
-    .await
+    if let Some(mut existing) =
+        read_trusted_generated_secret(&client, namespace, policy, role_name, spec).await?
     {
-        Ok(Some(existing)) => {
-            tracing::debug!(
-                secret = %secret_name,
-                role = %role_name,
-                "using existing generated password Secret"
-            );
-            Ok(existing)
+        tracing::debug!(
+            secret = %secret_name,
+            role = %role_name,
+            "using existing generated password Secret"
+        );
+        if existing.needs_pin {
+            pin_generated_secret_uid(
+                &client,
+                namespace,
+                &policy_name,
+                role_name,
+                &secret_name,
+                &existing.uid,
+            )
+            .await?;
+            existing.needs_pin = false;
         }
-        Ok(None) => {
-            // Secret doesn't exist — generate and create.
-            let length = spec.length.unwrap_or(DEFAULT_PASSWORD_LENGTH);
-            let password = generate_password(length);
-            let verifier = pgroles_core::scram::compute_verifier(
-                &password,
-                pgroles_core::scram::DEFAULT_ITERATIONS,
+        return Ok(existing);
+    }
+
+    let policy_uid = policy
+        .metadata
+        .uid
+        .clone()
+        .filter(|uid| !uid.is_empty())
+        .ok_or_else(|| PasswordError::MissingPolicyUid {
+            secret: secret_name.clone(),
+            policy: policy_name.clone(),
+        })?;
+    let verifier = pgroles_core::scram::compute_verifier(
+        planned_password,
+        pgroles_core::scram::DEFAULT_ITERATIONS,
+    );
+
+    let owner_ref = OwnerReference {
+        api_version: <PostgresPolicy as kube::Resource>::api_version(&()).to_string(),
+        kind: <PostgresPolicy as kube::Resource>::kind(&()).to_string(),
+        name: policy_name.clone(),
+        uid: policy_uid,
+        controller: Some(true),
+        block_owner_deletion: Some(true),
+    };
+
+    let labels = BTreeMap::from([
+        (
+            "app.kubernetes.io/managed-by".to_string(),
+            "pgroles-operator".to_string(),
+        ),
+        ("pgroles.io/policy".to_string(), policy_name.clone()),
+        ("pgroles.io/role".to_string(), role_name.to_string()),
+    ]);
+    let annotations =
+        BTreeMap::from([("pgroles.io/generated-at".to_string(), chrono_now_rfc3339())]);
+    let data = BTreeMap::from([
+        (
+            secret_key.clone(),
+            ByteString(planned_password.as_bytes().to_vec()),
+        ),
+        (
+            GENERATED_VERIFIER_KEY.to_string(),
+            ByteString(verifier.as_bytes().to_vec()),
+        ),
+    ]);
+
+    let secret = Secret {
+        metadata: ObjectMeta {
+            name: Some(secret_name.clone()),
+            namespace: Some(namespace.to_string()),
+            owner_references: Some(vec![owner_ref]),
+            labels: Some(labels),
+            annotations: Some(annotations),
+            ..Default::default()
+        },
+        data: Some(data),
+        immutable: Some(true),
+        ..Default::default()
+    };
+
+    let created = match secrets_api.create(&PostParams::default(), &secret).await {
+        Ok(created) => created,
+        Err(kube::Error::Api(ref api_err)) if api_err.code == 409 => {
+            // Never consume the contents of a Secret that won a create race:
+            // fail this apply before SQL. The retry trusts the winner only if
+            // it was pinned, which an operator replica that created it did.
+            tracing::warn!(
+                secret = %secret_name,
+                "generated Secret creation conflict; retrying before SQL"
             );
+            return Err(PasswordError::CreateConflict {
+                secret: secret_name,
+            });
+        }
+        Err(err) => return Err(kube_error(&secret_name, err)),
+    };
+    tracing::info!(
+        secret = %secret_name,
+        role = %role_name,
+        "created generated password Secret"
+    );
 
-            let owner_ref = identity.owner_reference();
-            let labels = identity.labels();
-
-            let mut annotations = BTreeMap::new();
-            annotations.insert("pgroles.io/generated-at".to_string(), chrono_now_rfc3339());
-            annotations.insert(
-                POLICY_UID_ANNOTATION.to_string(),
-                identity.policy_uid.clone(),
-            );
-
-            let mut data = BTreeMap::new();
-            data.insert(secret_key.clone(), ByteString(password.as_bytes().to_vec()));
-            data.insert(
-                GENERATED_VERIFIER_KEY.to_string(),
-                ByteString(verifier.as_bytes().to_vec()),
-            );
-
-            let secret = Secret {
-                metadata: ObjectMeta {
-                    name: Some(secret_name.clone()),
-                    namespace: Some(namespace.to_string()),
-                    owner_references: Some(vec![owner_ref]),
-                    labels: Some(labels),
-                    annotations: Some(annotations),
-                    ..Default::default()
-                },
-                data: Some(data),
-                immutable: Some(true),
-                ..Default::default()
-            };
-
-            match secrets_api.create(&PostParams::default(), &secret).await {
-                Ok(created) => {
-                    tracing::info!(
-                        secret = %secret_name,
-                        role = %role_name,
-                        "created generated password Secret"
-                    );
-                    Ok(GeneratedPasswordSecret {
-                        password,
-                        source_version: secret_source_version(&created, &secret_name, &secret_key),
-                    })
-                }
-                Err(kube::Error::Api(ref api_err)) if api_err.code == 409 => {
-                    // Do not consume security-sensitive contents from the
-                    // winner of a create race. A legitimate operator replica's
-                    // Secret will pass provenance checks on the retry.
-                    tracing::warn!(
-                        secret = %secret_name,
-                        "generated Secret creation conflict; retrying before SQL"
-                    );
-                    Err(PasswordError::CreateConflict {
-                        secret: secret_name,
-                    })
-                }
-                Err(err) => Err(PasswordError::KubeApi {
-                    secret: secret_name,
-                    source: Box::new(err),
-                }),
+    // An unpinned Secret is refused on every later reconcile and has to be
+    // deleted by hand, so a transient API error here is worth a few retries.
+    let uid = created.metadata.uid.clone().unwrap_or_default();
+    let mut attempt = 0;
+    loop {
+        match pin_generated_secret_uid(
+            &client,
+            namespace,
+            &policy_name,
+            role_name,
+            &secret_name,
+            &uid,
+        )
+        .await
+        {
+            Ok(()) => break,
+            Err(err) if attempt < PIN_RETRIES && err.is_transient() => {
+                attempt += 1;
+                tracing::warn!(
+                    secret = %secret_name,
+                    attempt,
+                    error = %err,
+                    "pinning generated Secret UID failed; retrying"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(250 * u64::from(attempt)))
+                    .await;
+            }
+            Err(err) => {
+                tracing::error!(
+                    secret = %secret_name,
+                    error = %err,
+                    "could not pin generated Secret UID; delete the Secret to let the operator recreate it"
+                );
+                return Err(err);
             }
         }
-        Err(err) => Err(err),
     }
+
+    Ok(GeneratedPasswordSecret {
+        password: planned_password.to_string(),
+        source_version: secret_source_version(&created, &secret_name, &secret_key),
+        uid: created.metadata.uid.clone().unwrap_or_default(),
+        needs_pin: false,
+    })
 }
 
 /// Returns the current time as an RFC 3339 string.
@@ -437,7 +536,9 @@ fn chrono_now_rfc3339() -> String {
 #[derive(Debug, thiserror::Error)]
 pub enum PasswordError {
     #[error(
-        "generated Secret \"{secret}\" cannot be authenticated for PostgresPolicy \"{policy}\" role \"{role}\""
+        "generated Secret \"{secret}\" for role \"{role}\" was not created by PostgresPolicy \"{policy}\"; \
+         delete it to generate a new password, or set password.generate.adoptExistingSecret: true \
+         on the role to use the password it holds"
     )]
     UntrustedGeneratedSecret {
         secret: String,
@@ -498,133 +599,246 @@ impl PasswordError {
 mod tests {
     use super::*;
 
-    fn test_identity(policy_uid: &str) -> GeneratedSecretIdentity {
-        GeneratedSecretIdentity {
-            policy_name: "orders".to_string(),
-            policy_uid: policy_uid.to_string(),
-            role_name: "app".to_string(),
-        }
-    }
+    const SOURCE: &str = "orders-pgr-app:password:17";
 
-    fn generated_secret(identity: &GeneratedSecretIdentity, resource_version: &str) -> Secret {
+    fn existing_secret(uid: &str) -> Secret {
         Secret {
             metadata: ObjectMeta {
                 name: Some("orders-pgr-app".to_string()),
-                resource_version: Some(resource_version.to_string()),
-                owner_references: Some(vec![identity.owner_reference()]),
-                labels: Some(identity.labels()),
-                annotations: Some(BTreeMap::from([(
-                    POLICY_UID_ANNOTATION.to_string(),
-                    identity.policy_uid.clone(),
-                )])),
+                uid: Some(uid.to_string()),
+                resource_version: Some("17".to_string()),
                 ..Default::default()
             },
             data: Some(BTreeMap::from([(
                 "password".to_string(),
-                ByteString(b"operator-password".to_vec()),
+                ByteString(b"existing-password".to_vec()),
             )])),
-            immutable: Some(true),
+            ..Default::default()
+        }
+    }
+
+    fn read(
+        secret: &Secret,
+        anchors: &TrustAnchors,
+    ) -> Result<GeneratedPasswordSecret, PasswordError> {
+        generated_password_from_existing_secret(
+            secret,
+            "orders-pgr-app",
+            "password",
+            "orders",
+            "app",
+            anchors,
+        )
+    }
+
+    fn pinned(status_uid: Option<&str>, annotation_uid: Option<&str>) -> TrustAnchors {
+        TrustAnchors {
+            status_uid: status_uid.map(str::to_string),
+            annotation_uid: annotation_uid.map(str::to_string),
             ..Default::default()
         }
     }
 
     #[test]
-    fn generated_secret_with_exact_identity_is_accepted() {
-        let identity = test_identity("policy-uid");
-        let secret = generated_secret(&identity, "17");
-
-        let resolved = generated_password_from_existing_secret(
-            &secret,
-            "orders-pgr-app",
-            "password",
-            &identity,
-            None,
+    fn secret_pinned_in_both_stores_is_trusted_without_repinning() {
+        let resolved = read(
+            &existing_secret("uid-1"),
+            &pinned(Some("uid-1"), Some("uid-1")),
         )
-        .expect("operator-created Secret should be trusted");
-
-        assert_eq!(resolved.password, "operator-password");
-        assert_eq!(resolved.source_version, "orders-pgr-app:password:17");
+        .expect("pinned Secret is trusted");
+        assert_eq!(resolved.password, "existing-password");
+        assert_eq!(resolved.source_version, SOURCE);
+        assert_eq!(resolved.uid, "uid-1");
+        assert!(!resolved.needs_pin);
     }
 
     #[test]
-    fn unowned_same_name_generated_secret_is_rejected() {
-        let identity = test_identity("policy-uid");
-        let mut secret = generated_secret(&identity, "17");
-        secret.metadata.owner_references = None;
-
-        let result = generated_password_from_existing_secret(
-            &secret,
-            "orders-pgr-app",
-            "password",
-            &identity,
-            None,
-        );
-
-        assert!(matches!(
-            result,
-            Err(PasswordError::UntrustedGeneratedSecret { .. })
-        ));
+    fn secret_pinned_in_one_store_is_trusted_and_repinned() {
+        // Status alone: an annotation lost to `kubectl replace`.
+        let status_only = read(&existing_secret("uid-1"), &pinned(Some("uid-1"), None))
+            .expect("status pin is enough");
+        assert!(status_only.needs_pin);
+        // Annotation alone: a CRD that predates the status field.
+        let annotation_only = read(&existing_secret("uid-1"), &pinned(None, Some("uid-1")))
+            .expect("annotation pin is enough");
+        assert!(annotation_only.needs_pin);
     }
 
     #[test]
-    fn prior_policy_uid_generated_secret_is_rejected() {
-        let prior_identity = test_identity("prior-policy-uid");
-        let current_identity = test_identity("current-policy-uid");
-        let secret = generated_secret(&prior_identity, "17");
+    fn unpinned_secret_is_rejected_whatever_its_metadata_claims() {
+        // Everything on the Secret except its UID and resourceVersion is
+        // chosen by whoever created it, so a perfect imitation of the
+        // operator's labels, annotations and ownerReference earns nothing.
+        let mut forged = existing_secret("attacker-uid");
+        forged.immutable = Some(true);
+        forged.metadata.labels = Some(BTreeMap::from([(
+            "app.kubernetes.io/managed-by".to_string(),
+            "pgroles-operator".to_string(),
+        )]));
+        forged.metadata.owner_references = Some(vec![OwnerReference {
+            api_version: "pgroles.io/v1alpha1".to_string(),
+            kind: "PostgresPolicy".to_string(),
+            name: "orders".to_string(),
+            uid: "policy-uid".to_string(),
+            controller: Some(true),
+            block_owner_deletion: Some(true),
+        }]);
 
-        let result = generated_password_from_existing_secret(
-            &secret,
-            "orders-pgr-app",
-            "password",
-            &current_identity,
-            None,
-        );
-
-        assert!(matches!(
-            result,
-            Err(PasswordError::UntrustedGeneratedSecret { .. })
-        ));
-    }
-
-    #[test]
-    fn legacy_generated_secret_requires_recorded_resource_version() {
-        let identity = test_identity("policy-uid");
-        let mut secret = generated_secret(&identity, "17");
-        secret.immutable = None;
-        secret.metadata.annotations = None;
-        let source_version = "orders-pgr-app:password:17";
-
-        let accepted = generated_password_from_existing_secret(
-            &secret,
-            "orders-pgr-app",
-            "password",
-            &identity,
-            Some(source_version),
-        );
-        let rejected = generated_password_from_existing_secret(
-            &secret,
-            "orders-pgr-app",
-            "password",
-            &identity,
-            Some("orders-pgr-app:password:16"),
-        );
-
-        assert!(
-            accepted.is_ok(),
-            "status-pinned legacy Secret should remain usable"
-        );
-        assert!(matches!(
-            rejected,
-            Err(PasswordError::UntrustedGeneratedSecret { .. })
-        ));
-    }
-
-    #[test]
-    fn concurrent_creation_is_retryable() {
-        assert!(PasswordError::CreateConflict {
-            secret: "orders-pgr-app".to_string(),
+        for anchors in [
+            TrustAnchors::default(),
+            pinned(Some("uid-1"), Some("uid-1")),
+        ] {
+            assert!(matches!(
+                read(&forged, &anchors),
+                Err(PasswordError::UntrustedGeneratedSecret { .. })
+            ));
         }
-        .is_transient());
+    }
+
+    #[test]
+    fn recorded_source_version_trusts_only_that_exact_secret_version() {
+        let anchors = TrustAnchors {
+            recorded_source_version: Some(SOURCE.to_string()),
+            ..Default::default()
+        };
+        let legacy =
+            read(&existing_secret("uid-1"), &anchors).expect("recorded version is trusted");
+        assert!(
+            legacy.needs_pin,
+            "a pre-pin Secret is pinned on first apply"
+        );
+
+        let mut replaced = existing_secret("uid-2");
+        replaced.metadata.resource_version = Some("18".to_string());
+        assert!(matches!(
+            read(&replaced, &anchors),
+            Err(PasswordError::UntrustedGeneratedSecret { .. })
+        ));
+    }
+
+    #[test]
+    fn adoption_opt_in_trusts_an_unpinned_secret_and_asks_for_a_pin() {
+        let anchors = TrustAnchors {
+            adopt_existing: true,
+            ..Default::default()
+        };
+        let adopted = read(&existing_secret("restored-uid"), &anchors).expect("adopted");
+        assert_eq!(adopted.password, "existing-password");
+        assert!(adopted.needs_pin);
+    }
+
+    #[test]
+    fn secret_without_uid_is_never_trusted() {
+        let mut secret = existing_secret("uid-1");
+        secret.metadata.uid = None;
+        let anchors = TrustAnchors {
+            status_uid: Some(String::new()),
+            annotation_uid: Some(String::new()),
+            recorded_source_version: Some("orders-pgr-app:password:other".to_string()),
+            adopt_existing: false,
+        };
+        assert!(decide_secret_trust(None, SOURCE, &anchors).is_none());
+        assert!(decide_secret_trust(Some(""), SOURCE, &anchors).is_none());
+        assert!(read(&secret, &anchors).is_err());
+    }
+
+    #[test]
+    fn trust_is_checked_before_secret_contents() {
+        let mut secret = existing_secret("attacker-uid");
+        secret.data = None;
+        assert!(matches!(
+            read(&secret, &TrustAnchors::default()),
+            Err(PasswordError::UntrustedGeneratedSecret { .. })
+        ));
+    }
+
+    fn policy_with_annotation(value: &str) -> PostgresPolicy {
+        let mut policy = PostgresPolicy::new(
+            "orders",
+            serde_json::from_value(serde_json::json!({
+                "connection": {"secretRef": {"name": "db"}}
+            }))
+            .expect("minimal spec"),
+        );
+        policy.metadata.annotations = Some(BTreeMap::from([(
+            GENERATED_SECRET_UIDS_ANNOTATION.to_string(),
+            value.to_string(),
+        )]));
+        policy
+    }
+
+    #[test]
+    fn annotation_pins_parse_and_fail_closed() {
+        let pins = annotation_pins(&policy_with_annotation(
+            r#"{"app":"uid-1","other":"uid-2"}"#,
+        ));
+        assert_eq!(pins.get("app").map(String::as_str), Some("uid-1"));
+        assert!(annotation_pins(&policy_with_annotation("not json")).is_empty());
+    }
+
+    #[test]
+    fn trust_anchors_come_from_policy_status_annotation_and_spec() {
+        let mut policy = policy_with_annotation(r#"{"app":"uid-a"}"#);
+        policy.status = Some(crate::crd::PostgresPolicyStatus {
+            generated_secret_uids: BTreeMap::from([("app".to_string(), "uid-s".to_string())]),
+            applied_password_source_versions: BTreeMap::from([(
+                "app".to_string(),
+                SOURCE.to_string(),
+            )]),
+            ..Default::default()
+        });
+        let spec = GeneratePasswordSpec {
+            length: None,
+            secret_name: None,
+            secret_key: None,
+            adopt_existing_secret: Some(true),
+        };
+        let anchors = TrustAnchors::from_policy(&policy, "app", &spec);
+        assert_eq!(anchors.status_uid.as_deref(), Some("uid-s"));
+        assert_eq!(anchors.annotation_uid.as_deref(), Some("uid-a"));
+        assert_eq!(anchors.recorded_source_version.as_deref(), Some(SOURCE));
+        assert!(anchors.adopt_existing);
+
+        let other = TrustAnchors::from_policy(
+            &policy,
+            "reporting",
+            &GeneratePasswordSpec {
+                adopt_existing_secret: None,
+                ..spec
+            },
+        );
+        assert!(other.status_uid.is_none() && other.annotation_uid.is_none());
+        assert!(!other.adopt_existing);
+    }
+
+    #[test]
+    fn untrusted_secret_error_names_both_remedies() {
+        let message = PasswordError::UntrustedGeneratedSecret {
+            secret: "orders-pgr-app".to_string(),
+            policy: "orders".to_string(),
+            role: "app".to_string(),
+        }
+        .to_string();
+        assert!(message.contains("delete it"));
+        assert!(message.contains("adoptExistingSecret"));
+    }
+
+    #[test]
+    fn concurrent_creation_is_retryable_and_untrusted_secret_is_not() {
+        assert!(
+            PasswordError::CreateConflict {
+                secret: "orders-pgr-app".to_string(),
+            }
+            .is_transient()
+        );
+        assert!(
+            !PasswordError::UntrustedGeneratedSecret {
+                secret: "orders-pgr-app".to_string(),
+                policy: "orders".to_string(),
+                role: "app".to_string(),
+            }
+            .is_transient()
+        );
     }
 
     #[test]
@@ -675,6 +889,7 @@ mod tests {
             length: None,
             secret_name: None,
             secret_key: None,
+            adopt_existing_secret: None,
         };
         assert_eq!(
             generated_secret_name("my-policy", "app-user", &spec),
@@ -688,6 +903,7 @@ mod tests {
             length: None,
             secret_name: None,
             secret_key: None,
+            adopt_existing_secret: None,
         };
         assert_eq!(
             generated_secret_name("My Policy", "app_user@prod", &spec),
@@ -701,6 +917,7 @@ mod tests {
             length: None,
             secret_name: Some("custom-secret".to_string()),
             secret_key: None,
+            adopt_existing_secret: None,
         };
         assert_eq!(
             generated_secret_name("my-policy", "app-user", &spec),
@@ -714,6 +931,7 @@ mod tests {
             length: None,
             secret_name: None,
             secret_key: None,
+            adopt_existing_secret: None,
         };
         assert_eq!(generated_secret_key(&spec), "password");
     }
@@ -724,6 +942,7 @@ mod tests {
             length: None,
             secret_name: None,
             secret_key: Some("my-key".to_string()),
+            adopt_existing_secret: None,
         };
         assert_eq!(generated_secret_key(&spec), "my-key");
     }
