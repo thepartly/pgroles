@@ -1204,6 +1204,13 @@
           ],
           "type": "object"
         },
+        "generated_secret_pending": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Per role, a commitment to the password of a generated Secret the\noperator is creating, kept until the Secret's UID is recorded in\n`generated_secret_uids`. Mirrored in the\n`pgroles.io/generated-secret-pending` annotation.",
+          "type": "object"
+        },
         "generated_secret_uids": {
           "additionalProperties": {
             "type": "string"
