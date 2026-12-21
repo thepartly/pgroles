@@ -117,6 +117,62 @@ would now resolve as `ExistingLogin`, it cancels the request with
 After resolution, `pendingRequestTTL` defaults to `15m` when omitted: a request that is not
 approved within that window becomes `ApprovalExpired` and cannot be revived.
 
+### Requesters without `use`
+
+Who may request a bundle is decided by the logical `use` verb on the access
+policy, checked at admission (see
+[securing ephemeral access](/docs/ephemeral-access-security)). A request from
+someone without it is still created: admission records the outcome in
+`spec.entitlement` and the controller decides what happens next, so the
+requester gets an object with a status to read rather than a refused `create`.
+
+`approval.unentitledRequesters` chooses that outcome:
+
+| Value | Outcome for a request with `entitlement: Unentitled` |
+| --- | --- |
+| `Reject` (default) | The controller denies it: phase `Denied`, `Denied=True` with reason `RequesterNotEntitled`. Nothing is resolved, so the request discloses nothing about the bundle. |
+| `RequireApproval` | The request resolves and waits in `PendingApproval` with `status.approvalRequirement: Escalated`, whatever `approval.mode` says. Only a holder of the `approve-unentitled` verb, other than the requester, can approve it. |
+
+```yaml
+  approval:
+    mode: Automatic
+    unentitledRequesters: RequireApproval
+```
+
+An escalated request must carry a justification even when the policy does not
+require one. A request that names a policy which does not exist is denied with
+the same reason and message as one the policy declines, so the response does
+not reveal which policies exist. Changing `unentitledRequesters` cancels
+requests still waiting under the old value (`AccessPolicyChanged`); the
+requester submits a new one.
+
+`spec.entitlement` is absent on requests written without admission enforcement
+or before this field existed. Those are handled as `Entitled`.
+
+To keep the previous behaviour — refuse the `create` outright — add an admission
+rule that denies requests recorded as unentitled, after the reference policy
+has set the field:
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pgroles-refuse-unentitled-requests
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [pgroles.io]
+        apiVersions: [v1alpha1]
+        operations: [CREATE]
+        resources: [ephemeralaccessrequests]
+  validations:
+    - expression: "object.spec.?entitlement.orValue('') != 'Unentitled'"
+      message: You are not entitled to request this access policy.
+```
+
+Bind it with a `ValidatingAdmissionPolicyBinding` using the `Deny` action.
+
 ### Cluster ceilings
 
 Two operator environment variables cap what any access policy may ask for. They
@@ -132,6 +188,23 @@ long access lasts.
 An access policy exceeding either ceiling is rejected with `Accepted=False` and
 reason `DurationExceedsClusterMaximum`, so it never becomes requestable. Set them
 through `operator.env` in the Helm chart.
+
+Two more variables bound how many of the controller's own entitlement denials
+are kept. Nothing else deletes request objects.
+
+| Variable | Default | Keeps |
+| --- | --- | --- |
+| `EPHEMERAL_REQUEST_RETENTION_UNENTITLED` | `5` | The newest denials per requester in a namespace |
+| `EPHEMERAL_REQUEST_RETENTION_UNENTITLED_CEILING` | `200` | The newest denials per namespace, across requesters |
+
+Only requests in phase `Denied` with reason `RequesterNotEntitled` are
+candidates, oldest first by `status.endedAt`. Label a request
+`pgroles.io/keep=true` to exempt it; a label added while a pass is running is
+honoured, because each deletion is refused if the request changed after it was
+selected. The reference admission policy reserves that reason for the
+controller, so a reviewer's denial is never a candidate. The operator refuses to start when either
+value is not a non-negative integer or the ceiling is below the per-requester
+value.
 
 ## Create a request
 
@@ -151,6 +224,9 @@ spec:
   requestedDuration: 30m
   justification: Investigating a failed background task
 ```
+
+Leave `spec.entitlement` out: admission records it. Like `requestedBy`, a value
+written without admission enforcement is only the writer's assertion.
 
 `requestedBy` is required so every request is self-describing, but the API
 server does not verify it — a caller writing this YAML can put any name in it.
@@ -200,6 +276,30 @@ hash and duration. The condition and `status.decidedBy` are recorded together:
 ]
 ```
 
+`status.approvalRequirement` records which decision the request needs:
+`NotRequired`, `Standard`, or `Escalated`. It is written once, with the resolved
+bundle. An approval of an `Escalated` request must attest that too, so an
+approver cannot grant it while believing it is an ordinary request:
+
+```json
+{
+  "type": "Approved",
+  "status": "True",
+  "reason": "ApprovedByAccessReview",
+  "bundleHash": "sha256:...",
+  "grantedDuration": "1800s",
+  "approvalRequirement": "Escalated"
+}
+```
+
+Read it first with `kubectl get ephemeralaccessrequest <name> -o
+jsonpath='{.status.approvalRequirement}'`; the `Approval` printer column shows
+the same value. The API server refuses an approval of an escalated request that
+omits the attestation, one recorded by the requester themselves, and any
+decision on a request that is no longer `Pending`, `PendingApproval`,
+`Applying`, or `Active`. A `Denied=True` condition needs no attestation and can
+be recorded before the request resolves.
+
 The CRD makes the decision and the identity terminal — neither can be rewritten
 once set. Whether that identity is *authoritative* is a property of your
 deployment, not of the CRD; see
@@ -213,13 +313,13 @@ are the values you can observe on a live object:
 | Phase | Meaning |
 | --- | --- |
 | `Pending` | Created; the operator has not yet resolved the bundle |
-| `PendingApproval` | Resolved, waiting for a decision under `approval.mode: Required` |
+| `PendingApproval` | Resolved, waiting for a decision: `approval.mode: Required`, or an escalated request from a requester without `use` |
 | `Applying` | Membership SQL is being executed — after approval, or straight from resolution under `approval.mode: Automatic` |
 | `Active` | Membership granted; `status.expiresAt` holds the absolute deadline |
 | `Revoking` | The expiry deadline passed; membership is being taken back |
 | `Ended` | Reached its expiry *(terminal)* |
 | `Cancelled` | The access policy changed or was suspended, or the request expired before activation began *(terminal)* |
-| `Denied` | A decision maker refused it *(terminal)* |
+| `Denied` | A decision maker refused it, or the controller did because the requester lacks `use` (reason `RequesterNotEntitled`) *(terminal)* |
 | `ApprovalExpired` | No decision within `pendingRequestTTL` *(terminal)* |
 
 Two further phases exist in the API but will not be seen in `status.phase`.

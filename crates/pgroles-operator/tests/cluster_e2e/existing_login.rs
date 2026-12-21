@@ -294,9 +294,17 @@ async fn approval_binds_the_login_that_was_resolved() {
                 "type":"Approved", "status":"True", "reason":"E2EApproved",
                 "bundleHash":bundle.bundle_hash, "grantedDuration":bundle.granted_duration
             }));
-            api.patch_status(name, &PatchParams::default(), &Patch::Merge(json!({
+            let approved = api.patch_status(name, &PatchParams::default(), &Patch::Merge(json!({
                 "status":{"conditions":conditions,"decidedBy":{"username":"e2e-reviewer","groups":[]}}
-            }))).await.unwrap();
+            }))).await;
+            match approved {
+                Ok(_) => {}
+                // The controller may notice the replaced login and cancel the
+                // request first; the API server then refuses the late decision.
+                Err(kube::Error::Api(status))
+                    if replace && status.message.contains("a decision is accepted only while") => {}
+                Err(error) => panic!("approval of {name} failed: {error}"),
+            }
             let expected = if replace { Phase::Cancelled } else { Phase::Active };
             s.wait_for(&api, name, "approval outcome", move |r| {
                 r.status.as_ref().is_some_and(|status| status.phase == expected)

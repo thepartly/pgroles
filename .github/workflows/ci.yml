@@ -2210,6 +2210,7 @@ jobs:
           fi
           kubectl wait --for=jsonpath='{.status.conditionStatus.ready}'=true \
             validatingpolicy/pgroles-ephemeral-access-decision-integrity \
+            validatingpolicy/pgroles-ephemeral-access-unentitled-request-limit \
             --timeout=120s
 
       - name: Run ephemeral access lifecycle E2E

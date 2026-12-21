@@ -85,6 +85,8 @@ test('generated references inherit the canonical Reference location', () => {
   )
   assert.equal(page.section, 'Reference')
   assert.equal(page.navigationParent, '/docs/operator-api-reference')
+  // Generated field tables rank below the guides that explain them.
+  assert.equal(page.searchWeight, 0.5)
 })
 
 test('course reading order is explicit and independent of sidebar order', () => {

@@ -19,8 +19,18 @@
           ],
           "type": "object"
         },
+        "entitlement": {
+          "description": "Whether the requester held the logical `use` verb on the referenced\npolicy when the request was created. Like `requestedBy`, this is only as\ntrustworthy as the admission layer that records it. Omitted means no\nadmission layer recorded a result; the request is handled as entitled.",
+          "enum": [
+            "Entitled",
+            "Unentitled",
+            null
+          ],
+          "nullable": true,
+          "type": "string"
+        },
         "justification": {
-          "description": "Reason for requesting access; required when the policy demands it.",
+          "description": "Reason for requesting access; required when the policy demands it, and\nalways for a request from an unentitled requester.",
           "maxLength": 2048,
           "nullable": true,
           "type": "string"
@@ -109,11 +119,33 @@
           "nullable": true,
           "type": "string"
         },
+        "approvalRequirement": {
+          "description": "Write-once approval requirement decided at resolution and recorded in\nthe same status write as `resolvedAccess`. Escalated marks a request\nfrom an unentitled requester.",
+          "enum": [
+            "NotRequired",
+            "Standard",
+            "Escalated",
+            null
+          ],
+          "nullable": true,
+          "type": "string"
+        },
         "conditions": {
           "default": [],
           "description": "Lifecycle observations and terminal Approved or Denied decisions.",
           "items": {
             "properties": {
+              "approvalRequirement": {
+                "description": "Approval requirement to which an Approved decision attests. Required\nwhen the request's approvalRequirement is Escalated.",
+                "enum": [
+                  "NotRequired",
+                  "Standard",
+                  "Escalated",
+                  null
+                ],
+                "nullable": true,
+                "type": "string"
+              },
               "bundleHash": {
                 "description": "Digest of the membership bundle to which this decision applies.",
                 "maxLength": 71,
@@ -396,6 +428,18 @@
         {
           "message": "request conditions must use a declared lifecycle or decision type",
           "rule": "self.conditions.all(c, c.type in ['Approved', 'Denied', 'Resolved', 'Ready', 'Applied', 'EphemeralMembershipConflict'])"
+        },
+        {
+          "message": "approvalRequirement is write-once",
+          "rule": "!has(oldSelf.approvalRequirement) || (has(self.approvalRequirement) && self.approvalRequirement == oldSelf.approvalRequirement)"
+        },
+        {
+          "message": "approvalRequirement is recorded only with resolvedAccess",
+          "rule": "!has(self.approvalRequirement) || has(self.resolvedAccess)"
+        },
+        {
+          "message": "a decision is accepted only while the request is Pending, PendingApproval, Applying, or Active",
+          "rule": "oldSelf.conditions.filter(c, (c.type == 'Approved' || c.type == 'Denied') && c.status == 'True').size() > 0 || self.conditions.filter(c, (c.type == 'Approved' || c.type == 'Denied') && c.status == 'True').size() == 0 || oldSelf.phase in ['Pending', 'PendingApproval', 'Applying', 'Active']"
         }
       ]
     }
@@ -404,5 +448,35 @@
     "spec"
   ],
   "title": "EphemeralAccessRequest",
-  "type": "object"
+  "type": "object",
+  "x-kubernetes-validations": [
+    {
+      "message": "a resolved request from an unentitled requester must record approvalRequirement Escalated",
+      "rule": "!(has(self.spec.entitlement) && self.spec.entitlement == 'Unentitled') || !has(self.status) || !has(self.status.resolvedAccess) || (has(self.status.approvalRequirement) && self.status.approvalRequirement == 'Escalated')"
+    },
+    {
+      "message": "approvalRequirement Escalated is reserved for unentitled requesters",
+      "rule": "!has(self.status) || !has(self.status.approvalRequirement) || self.status.approvalRequirement != 'Escalated' || (has(self.spec.entitlement) && self.spec.entitlement == 'Unentitled')"
+    },
+    {
+      "message": "a request that requires approval cannot activate without Approved=True",
+      "rule": "!has(self.status) || !((has(self.spec.entitlement) && self.spec.entitlement == 'Unentitled') || (has(self.status.approvalRequirement) && self.status.approvalRequirement != 'NotRequired')) || !(self.status.phase in ['Applying', 'Active'] || has(self.status.activatedAt)) || self.status.conditions.exists(c, c.type == 'Approved' && c.status == 'True')"
+    },
+    {
+      "message": "a requester cannot approve their own escalated request",
+      "rule": "!(has(self.spec.entitlement) && self.spec.entitlement == 'Unentitled') || !has(self.status) || !has(self.status.decidedBy) || !self.status.conditions.exists(c, c.type == 'Approved' && c.status == 'True') || self.status.decidedBy.username != self.spec.requestedBy.username"
+    },
+    {
+      "message": "an approval must attest the request's approvalRequirement: required when it is Escalated, and equal to it whenever present",
+      "rule": "!has(self.status) || self.status.conditions.filter(c, c.type == 'Approved' && c.status == 'True').all(c, has(c.approvalRequirement) ? (has(self.status.approvalRequirement) && c.approvalRequirement == self.status.approvalRequirement) : !(has(self.status.approvalRequirement) && self.status.approvalRequirement == 'Escalated'))"
+    },
+    {
+      "message": "a request that needs no approval accepts Approved=True only with reason AutoApproved",
+      "rule": "!has(self.status) || !has(self.status.approvalRequirement) || self.status.approvalRequirement != 'NotRequired' || self.status.conditions.filter(c, c.type == 'Approved' && c.status == 'True').all(c, has(c.reason) && c.reason == 'AutoApproved')"
+    },
+    {
+      "message": "Denied reason RequesterNotEntitled is valid only on a request from an unentitled requester",
+      "rule": "(has(self.spec.entitlement) && self.spec.entitlement == 'Unentitled') || !has(self.status) || !self.status.conditions.exists(c, c.type == 'Denied' && c.status == 'True' && has(c.reason) && c.reason == 'RequesterNotEntitled')"
+    }
+  ]
 }
