@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **A pre-existing Secret can no longer choose a generated password.** The operator used any Secret at a role's generated name, so anyone able to create Secrets in the policy's namespace could set the password of a `password.generate` role before the operator created it. The operator now records the UID of each generated Secret, in `status.generated_secret_uids` and the `pgroles.io/generated-secret-uids` annotation, before the password reaches PostgreSQL, and uses an existing Secret only when it is the recorded one. A commitment to the password, recorded just before the Secret is created, keeps a Secret left by a crash before its UID was recorded usable. Generated Secrets are now immutable and hold the password the approved plan was computed from. `password.secretRef` is unchanged.
+
+  **Upgrade note:** a Secret the operator did not record now stops the policy with reason `UntrustedGeneratedSecret`. That covers Secrets restored from a backup or carried to a new cluster, kept with `--cascade=orphan`, or created ahead of time, which earlier releases adopted. Delete the Secret to generate and rotate a new password, or set `password.generate.adoptExistingSecret: true` on the role to keep its password. Generated Secrets from earlier releases stay trusted while `status.applied_password_source_versions` records their current version, and the first reconcile after the upgrade records their UIDs, so later metadata edits are safe; one edited before the upgrade must be deleted or adopted. Apply the updated CRDs: the new field and status map are otherwise pruned, so adoption is unavailable, and the annotation alone carries the record.
+
 ### Fixed
 
 - Preflight now reads the edges `CREATE ROLE` gives the executor from what the server does, not from `createrole_self_grant`. On Google AlloyDB, an executor holding `alloydbsuperuser` gets no edges on roles it creates whatever the setting says, so a policy that created a role and declared default privileges for it passed preflight and then failed at apply with `permission denied to change default privileges`. Preflight now reports the missing authority. The probe that reads this, and how membership statements are attributed, now runs once per executor and server and is shared by planning, preflight and SQL rendering, instead of up to three times per plan. (#286)

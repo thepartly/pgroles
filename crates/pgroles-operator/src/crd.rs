@@ -991,6 +991,14 @@ pub struct GeneratePasswordSpec {
     #[serde(default)]
     #[schemars(length(min = 1, max = MAX_SECRET_KEY))]
     pub secret_key: Option<String>,
+    /// Use the password in a Secret this policy did not create, such as one
+    /// restored from a backup or created ahead of time to keep an existing
+    /// password. Without it, a pre-existing Secret at the generated name is
+    /// refused, because anyone able to create Secrets in the namespace could
+    /// otherwise choose the role's password. Once the operator applies the
+    /// password it records the Secret's UID, and the flag can be removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopt_existing_secret: Option<bool>,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -1187,6 +1195,18 @@ pub struct PostgresPolicyStatus {
     /// Last applied password source version for each password-managed role.
     #[serde(default)]
     pub applied_password_source_versions: BTreeMap<String, String>,
+
+    /// UID of the generated password Secret this policy trusts, per role.
+    /// Mirrored in the `pgroles.io/generated-secret-uids` annotation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub generated_secret_uids: BTreeMap<String, String>,
+
+    /// Per role, a commitment to the password of a generated Secret the
+    /// operator is creating, kept until the Secret's UID is recorded in
+    /// `generated_secret_uids`. Mirrored in the
+    /// `pgroles.io/generated-secret-pending` annotation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub generated_secret_pending: BTreeMap<String, String>,
 
     /// Consecutive transient operational failures used for exponential backoff.
     #[serde(default)]
@@ -6567,6 +6587,7 @@ retirements:
                         length: Some(32),
                         secret_name: None,
                         secret_key: None,
+                        adopt_existing_secret: None,
                     }),
                 }),
                 password_valid_until: None,
@@ -6625,6 +6646,7 @@ retirements:
                         length: Some(8),
                         secret_name: None,
                         secret_key: None,
+                        adopt_existing_secret: None,
                     }),
                 }),
                 password_valid_until: None,
@@ -6683,6 +6705,7 @@ retirements:
                         length: Some(32),
                         secret_name: None,
                         secret_key: Some("bad/key".to_string()),
+                        adopt_existing_secret: None,
                     }),
                 }),
                 password_valid_until: None,
@@ -6742,6 +6765,7 @@ retirements:
                         length: Some(32),
                         secret_name: Some("Bad_Name".to_string()),
                         secret_key: None,
+                        adopt_existing_secret: None,
                     }),
                 }),
                 password_valid_until: None,
@@ -6800,6 +6824,7 @@ retirements:
                         length: Some(32),
                         secret_name: None,
                         secret_key: Some("verifier".to_string()),
+                        adopt_existing_secret: None,
                     }),
                 }),
                 password_valid_until: None,

@@ -950,6 +950,11 @@
                               "description": "Generate a random password and store it in a new Kubernetes Secret.\nMutually exclusive with `secretRef`.",
                               "nullable": true,
                               "properties": {
+                                "adoptExistingSecret": {
+                                  "description": "Use the password in a Secret this policy did not create, such as one\nrestored from a backup or created ahead of time to keep an existing\npassword. Without it, a pre-existing Secret at the generated name is\nrefused, because anyone able to create Secrets in the namespace could\notherwise choose the role's password. Once the operator applies the\npassword it records the Secret's UID, and the flag can be removed.",
+                                  "nullable": true,
+                                  "type": "boolean"
+                                },
                                 "length": {
                                   "description": "Password length. Defaults to 32. Minimum 16, maximum 128.",
                                   "format": "uint32",
@@ -1259,6 +1264,20 @@
                     "required": [
                       "name"
                     ],
+                    "type": "object"
+                  },
+                  "generated_secret_pending": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "Per role, a commitment to the password of a generated Secret the\noperator is creating, kept until the Secret's UID is recorded in\n`generated_secret_uids`. Mirrored in the\n`pgroles.io/generated-secret-pending` annotation.",
+                    "type": "object"
+                  },
+                  "generated_secret_uids": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "UID of the generated password Secret this policy trusts, per role.\nMirrored in the `pgroles.io/generated-secret-uids` annotation.",
                     "type": "object"
                   },
                   "lastAttemptedReconcileAt": {

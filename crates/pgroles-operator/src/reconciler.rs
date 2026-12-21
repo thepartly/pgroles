@@ -382,6 +382,10 @@ pub(crate) struct ResolvedPassword {
     /// materialized only once the plan is about to execute, so a plan that is
     /// never approved leaves no credential behind (#181).
     pub(crate) pending_materialization: Option<PendingGeneratedSecret>,
+    /// Set when the password came from an existing generated Secret that the
+    /// policy trusts but has not pinned by UID yet. Like materialization, the
+    /// pin is written only by the active policy's apply or in-sync paths.
+    pub(crate) pending_pin: Option<PendingSecretPin>,
 }
 
 // Manual so `{:?}` can never print the password: the derived form would.
@@ -391,6 +395,7 @@ impl std::fmt::Debug for ResolvedPassword {
             .field("cleartext", &"[redacted]")
             .field("source_version", &self.source_version)
             .field("pending_materialization", &self.pending_materialization)
+            .field("pending_pin", &self.pending_pin)
             .finish()
     }
 }
@@ -401,8 +406,21 @@ impl ResolvedPassword {
             cleartext,
             source_version,
             pending_materialization: None,
+            pending_pin: None,
         }
     }
+}
+
+/// A trusted generated Secret whose UID the policy should record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingSecretPin {
+    pub(crate) role: String,
+    pub(crate) secret_name: String,
+    pub(crate) uid: String,
+    /// Trusted only through `adoptExistingSecret`. Such a pin is written
+    /// only when the plan applying the adopted password executes, so manual
+    /// approval still gates which Secret a role ends up bound to.
+    pub(crate) adopted: bool,
 }
 
 /// Everything needed to create a generated-password Secret at execution time.
@@ -1672,6 +1690,7 @@ async fn apply_under_lock(
         .record_processing_phase("diff", diff_started.elapsed());
 
     let resolved_passwords = resolve_passwords_from_secrets(ctx, resource, namespace).await?;
+    pin_trusted_generated_secrets(ctx, resource, namespace, &resolved_passwords, false).await?;
     let (password_changes, mut applied_password_source_versions) =
         select_password_changes(&changes, &resolved_passwords, resource.status.as_ref());
     if !password_changes.is_empty() {
@@ -2972,7 +2991,7 @@ pub(crate) async fn resolve_passwords_for_roles(
                 let existing = crate::password::get_generated_secret(
                     ctx.kube_client.clone(),
                     namespace,
-                    &resource.name_any(),
+                    resource,
                     &role_spec.name,
                     gen_spec,
                 )
@@ -2981,7 +3000,41 @@ pub(crate) async fn resolve_passwords_for_roles(
 
                 let entry = match existing {
                     Some(existing) => {
-                        ResolvedPassword::existing(existing.password, existing.source_version)
+                        let pending_pin = (existing.trust != crate::password::SecretTrust::Pinned)
+                            .then(|| PendingSecretPin {
+                                role: role_spec.name.clone(),
+                                secret_name: crate::password::generated_secret_name(
+                                    &resource.name_any(),
+                                    &role_spec.name,
+                                    gen_spec,
+                                ),
+                                uid: existing.uid.clone(),
+                                adopted: existing.trust == crate::password::SecretTrust::Adopted,
+                            });
+                        // Adoption trusts whatever Secret sits at the name, so
+                        // say which one, by UID, where a reviewer will see it
+                        // before approving the plan that applies its password.
+                        if warn_on_missing
+                            && let Some(pin) = pending_pin.as_ref().filter(|pin| pin.adopted)
+                        {
+                            emit_policy_warning(
+                                ctx,
+                                resource,
+                                "AdoptingGeneratedSecret",
+                                "PasswordGeneration",
+                                format!(
+                                    "role \"{}\" will use the password in existing Secret \
+                                     \"{}\" (uid {}) because adoptExistingSecret is set; \
+                                     remove the flag once the plan applies",
+                                    pin.role, pin.secret_name, pin.uid
+                                ),
+                            )
+                            .await;
+                        }
+                        ResolvedPassword {
+                            pending_pin,
+                            ..ResolvedPassword::existing(existing.password, existing.source_version)
+                        }
                     }
                     None => {
                         let secret_name = crate::password::generated_secret_name(
@@ -3031,6 +3084,7 @@ pub(crate) async fn resolve_passwords_for_roles(
                                 role: role_spec.name.clone(),
                                 spec: gen_spec.clone(),
                             }),
+                            pending_pin: None,
                         }
                     }
                 };
@@ -3118,6 +3172,44 @@ fn recorded_source_version_was_real(resource: &PostgresPolicy, role: &str, senti
         .is_some_and(|recorded| recorded != sentinel)
 }
 
+/// Record the UID of trusted but unpinned generated Secrets the active policy
+/// resolved, so each stays trusted after the reason it was first trusted (a
+/// status record from before pinning, a creation commitment, or an
+/// `adoptExistingSecret` opt-in) goes away.
+///
+/// Secrets the policy's own records vouch for are pinned on every reconcile
+/// of the active policy, whatever its approval mode or whether anything
+/// changed: pinning them changes no password. Adopted Secrets are pinned only
+/// when `include_adopted` is set, by the execution of an approved plan.
+///
+/// Never called while previewing a candidate: a candidate's spec must not be
+/// able to pin a Secret for its parent.
+async fn pin_trusted_generated_secrets(
+    ctx: &OperatorContext,
+    resource: &PostgresPolicy,
+    namespace: &str,
+    resolved_passwords: &std::collections::BTreeMap<String, ResolvedPassword>,
+    include_adopted: bool,
+) -> Result<(), ReconcileError> {
+    for pin in resolved_passwords
+        .values()
+        .filter_map(|resolved| resolved.pending_pin.as_ref())
+        .filter(|pin| include_adopted || !pin.adopted)
+    {
+        crate::password::pin_generated_secret_uid(
+            &ctx.kube_client,
+            namespace,
+            &resource.name_any(),
+            &pin.role,
+            &pin.secret_name,
+            &pin.uid,
+        )
+        .await
+        .map_err(Box::new)?;
+    }
+    Ok(())
+}
+
 /// Create the Kubernetes Secrets for generated passwords that planning left
 /// unmaterialized, immediately before the approved plan executes.
 ///
@@ -3126,10 +3218,12 @@ fn recorded_source_version_was_real(resource: &PostgresPolicy, role: &str, senti
 /// adopts and applies; the reverse order could commit a password to the
 /// database that exists nowhere else.
 ///
-/// `ensure_generated_secret` is create-or-read, so a Secret written concurrently
-/// by another replica wins. When it does, the plan's `SetPassword` verifier is
-/// rebuilt from the Secret's cleartext so the database matches what the Secret
-/// hands to applications.
+/// A new Secret holds the password the plan was computed from, and its UID is
+/// pinned on the policy before any SQL runs. `ensure_generated_secret` fails
+/// the current apply on a create collision, so no race winner's contents reach
+/// SQL; the retry uses that Secret only if the policy trusts it. When a trusted
+/// Secret already existed, the plan's `SetPassword` verifier is rebuilt from
+/// its cleartext so the database matches what the Secret hands to applications.
 ///
 /// The returned source versions replace the planning-time `:missing` sentinels
 /// in `applied_password_source_versions`, so the status records the version the
@@ -3143,6 +3237,8 @@ async fn materialize_pending_generated_secrets(
     changes: &mut [pgroles_core::diff::Change],
     applied_password_source_versions: &mut std::collections::BTreeMap<String, String>,
 ) -> Result<(), ReconcileError> {
+    pin_trusted_generated_secrets(ctx, resource, namespace, resolved_passwords, true).await?;
+
     for resolved in resolved_passwords.values() {
         let Some(pending) = &resolved.pending_materialization else {
             continue;
@@ -3154,6 +3250,7 @@ async fn materialize_pending_generated_secrets(
             resource,
             &pending.role,
             &pending.spec,
+            &resolved.cleartext,
         )
         .await
         .map_err(Box::new)?;
@@ -3174,12 +3271,13 @@ async fn materialize_pending_generated_secrets(
             .insert(pending.role.clone(), materialized.source_version.clone());
 
         if materialized.password != resolved.cleartext {
-            // Another writer created the Secret first. The plan's verifier was
-            // computed from the password we generated, which nothing will ever
-            // read — set the database from the Secret's password instead.
+            // A trusted Secret appeared between planning and execution, for
+            // example one left by an earlier apply that stopped before SQL.
+            // Nothing will ever read the password this plan generated, so set
+            // the database from the Secret's password instead.
             tracing::info!(
                 role = %pending.role,
-                "generated Secret already existed at execution time; \
+                "trusted generated Secret already existed at execution time; \
                  rebuilding password change from its contents"
             );
             let verifier = pgroles_core::scram::compute_verifier(
@@ -3947,7 +4045,12 @@ impl ReconcileError {
             ReconcileError::OwnerTransferBlocked(_) => "OwnerTransferBlocked",
             ReconcileError::EmptyPasswordSecret { .. } => "InvalidSpec",
             ReconcileError::MissingDatabaseObjects(_) => "MissingDatabaseObject",
-            ReconcileError::PasswordGeneration(_) => "SecretFetchFailed",
+            ReconcileError::PasswordGeneration(err) => match err.as_ref() {
+                crate::password::PasswordError::UntrustedGeneratedSecret { .. } => {
+                    "UntrustedGeneratedSecret"
+                }
+                _ => "SecretFetchFailed",
+            },
             ReconcileError::PlanSqlStorage(_) => "PlanSqlStorageFailed",
             ReconcileError::PlanNameCollision(_) => "PlanNameCollision",
             ReconcileError::Kube(_) => "KubernetesApiError",
@@ -6271,8 +6374,10 @@ mod tests {
                     length: None,
                     secret_name: Some(secret.to_string()),
                     secret_key: None,
+                    adopt_existing_secret: None,
                 },
             }),
+            pending_pin: None,
         }
     }
 

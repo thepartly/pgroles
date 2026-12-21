@@ -1022,7 +1022,10 @@ jobs:
         run: cargo test -p pgroles-operator --features cluster-e2e --test cluster_e2e --no-run
 
       - name: Recover from a Secret-first process crash
-        run: scripts/e2e-secret-first-crash.sh
+        run: scripts/e2e-secret-first-crash.sh after-secret
+
+      - name: Recover from a crash before the generated Secret is pinned
+        run: scripts/e2e-secret-first-crash.sh before-pin
 
       - name: Recover from a computed plan name collision
         run: scripts/e2e-plan-name-collision.sh
