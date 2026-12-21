@@ -6764,6 +6764,7 @@ mod tests {
             "billing-executor",
             serde_json::json!({
                 "reconciliation_mode": "additive",
+                "roles": [{"name": "app_runtime", "external": true}],
                 "grants": [table_grant("SELECT", "billing", "present")],
             }),
         );

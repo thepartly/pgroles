@@ -131,6 +131,13 @@ anyone else.
 The external role must already exist whenever retained SQL references it. Ensure
 the provider or IaC rollout completes before pgroles apply.
 
+Every grantee in `grants` and `default_privileges`, other than `PUBLIC`, must be
+declared under `roles:`, `pg_*` roles included. pgroles inspects privileges only
+for declared roles, so validation rejects a rule for an undeclared grantee: it
+would replan forever, or, as `ensure: absent`, never revoke. Declare a role that
+another system manages with `external: true`. In a bundle, a role declared in
+any fragment counts. Members and default-privilege owners need no declaration.
+
 ## Membership SET Option
 
 pgroles manages effective `inherit` and `admin`, without declaring SET.

@@ -197,6 +197,8 @@ Only `login: true` roles may have a password. Declaring a password on a non-logi
 
 Use `external: true` for roles whose lifecycle is owned by another system, such as Cloud SQL IAM users or groups created by Terraform or the cloud provider API. pgroles may still reference external roles in grants, schema ownership, default privileges, and as members of managed roles, but it will not create, alter, drop, or password-manage the role itself.
 
+Every grantee in `grants` and `default_privileges` other than `PUBLIC` must be declared under `roles`, including `pg_*` roles. pgroles only inspects the privileges of declared roles, so a rule for an undeclared grantee could never converge: a grant would be re-planned on every run, and an `ensure: absent` rule would never revoke. Validation rejects such a manifest; declare the role, with `external: true` when another system manages it. In a [bundle](/docs/bundle-composition), a role declared in any fragment counts. Memberships and default-privilege owners do not need declaring.
+
 `external` does not narrow what `adopt` and `authoritative` revoke: they still revoke an external role's undeclared object grants and default privileges in the schemas the policy names. Several policies can grant to one role when each grants where the others do not inspect; the operator reports a policy that can revoke another's grants as a [policy conflict](/docs/operator-troubleshooting#policy-conflicts).
 
 Memberships granted **from** an external role follow declared intent: members listed in a `memberships` stanza converge, undeclared live members are left untouched, and a stanza-level `exclusive: true` opts undeclared members into revocation. PostgreSQL's predefined `pg_*` roles get the same treatment without any declaration — see [memberships](/docs/memberships#predefined-and-external-granted-roles). A `roles:` entry for a `pg_*` name must set `external: true`.
@@ -270,6 +272,9 @@ List-valued parameters (`search_path`, `temp_tablespaces`, and the `*_preload_li
 Grants define object privileges:
 
 ```yaml
+roles:
+  - name: analytics
+
 grants:
   - role: analytics
     privileges: [SELECT]
@@ -298,7 +303,7 @@ Each entry also accepts `ensure`:
 
 | Field | Default | Description |
 |---|---|---|
-| `role` | required | Grantee. The exact value `PUBLIC` means the PostgreSQL pseudo-role |
+| `role` | required | Grantee. The exact value `PUBLIC` means the PostgreSQL pseudo-role; any other grantee must be declared under `roles` (with `external: true` if another system manages it) |
 | `ensure` | `present` | `present` grants the privileges; `absent` revokes them where held |
 
 In `additive` reconciliation, `absent` assertions are ignored with a warning
@@ -319,6 +324,10 @@ See [Grants](/docs/grants#asserting-a-privilege-is-absent) for what `absent` doe
 Default privileges configure what happens when new objects are created:
 
 ```yaml
+roles:
+  - name: app_migrator
+  - name: analytics
+
 default_privileges:
   - owner: app_migrator
     schema: app
@@ -341,7 +350,7 @@ If `owner` is omitted, the top-level `default_owner` is used.
 | `owner` | `default_owner` | The role whose newly created objects get these defaults |
 | `schema` | — | Shorthand for `scope: {type: schema, schema: ...}` |
 | `scope` | — | `{type: schema, schema: NAME}` or `{type: global}`. Set exactly one of `schema` and `scope` |
-| `grant[].role` | required | Grantee; `PUBLIC` means the pseudo-role |
+| `grant[].role` | required | Grantee; `PUBLIC` means the pseudo-role, and any other grantee must be declared under `roles` |
 | `grant[].ensure` | `present` | `absent` revokes the default where it exists |
 | `grant[].on_type` | required | `table`, `sequence`, `function`, `type`, or `schema` (global scope only) |
 
