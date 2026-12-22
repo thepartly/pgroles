@@ -2,24 +2,21 @@ import { useEffect, useRef, useState } from 'react'
 
 import { loadPolicyEngine, policyRequest, readableWasmError } from '@/lib/pgrolesExplorer.mjs'
 
+// Results belong to one policy text. Callers key this component by
+// `desiredYaml`, so an edit remounts it with nothing pending or displayed.
 export function PolicyAuthoring({ desiredYaml, basePath }) {
-  const [response, setResponse] = useState(null)
+  const [result, setResult] = useState(null)
   const [error, setError] = useState('')
   const [pending, setPending] = useState('')
   const requestNumber = useRef(0)
 
-  useEffect(() => {
-    requestNumber.current += 1
-    setResponse(null)
-    setError('')
-    setPending('')
-    return () => { requestNumber.current += 1 }
-  }, [desiredYaml])
+  // Abandon any request still loading the engine when the text changes.
+  useEffect(() => () => { requestNumber.current += 1 }, [])
 
   async function run(operation) {
     const request = ++requestNumber.current
     setPending(operation)
-    setResponse(null)
+    setResult(null)
     setError('')
     let engine
     try {
@@ -33,8 +30,7 @@ export function PolicyAuthoring({ desiredYaml, basePath }) {
     }
     if (requestNumber.current !== request) return
     try {
-      const result = engine[operation](policyRequest(desiredYaml))
-      setResponse({ result, source: desiredYaml })
+      setResult(engine[operation](policyRequest(desiredYaml)))
     } catch (failure) {
       setError(`Policy ${operation === 'compile' ? 'expansion' : 'validation'} failed: ${readableWasmError(failure)}`)
     } finally {
@@ -42,7 +38,6 @@ export function PolicyAuthoring({ desiredYaml, basePath }) {
     }
   }
 
-  const result = response?.source === desiredYaml ? response.result : null
   return (
     <section aria-label="Policy authoring" className="space-y-3 border-t p-4">
       <div className="flex flex-wrap gap-2">
