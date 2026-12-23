@@ -36,7 +36,11 @@ with `--no-exit-code`.
 Open the [explorer](/docs/explorer), choose **Open recorded review**, and select
 `review.pgroles.json`. It displays
 the CLI's recorded changes, SQL preview, phase analysis, findings, managed scope,
-provenance, and preflight evidence. Opening the file neither connects to a
+provenance, and preflight evidence. Long plans can be searched and
+filtered by kind or priority. Select a role to see what it belongs to, who
+belongs to it, and what it is granted directly; each name opens its own details.
+These are direct relationships, not the access a role inherits.
+Opening the file neither connects to a
 database nor recalculates the plan with the browser's current WASM version.
 Markdown and the artifact come from the same planning run.
 The viewer displays recorded provenance and fingerprints without authenticating

@@ -96,9 +96,11 @@ the functions for those are only under **own or hand out**. See
 It covers tables, views, materialized views, foreign tables, functions, foreign
 servers and foreign-data wrappers. It doesn't cover sequences, other databases,
 user mappings, default privileges on functions, which triggers a table has, or
-what a function or view does with its owner's rights. Logins that may not connect
-to the database are named but not drawn. Row security can hide rows from someone
-who may read a table, and the page says where it is on.
+what a function or view does with its owner's rights. Members of
+`pg_read_server_files`, `pg_write_server_files` and `pg_execute_server_program`
+can get around every grant, and the map doesn't mark them. Logins that may not
+connect to the database are named but not drawn. Row security can hide rows from
+someone who may read a table, and the page says where it is on.
 {% /callout %}
 
 You can also open the review file from `pgroles diff`, or the JSON from
