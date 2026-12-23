@@ -499,6 +499,8 @@ pub fn access_policy(policy: &Value, target: Option<&Value>, may_use: Allowed) -
         .collect();
     json!({
         "name": name(policy),
+        "uid": text(policy, "/metadata/uid"),
+        "generation": policy.pointer("/metadata/generation"),
         "displayName": text(policy, "/spec/displayName"),
         "description": text(policy, "/spec/description"),
         "database": text(policy, "/spec/postgresPolicyRef/name"),
