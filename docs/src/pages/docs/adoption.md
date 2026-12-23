@@ -104,7 +104,7 @@ Decide each role once:
 | You want to | Declare |
 | --- | --- |
 | Keep a role another system manages, with exactly these grants | `external: true`, and its grants under `grants` |
-| Keep it and whatever it holds | `external: true` and `preserve_undeclared_grants: true` |
+| Keep it and whatever it holds | `external: true`, and [preserve its undeclared grants](/docs/manifest-reference#preserving-undeclared-grants) |
 | Take its access away but leave the role | `external: true` and no grants |
 | Remove the role | an entry under [`retirements`](/docs/manifest-reference#retirements) |
 
