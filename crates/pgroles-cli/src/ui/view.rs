@@ -300,8 +300,8 @@ fn standing(plan: &Value, policy: Option<&Value>) -> (&'static str, String) {
             "waiting",
             format!(
                 "If you approve, the operator checks that the changes are still the same and \
-                 then runs them. You may not read {parent}, so this page can't tell whether \
-                 it is suspended or only observes."
+                 then runs them. You may not read {parent}, so it isn't known here \
+                 whether it is suspended or only observes."
             ),
         );
     };

@@ -1,5 +1,7 @@
 use super::demo::{Cluster, object, plan};
 use super::*;
+use crate::cluster::sha256_hex;
+use crate::decide::ATTEMPTS;
 use axum::body::Body;
 use tower::ServiceExt;
 
@@ -47,12 +49,12 @@ struct Page {
 impl Page {
     async fn new(cluster: Cluster) -> Self {
         let (client, cluster) = cluster.client();
-        let ui = Ui::new(client, "test".into(), "shop".into())
+        let caller = Caller::new(client, "test".into(), "shop".into())
             .await
             .expect("the fake cluster answers");
         Self {
             cluster,
-            ..Self::over(ui)
+            ..Self::over(Ui::with(caller))
         }
     }
 

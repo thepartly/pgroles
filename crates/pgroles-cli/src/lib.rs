@@ -9,7 +9,9 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 pub mod candidate;
+pub mod cluster;
 pub mod database;
+mod decide;
 pub mod ui;
 
 use pgroles_core::authoring::{PreparedPolicy, prepare_policy};
