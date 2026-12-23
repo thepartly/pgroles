@@ -272,13 +272,20 @@ test('a chosen theme survives reload and follows into other open tabs', async ({
   await page.goto('docs/quick-start/')
   const other = await context.newPage()
   await other.goto('docs/quick-start/')
-  const chooseTheme = async (tab, name) => {
+  // The menu animates open and closed. Until focus is inside it, Escape goes to
+  // the page and the menu stays open.
+  const openMenu = async (tab) => {
     await tab.getByRole('button', { name: 'Theme', exact: true }).click()
+    await expect(tab.locator('[role="menu"]:focus-within')).toBeVisible()
+  }
+  const chooseTheme = async (tab, name) => {
+    await openMenu(tab)
     await tab.getByRole('menuitemradio', { name, exact: true }).click()
+    await expect(tab.getByRole('menu')).toBeHidden()
   }
   const expectTheme = async (tab, name) => {
     await expect(tab.locator('html')).toHaveAttribute('data-theme', name.toLowerCase())
-    await tab.getByRole('button', { name: 'Theme', exact: true }).click()
+    await openMenu(tab)
     await expect(tab.getByRole('menuitemradio', { name, exact: true })).toHaveAttribute('aria-checked', 'true')
     await tab.keyboard.press('Escape')
     await expect(tab.getByRole('menu')).toBeHidden()
