@@ -21,7 +21,12 @@ const PRIVILEGES: [&str; 7] = [
 
 /// What pgroles says, one fact a line, in the words of `ask_postgres`.
 fn ask_pgroles(map: &AccessMap) -> BTreeSet<String> {
-    let access = Access::new(map.clone());
+    let mut map = map.clone();
+    // A schema names only some of its creators, and other roles on the server
+    // could take the places of ours.
+    map.roles
+        .retain(|role| role.superuser || ["map_", "pg_"].iter().any(|p| role.name.starts_with(p)));
+    let access = Access::new(map);
     let view = access.view();
     let ours = |name: &str| name.starts_with("map_") || name == "public";
     let on_tables = PRIVILEGES.map(|name| (name, bits::of(name)));
