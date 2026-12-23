@@ -132,8 +132,13 @@ fn documented_bundles_compose() {
                 continue;
             }
             checked += 1;
-            if let Err(error) = pgroles_cli::validate_bundle_file(&dir.path().join(file)) {
-                failures.push(format!("{name}: {file}: {error:#}"));
+            match pgroles_cli::validate_bundle_file(&dir.path().join(file)) {
+                Ok(validated) => {
+                    for violation in &validated.composed.scope_violations {
+                        failures.push(format!("{name}: {file}: {violation}"));
+                    }
+                }
+                Err(error) => failures.push(format!("{name}: {file}: {error:#}")),
             }
         }
     }
@@ -147,6 +152,20 @@ fn documented_bundles_compose() {
         "documented bundles do not compose:\n  {}",
         failures.join("\n  ")
     );
+}
+
+#[test]
+fn shipped_example_bundles_compose_under_strict_scope() {
+    let examples = repo_root().join("examples/microservices");
+    for file in ["pgroles.bundle.yaml", "pgroles.bootstrap.yaml"] {
+        let validated = pgroles_cli::validate_bundle_file(&examples.join(file))
+            .unwrap_or_else(|error| panic!("{file}: {error:#}"));
+        assert_eq!(
+            validated.bundle.scope_enforcement,
+            pgroles_core::composition::ScopeEnforcement::Strict,
+            "{file}"
+        );
+    }
 }
 
 mod regressions {
