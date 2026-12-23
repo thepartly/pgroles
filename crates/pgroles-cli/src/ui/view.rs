@@ -4,6 +4,9 @@
 //! decide whether something waits for a person, and what a decision on it would
 //! lead to, live here rather than in the page so they can be tested.
 
+use std::collections::BTreeSet;
+
+use pgroles_core::manifest::{ExpandedManifest, PolicyManifest, expand_manifest};
 use serde_json::{Value, json};
 
 use crate::candidate::{Condition, find_condition, string_at};
@@ -157,6 +160,8 @@ pub fn policy(policy: &Value) -> Value {
     let (tone, state) = policy_state(policy);
     json!({
         "name": name(policy),
+        "uid": policy["metadata"]["uid"],
+        "generation": policy["metadata"]["generation"],
         "mode": if never_executes(policy) { "observe" } else { "apply" },
         "approval": approval(policy),
         "reconciliation": text(policy, "/spec/reconciliation_mode")
@@ -170,6 +175,75 @@ pub fn policy(policy: &Value) -> Value {
         "reconciledAt": text(policy, "/status/last_successful_reconcile_time"),
         "warnings": policy.pointer("/status/plan_warnings").cloned().unwrap_or(json!([])),
     })
+}
+
+/// The policy's content as the operator reads it. A password source is the one
+/// part that a manifest spells differently, so it is left out here.
+fn content(spec: &Value) -> Result<(PolicyManifest, ExpandedManifest), String> {
+    let mut spec = spec.clone();
+    let roles = spec.pointer_mut("/roles").and_then(Value::as_array_mut);
+    for role in roles.into_iter().flatten() {
+        if let Some(role) = role.as_object_mut() {
+            role.remove("password");
+        }
+    }
+    let manifest: PolicyManifest =
+        serde_json::from_value(spec).map_err(|error| error.to_string())?;
+    let expanded = expand_manifest(&manifest).map_err(|error| error.to_string())?;
+    Ok((manifest, expanded))
+}
+
+/// What a policy declares, with its profiles worked out into roles and grants.
+pub fn declared(policy: &Value) -> Value {
+    let spec = &policy["spec"];
+    let secrets: BTreeSet<&str> = [&spec["connection"]["secretRef"]]
+        .into_iter()
+        .chain(
+            spec["connection"]["params"]
+                .as_object()
+                .into_iter()
+                .flat_map(|params| params.values()),
+        )
+        .filter_map(|reference| reference["name"].as_str())
+        .collect();
+    let mut shown = json!({
+        "uid": policy["metadata"]["uid"],
+        "generation": policy["metadata"]["generation"],
+        "interval": text(policy, "/spec/interval").unwrap_or_else(|| "5m".to_string()),
+        "secrets": secrets,
+        "transfersOwners": flag(policy, "/spec/allow_schema_owner_transfers"),
+    });
+    let (manifest, expanded) = match content(spec) {
+        Ok(content) => content,
+        Err(error) => {
+            shown["error"] = json!(error);
+            return shown;
+        }
+    };
+    let defaults: Vec<Value> = expanded
+        .default_privileges
+        .iter()
+        .map(|rule| {
+            let scope = rule.resolved_scope().ok();
+            json!({
+                "owner": rule.owner.as_ref().or(manifest.default_owner.as_ref()),
+                "schema": scope.as_ref().and_then(|scope| scope.schema()),
+                "grant": rule.grant,
+            })
+        })
+        .collect();
+    let schemas: Vec<Value> = expanded
+        .schemas
+        .iter()
+        .map(|schema| json!({"name": schema.name, "owner": schema.owner}))
+        .collect();
+    shown["schemas"] = json!(schemas);
+    shown["roles"] = json!(expanded.roles);
+    shown["memberships"] = json!(expanded.memberships);
+    shown["grants"] = json!(expanded.grants);
+    shown["defaults"] = json!(defaults);
+    shown["retirements"] = json!(manifest.retirements);
+    shown
 }
 
 // ---------------------------------------------------------------------------

@@ -77,7 +77,7 @@ button.go{background:var(--go);border-color:var(--go);color:var(--on-go)}
 .facts{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 18px;margin:0;font-size:14px}
 .facts dt{color:var(--soft)}.facts dd{margin:0;overflow-wrap:anywhere}
 .request{padding:14px 16px;display:grid;gap:8px}
-.request .row{display:flex;gap:14px;justify-content:space-between;align-items:baseline}
+.request .row,.detail .row,.declares .row{display:flex;gap:14px;justify-content:space-between;align-items:baseline}
 .request p{overflow-wrap:anywhere}
 .left{font:600 20px/1.2 var(--display);white-space:nowrap}
 .meter{height:4px;background:var(--line);overflow:hidden;border-radius:2px}
@@ -90,9 +90,6 @@ form{display:grid;gap:16px}
 .presets{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
 .presets button{padding:0 6px}
 .presets button[aria-pressed=true]{background:var(--go);color:var(--on-go);border-color:var(--go)}
-.policies{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(min(100%,400px),1fr))}
-.policy{padding:16px;display:grid;gap:9px;align-content:start}
-.policy .row{display:flex;justify-content:space-between;gap:12px;align-items:baseline}
 .state{font-size:14px;font-weight:500;text-align:right}
 .state.good{color:var(--teal)}.state.warn,.state.bad{color:var(--amber)}.state.quiet{color:var(--soft)}
 .empty{padding:28px 24px;display:grid;gap:6px}
@@ -101,7 +98,55 @@ dialog::backdrop{background:#0009}
 .check{display:flex;gap:10px;align-items:flex-start}
 #told{position:fixed;inset:auto 14px 18px;margin:auto;width:fit-content;max-width:min(680px,calc(100% - 28px));background:var(--ink);color:var(--bg);padding:11px 16px;border-radius:6px;overflow-wrap:anywhere;z-index:2}
 footer{max-width:1360px;margin:auto;padding:0 clamp(14px,2.5vw,32px) 28px;color:var(--soft);font-size:13px}
+#map-body{display:grid;gap:14px}
+.read-at{margin-left:auto;display:flex;gap:10px;align-items:center}
+.item .state{text-align:left}
+.actions button{display:inline-flex;gap:8px;align-items:center}
+.tools{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:end}
+.tools .field{width:min(100%,166px)}
+.key{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px;color:var(--soft)}
+.key>span{display:inline-flex;gap:6px;align-items:center}
+.key i{width:15px;height:15px;border-radius:3px;border:2px solid transparent}
+.wide{display:grid;grid-template-columns:minmax(0,1fr) minmax(310px,380px);gap:20px;align-items:start}
+.crumbs{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--line);min-height:50px}
+.crumbs button{min-height:34px;padding:0 12px}
+#map{display:grid;gap:14px}
+#grid{position:relative;overflow:auto;height:min(68vh,720px);cursor:pointer}
+#grid canvas{position:sticky;top:0;left:0;display:block}
+#grid:focus-visible{outline-offset:-3px}
+#says{padding:9px 14px;border-top:1px solid var(--line);font-size:14px;min-height:40px}
+#why{position:sticky;top:16px;max-height:calc(100vh - 32px);overflow:auto}
+.reach{display:grid;margin:0 -8px}
+.reach button{border:0;background:none;display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 10px;align-items:center;text-align:left;padding:6px 8px;min-height:44px;font-weight:400;overflow-wrap:anywhere}
+.reach button:hover:not(:disabled){background:var(--well)}
+.reach small{display:block;color:var(--soft);font-size:13px;line-height:1.35}
+.rights{display:inline-flex;gap:3px}
+.right{width:22px;height:22px;border-radius:4px;display:grid;place-items:center;font:600 12px/1 var(--sans);border:1.5px solid transparent}
+.right.none{color:var(--line)}.right.has{background:var(--teal);color:var(--panel)}
+.right.some{background:var(--teal-bg);border-color:var(--teal-line);color:var(--teal)}
+.right.set{border:1.5px dashed var(--teal);color:var(--teal)}
+.c .right.has{background:var(--c3)}.c .right.some{background:var(--amber-bg);border-color:var(--amber-line);color:var(--amber)}.c .right.set{border-color:var(--amber);color:var(--amber)}
+.routes{display:grid;gap:12px}
+.web{display:block;width:100%;height:auto}
+.web rect{fill:var(--well);stroke:var(--line)}.web text{fill:var(--ink);font:500 13px var(--sans)}
+.web path{fill:none;stroke:var(--line);stroke-width:1.5}.web .off{stroke-dasharray:5 4}.web .admin,.web path.admin.on{stroke:var(--amber);stroke-width:2;stroke-dasharray:1 5;stroke-linecap:round}
+.web .on rect{fill:var(--teal-bg);stroke:var(--teal)}.web path.on{stroke:var(--teal);stroke-width:2.5}
+.reach.still>div{display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 10px;align-items:center;padding:5px 8px}
+.reach .takes{color:var(--amber)}
+.key .k1{background:var(--l1)}.key .k2{background:var(--l2)}.key .k3{background:var(--l3)}
+.key.c .k1{background:var(--c1)}.key.c .k2{background:var(--c2)}.key.c .k3{background:var(--c3)}
+.key .edge{border:3px solid var(--l3);background:var(--l1)}.key.c .edge{border-color:var(--c3);background:var(--c1)}
+.key .corner{border:0;border-radius:0;background:linear-gradient(45deg,transparent 50%,var(--amber) 50%)}
+.declares{display:grid;gap:18px}
+.declares>section{display:grid;gap:6px;border-top:1px solid var(--line);padding-top:14px}
+.given{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 12px;padding:6px 0;overflow-wrap:anywhere}
+.given .rights{grid-row:span 2}
+.tag{font-size:13px;color:var(--soft);border:1px solid var(--line);border-radius:4px;padding:0 6px;margin-left:6px;white-space:nowrap}
+:root{--c1:light-dark(#fcd34d,#5c3a0b);--c2:light-dark(#d97706,#d18a1b);--c3:light-dark(#78350f,#fde68a)}
+:root{--l1:light-dark(#86d5ca,#1a5a54);--l2:light-dark(#1f9d92,#2ba99c);--l3:light-dark(#0b4a45,#a7f3e6)}
 @media(max-width:860px){.split,.split.form{grid-template-columns:minmax(0,1fr)}#ask{position:static}.who{margin:0;width:100%;border-top:1px solid var(--line)}nav button{padding:0 8px}}
+@media(max-width:860px){nav button{white-space:nowrap;flex:none}.tools{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}#tabs{overflow-x:auto}}
+@media(max-width:1080px){.wide{grid-template-columns:minmax(0,1fr)}#why{position:static;max-height:none}#grid{height:min(60vh,560px)}}
 </style>
 </head>
 <body>
@@ -129,7 +174,28 @@ footer{max-width:1360px;margin:auto;padding:0 clamp(14px,2.5vw,32px) 28px;color:
       <button class="go" id="ask-go">Ask for access</button>
     </form>
   </section>
-  <section id="policies" role="tabpanel" aria-labelledby="tab-policies" hidden></section>
+  <section id="map" role="tabpanel" aria-labelledby="tab-map" hidden>
+    <div class="tools">
+      <div class="field"><label for="source">Database</label><select id="source"></select></div>
+      <div class="field"><label for="lens">Show who can</label><select id="lens"></select></div>
+      <div class="field"><label for="only">Narrow to those who</label><select id="only"></select></div>
+      <div class="field"><label for="find-role">Find a login</label><input id="find-role" type="search" spellcheck="false" autocomplete="off"></div>
+      <div class="field"><label for="find-place">Find a schema or table</label><input id="find-place" type="search" spellcheck="false" autocomplete="off"></div>
+      <div class="field"><label for="order">Order</label><select id="order"><option value="alike">Similar access together</option><option value="name">By name</option></select></div>
+      <div class="actions"><button type="button" id="open-file">Open a review file…</button><input type="file" id="file" accept=".json" hidden></div>
+    </div>
+    <div id="map-missing" hidden></div>
+    <div id="map-body" hidden>
+      <div class="wide">
+        <div class="panel"><div class="crumbs" id="crumbs"></div>
+          <div id="grid" tabindex="0" role="application" aria-label="Map of access. Arrow keys move, Enter opens, Escape goes back." aria-describedby="says"><div id="size"><canvas id="ink"></canvas></div></div>
+          <p id="says" role="status"></p></div>
+        <div class="panel" id="why"></div>
+      </div>
+      <div class="key" id="key"></div>
+    </div>
+  </section>
+  <section id="policies" role="tabpanel" aria-labelledby="tab-policies" class="split" hidden><div id="policy-list"></div><div id="policy" class="panel"></div></section>
 </main>
 <footer>Names are the ones recorded on each object. They are only verified where the pgroles admission policies are installed.</footer>
 <dialog id="confirm" aria-labelledby="confirm-title"><form>
@@ -210,8 +276,8 @@ const tick = () => {
 
 // ---- What is there ----
 
-const TABS = { plans: 'Plans', access: 'Temporary access', policies: 'Policies' };
-let me, space, all, drawn = '', tab = TABS[store.get('tab')] ? store.get('tab') : 'plans', chosen = store.get('plan');
+const TABS = { plans: 'Plans', access: 'Temporary access', map: 'Who has access', policies: 'Policies' };
+let me, space, all, drawn = '', tab = TABS[store.get('tab')] ? store.get('tab') : 'plans', chosen = store.get('plan'), chosenPolicy = store.get('policy');
 
 let telling;
 const tell = text => {
@@ -523,45 +589,152 @@ $('ask').addEventListener('submit', async event => {
   await load();
 });
 
+/* {model} */
+/* {map} */
 // ---- Policies ----
 
-const drawPolicies = () => {
-  const { items } = all.policies;
-  const rank = { bad: 0, warn: 1, quiet: 2, good: 3 };
+/** What policies declare, by UID and generation. */
+const declarations = new Map();
+/** The lists that are shown in full. */
+const unfolded = new Set();
+const versionOf = ({ uid, generation }) => `${uid} ${generation}`;
+const readPolicy = async policy => {
+  const version = versionOf(policy);
+  if (declarations.has(version)) return;
+  declarations.set(version, {});
+  try {
+    const found = await call('GET', at(space, 'policies', policy.name));
+    if (versionOf(found) === version) declarations.set(version, found); else declarations.delete(version);
+  } catch (error) { declarations.set(version, { error: error.message }); }
+  drawn = '';
+  draw();
+};
+const drawPolicyList = () => {
+  const { items } = all.policies, rank = { bad: 0, warn: 1, quiet: 2, good: 3 };
   const urgent = policy => policy.notices.length ? 0 : rank[policy.tone];
-  $('policies').replaceChildren(...[missing(all.policies),
-    !items.length && !all.policies.missing && h('div.panel.empty', {}, h('h2', {}, `No policies in ${space}`), h('p.soft', {}, 'A PostgresPolicy says who has access to a database.')),
-    h('div.policies', {}, [...items].sort((a, b) => urgent(a) - urgent(b) || a.name.localeCompare(b.name)).map(policy =>
-      h('article.panel.policy', {},
-        h('div.row', {}, h('h3', {}, policy.name), h('span.state.' + policy.tone, {}, policy.state)),
-        policy.message && h('p.note.warn', {}, policy.message),
-        policy.notices.map(({ type, message }) => h('div.note.warn', {}, h('b', {}, type), message && h('p', {}, message))),
-        policy.warnings.map(text => h('p.note', {}, text)),
-        h('p.small.soft', {}, policy.mode === 'observe' ? 'Only observes, never runs SQL' : policy.approval === 'manual' ? 'Runs plans that someone approved' : 'Runs its own plans', `, ${policy.reconciliation}`),
-        policy.reconciledAt && h('p.small.soft', {}, 'Last succeeded ', ago(policy.reconciledAt)))))].filter(Boolean));
+  $('policy-list').replaceChildren(...[missing(all.policies),
+    h('section.group', {}, [...items].sort((a, b) => urgent(a) - urgent(b) || a.name.localeCompare(b.name)).map(policy =>
+      h('button.item', { id: 'policy-' + policy.name, 'aria-current': policy.name === chosenPolicy, onclick: () => { showPolicy(policy.name); if ($('policy').getBoundingClientRect().top > innerHeight / 2) $('policy').scrollIntoView(); } },
+        h('b', {}, policy.name), h('span.state.' + (policy.notices.length ? 'warn' : policy.tone), {}, policy.notices.length ? policy.notices[0].type : policy.state))))].filter(Boolean));
+};
+const showPolicy = name => { chosenPolicy = name; store.set('policy', name); drawn = ''; draw(); };
+
+const KINDS = { table: 'table', view: 'view', materialized_view: 'materialized view', sequence: 'sequence', function: 'function', procedure: 'procedure', routine: 'routine', type: 'type', schema: 'schema', database: 'database' };
+const lower = privileges => and(privileges.map(name => name.toLowerCase()));
+/** Squares for what a policy gives on the tables of a schema. */
+const declaredRights = grants => h('span.rights', { 'aria-hidden': true }, USES.map(([letter, , bit]) => {
+  const giving = grants.filter(({ object, privileges }) => object.type === 'table' && privileges.some(name => BITS[name] === bit));
+  const kind = giving.some(({ object }) => (object.name ?? '*') === '*') ? 'has' : giving.length ? 'some' : 'none';
+  return h('span.right.' + kind, {}, kind === 'none' ? '·' : letter);
+}));
+const onWhat = ({ type, name }) => type === 'schema' ? 'the schema' : (name ?? '*') === '*' ? `every ${KINDS[type] ?? type}` : `${KINDS[type] ?? type} ${name}`;
+const isGiven = ({ ensure }) => ensure !== 'absent';
+const some = (key, items, one, max = 12) => {
+  const isOpen = unfolded.has(key) || items.length <= max;
+  return [(isOpen ? items : items.slice(0, max)).map(one), !isOpen && h('p', {}, h('button', { type: 'button', id: 'all-' + key, onclick: () => { unfolded.add(key); drawn = ''; draw(); } }, `Show all ${items.length.toLocaleString()}`))];
+};
+
+const drawDeclaredSchema = ({ schemas, grants, defaults }, name) => {
+  const owner = schemas.find(schema => schema.name === name)?.owner;
+  const here = grants.filter(({ object }) => isGiven(object) && (object.type === 'schema' ? object.name : object.schema) === name);
+  const byRole = [...Map.groupBy(here.filter(isGiven), ({ role }) => role)].sort(([a], [b]) => a.localeCompare(b));
+  const next = Map.groupBy(defaults.filter(({ schema }) => schema === name), ({ owner }) => owner);
+  const onMap = model?.schemas.some(schema => schema.name === name);
+  return h('section', {},
+    h('div.row', {}, h('h3', {}, name, owner && h('span.soft.small', {}, ` owned by ${owner}`)), onMap && h('button', { type: 'button', onclick: () => showSchema(name) }, `Who has access in ${sources[view.source].title}`)),
+    some('schema-' + name, byRole, ([role, grants]) => h('div.given', {}, declaredRights(grants), h('b', {}, role),
+      h('p.small.soft', {}, capital(grants.map(({ object, privileges }) => `${lower(privileges)} on ${onWhat(object)}`).join('; '))))),
+    [...next].map(([creator, rules]) => {
+      const gives = rules.flatMap(({ grant }) => grant).filter(isGiven);
+      return gives.length > 0 && h('p.small', {}, h('b', {}, `When ${creator ?? 'the default owner'} creates something here: `),
+        [...Map.groupBy(gives, ({ role }) => role)].map(([role, rules]) => `${role} gets ${rules.map(({ privileges, on_type }) => `${lower(privileges)} on a ${KINDS[on_type] ?? on_type}`).join(', ')}`).join('; ') + '.');
+    }),
+    !byRole.length && h('p.small.soft', {}, 'The policy gives nobody access here.'));
+};
+const FLAGS = [['login', 'login'], ['superuser', 'superuser'], ['createrole', 'creates roles'], ['createdb', 'creates databases'], ['replication', 'replication'], ['bypassrls', 'bypasses row security']];
+const drawDeclaredRole = ({ memberships }) => role => {
+  const of = memberships.flatMap(({ role: name, members }) => members.filter(member => member.name === role.name).map(member => ({ ...member, role: name })));
+  const uses = of.filter(({ inherit, admin }) => inherit !== false || !admin), hands = of.filter(({ admin }) => admin);
+  return h('div', {}, h('p', {}, h('b', {}, role.name), FLAGS.filter(([key]) => role[key]).map(([, text]) => h('span.tag', {}, text)), role.external && h('span.tag', {}, 'managed elsewhere'), role.isMember && h('span.tag', {}, 'only a member')),
+    h('p.small.soft', {}, [role.comment, uses.length && `In ${and(uses.map(({ role, inherit }) => role + (inherit === false ? ' (with SET ROLE)' : '')))}`, hands.length && `Can hand out ${and(hands.map(({ role }) => role))}`,
+      role.connection_limit != null && role.connection_limit >= 0 && `At most ${plural(role.connection_limit, 'connection')}`, role.config && Object.keys(role.config).length > 0 && `Sets ${and(Object.keys(role.config))}`].filter(Boolean).map(text => text.replace(/\.$/, '')).join('. ')));
+};
+const drawDeclared = policy => {
+  const found = declarations.get(versionOf(policy));
+  if (!found) readPolicy(policy);
+  if (found?.error) return h('p.note.warn', {}, `What it declares can’t be shown: ${found.error}`);
+  if (!found?.roles) return h('p.soft', {}, 'Reading what it declares…');
+  const { schemas, roles, grants, defaults, memberships, retirements } = found, known = new Set(roles.map(({ name }) => name));
+  const names = [...new Set([...schemas.map(({ name }) => name), ...grants.map(({ object }) => object.type === 'schema' ? object.name : object.schema), ...defaults.map(({ schema }) => schema)].filter(Boolean))].sort();
+  const members = [...new Set(memberships.flatMap(({ members }) => members.map(({ name }) => name)))].filter(name => !known.has(name)).map(name => ({ name, isMember: true }));
+  const people = [...roles, ...members].sort((a, b) => !!b.login - !!a.login || a.name.localeCompare(b.name));
+  const absent = [...grants.filter(rule => !isGiven(rule)).map(({ role, privileges, object }) => `${role} never has ${lower(privileges)} on ${onWhat(object)}${object.schema ? ` in ${object.schema}` : ''}`),
+    ...defaults.flatMap(({ owner, schema, grant }) => grant.filter(rule => !isGiven(rule)).map(({ role, privileges, on_type }) => `${role} never gets ${lower(privileges)} on a ${KINDS[on_type] ?? on_type} that ${owner} creates${schema ? ` in ${schema}` : ''}`)),
+    ...retirements.map(({ role, reassign_owned_to }) => `${role} is removed${reassign_owned_to ? `, and what it owns goes to ${reassign_owned_to}` : ''}`)];
+  const everywhere = [...grants.filter(rule => isGiven(rule) && rule.object.type === 'database').map(({ role, privileges, object }) => `${role} can ${lower(privileges)} on database ${object.name}`),
+    ...defaults.filter(({ schema }) => !schema).flatMap(({ owner, grant }) => grant.filter(isGiven).map(({ role, privileges, on_type }) => `${role} gets ${lower(privileges)} on every ${KINDS[on_type] ?? on_type} that ${owner} creates, in any schema`))];
+  const lines = (title, key, texts) => texts.length > 0 && h('section', {}, h('h3', {}, title), some(key, texts, text => h('p', {}, text)));
+  return h('div.declares', {},
+    some('schemas', names, name => drawDeclaredSchema(found, name), 8),
+    lines('In the whole database', 'everywhere', everywhere),
+    people.length > 0 && h('section', {}, h('h3', {}, plural(people.length, 'role')), some('roles', people, drawDeclaredRole(found), 20)),
+    lines('Removed or kept away', 'absent', absent));
+};
+const EVERY = policy => { const { interval } = declarations.get(versionOf(policy)) ?? {}; return interval ? ` every ${interval}` : ''; };
+const KEEPS = { authoritative: 'It takes away access that it manages and doesn’t declare.', additive: 'It only ever adds access.', adopt: 'It manages the roles it declares, and never drops others.' };
+const drawPolicy = () => {
+  const { items } = all.policies;
+  const policy = items.find(({ name }) => name === chosenPolicy) ?? items[0];
+  if (!policy) {
+    $('policy').replaceChildren(h('div.empty', {}, h('h2', {}, `No policies in ${space}`), h('p.soft', {}, 'A PostgresPolicy says who has access to a database.')));
+    return;
+  }
+  chosenPolicy = policy.name;
+  const declared = declarations.get(versionOf(policy)) ?? {}, order = Object.keys(STATES);
+  const plans = all.plans.items.filter(plan => plan.policy === policy.name).sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state) || newest('created')(a, b));
+  const open = plans.filter(({ state }) => state !== 'past'), lent = all.accessPolicies.items.filter(({ database }) => database === policy.name);
+  $('policy').replaceChildren(h('div.detail', {},
+    h('div.row', {}, h('h2', {}, policy.name), h('span.state.' + policy.tone, {}, policy.state)),
+    h('p.say', {}, policy.mode === 'observe' ? `The operator compares the database with this policy${EVERY(policy)}, and never changes it.`
+      : `The operator compares the database with this policy${EVERY(policy)}. ${policy.approval === 'manual' ? 'Changes wait until someone approves the plan.' : 'It makes the changes by itself.'} ${KEEPS[policy.reconciliation] ?? ''}`),
+    policy.message && h('p.note.warn', {}, policy.message),
+    policy.notices.map(({ type, message }) => h('div.note.warn', {}, h('b', {}, type), message && h('p', {}, message))),
+    policy.warnings.map(text => h('p.note', {}, text)),
+    (open.length > 0 || lent.length > 0) && h('div.actions', {},
+      open.slice(0, 3).map(plan => h('button', { type: 'button', onclick: () => { chosen = plan.name; store.set('plan', chosen); openTab('plans'); } }, plan.candidate ? `Proposal ${plan.candidate}` : STATES[plan.state] === STATES.waiting ? 'Plan waiting for approval' : 'Latest plan', ' ', tally(plan))),
+      lent.map(({ name, displayName }) => h('button', { type: 'button', onclick: () => { ask.policy = name; openTab('access'); } }, `Ask for: ${displayName ?? name}`))),
+    drawDeclared(policy),
+    h('dl.facts', {},
+      policy.reconciledAt && [h('dt', {}, 'Last succeeded'), h('dd', {}, ago(policy.reconciledAt))],
+      declared.secrets?.length > 0 && [h('dt', {}, 'Connects with'), h('dd', {}, `Secret ${and(declared.secrets)}`)],
+      h('dt', {}, 'Reconciliation'), h('dd', {}, policy.reconciliation),
+      declared.transfersOwners && [h('dt', {}, 'Schema owners'), h('dd', {}, 'may be changed by it')])));
 };
 
 // ---- Everything ----
 
+const openTab = name => { tab = name; store.set('tab', tab); drawn = ''; draw(); };
 const drawTabs = () => {
   const waits = { plans: all?.plans.items, access: all?.requests.items };
-  $('tabs').replaceChildren(...Object.entries(TABS).map(([name, title]) => {
+  $('tabs').replaceChildren(...Object.entries(TABS).filter(([name]) => !me?.noCluster || name === 'map').map(([name, title]) => {
     const n = waits[name]?.filter(({ state }) => state === 'waiting').length;
-    return h('button', { id: 'tab-' + name, type: 'button', role: 'tab', 'aria-selected': name === tab, 'aria-controls': name, onclick: () => { tab = name; store.set('tab', tab); drawn = ''; draw(); } },
+    return h('button', { id: 'tab-' + name, type: 'button', role: 'tab', 'aria-selected': name === tab, 'aria-controls': name, onclick: () => openTab(name) },
       title, n > 0 && h('span.count', { title: 'Waiting for approval' }, n));
   }));
-  for (const name of Object.keys(TABS)) $(name).hidden = !all || name !== tab;
+  for (const name of Object.keys(TABS)) $(name).hidden = !(all || me?.noCluster) || name !== tab;
 };
 const draw = () => {
+  if (me.noCluster) { drawTabs(); drawMap(); return; }
   if (!all) return;
-  const now = JSON.stringify([all, tab, chosen]);
+  const now = JSON.stringify([all, tab, chosen, chosenPolicy]);
   if (now !== drawn) {
     const focused = document.activeElement?.id;
     drawTabs();
     if (tab === 'plans') { drawPlan(); drawPlanList(); }
     if (tab === 'access') { drawRequests(); drawAsk(); }
-    if (tab === 'policies') drawPolicies();
-    drawn = JSON.stringify([all, tab, chosen]);
+    if (tab === 'map') drawMap();
+    if (tab === 'policies') { drawPolicy(); drawPolicyList(); }
+    drawn = JSON.stringify([all, tab, chosen, chosenPolicy]);
     if (focused && document.activeElement?.id !== focused) $(focused)?.focus({ preventScroll: true });
   }
   tick();
@@ -569,7 +742,7 @@ const draw = () => {
 $('namespace').onchange = event => {
   space = event.target.value;
   store.set('namespace', space);
-  chosen = null;
+  chosen = chosenPolicy = null;
   all = null;
   drawTabs();
   load();
@@ -578,12 +751,20 @@ $('namespace').onchange = event => {
 const start = async () => {
   drawTabs();
   try { me = await call('GET', 'me'); } catch (error) { trouble(error); return; }
+  setInterval(tick, 1000);
+  if (me.noCluster) {
+    tab = 'map';
+    $('namespace').parentElement.hidden = true;
+    $('who').textContent = 'No cluster, only a database';
+    $('who').title = me.noCluster;
+    draw();
+    return;
+  }
   const remembered = store.get('namespace');
   space = me.namespaces.includes(remembered) ? remembered : me.namespace;
   $('namespace').replaceChildren(...me.namespaces.map(name => h('option', { value: name, selected: name === space }, name)));
   $('who').textContent = me.demo ? `Demo with made-up data. You are ${me.user}.` : `${me.user} on ${me.context}`;
   await load();
-  setInterval(tick, 1000);
   setInterval(() => { if (!document.hidden) load(); }, 3000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
 };

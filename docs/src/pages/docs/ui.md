@@ -1,9 +1,9 @@
 ---
 title: Review in a browser
-description: Run pgroles ui to decide plans and handle temporary access requests with your own kubeconfig.
+description: Run pgroles ui to decide plans, handle temporary access requests and see who has access to a database.
 ---
 
-Read a plan's SQL, decide it, and ask for or approve temporary access from a page on your own machine. {% .lead %}
+Decide plans, handle temporary access, and see who can reach which tables, from a page on your own machine. {% .lead %}
 
 ---
 
@@ -31,9 +31,55 @@ pgroles ui --demo
 |---|---|
 | Plans | Read each plan's changes and SQL, and approve or deny the ones waiting for a person. Candidate plans are included. |
 | Temporary access | Ask for access, approve or deny requests, and end access early. |
-| Policies | See whether each policy matches its database, and any condition that needs attention. |
+| Who has access | See what every login can do in every schema, and why. Needs `--database-url` or a review file. |
+| Policies | See whether each policy matches its database, any condition that needs attention, and the roles, grants, memberships and default privileges it declares once its profiles are expanded. |
 
 The page refreshes every few seconds and shows one namespace at a time.
+
+## Who has access
+
+Give the page a database, with or without a cluster:
+
+```shell
+pgroles ui --database-url postgres://me@db.internal/orders
+```
+
+pgroles reads the catalogs in one read-only transaction and changes nothing. Any
+role that may connect can do this. The database doesn't have to be managed by
+pgroles.
+
+The map has a row for each login and a column for each schema, with similar
+access side by side. Choose what it shows:
+
+| Show who can | What it covers |
+|---|---|
+| use the tables | Reading, changing and deleting rows, now or after `SET ROLE`. |
+| own or hand out | Owning the schema or its tables, creating tables, and giving access to others through `ADMIN` or a grant option. |
+| use the next table | What a table gets when it is created now, from default privileges. |
+
+Click a square to see the memberships and grants behind it, a login to list all
+its access, or a schema to split it into tables. Tables with the same owner and
+grants share a column. Arrow keys, Enter and Escape work too.
+
+An orange corner points out what the squares alone would hide:
+
+- Under **use the tables**, the login could give itself more, because it owns the
+  table or has `ADMIN` on a role with more access.
+- Under **use the next table**, the login can use a table that is there today but
+  gets nothing on the next one. Default privileges belong to the role that
+  creates the table, so look at which role that is.
+
+{% callout title="What the map leaves out" %}
+It covers tables, views, materialized views and foreign tables. It doesn't cover
+sequences, functions, other databases, or what a function or view does with its
+owner's rights. Logins that may not connect to the database are named but not
+drawn. Row security can hide rows from someone who may read a table, and the
+page says where it is on.
+{% /callout %}
+
+You can also open the review file from `pgroles diff`. It stays in your browser.
+Review files don't name tables, owners or schema usage, so a grant on one table
+looks the same as a grant on all of them.
 
 ## What happens when you decide
 
@@ -78,4 +124,6 @@ read. Approvers of large plans also need `get` on ConfigMaps in the namespace.
 | `--port` | Port on `127.0.0.1` (default: `8432`) |
 | `-n`, `--namespace` | Namespace to show first (default: the context's namespace) |
 | `--context` | Kubeconfig context to use instead of the current one |
+| `--database-url` | Database to show who has access to. `DATABASE_URL` is not read. |
+| `--auth` | Get a short-lived password for `--database-url` from a token provider, as for [other commands](/docs/cli) |
 | `--demo` | Use made-up data and connect to nothing |

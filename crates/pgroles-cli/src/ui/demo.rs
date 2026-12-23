@@ -567,13 +567,73 @@ fn requests(namespace: &str) -> Vec<Object> {
 }
 
 pub fn client() -> Client {
+    // It declares more or less what the small made-up database holds.
     let orders = json!({
+        "connection": {"secretRef": {"name": "orders-db"}},
+        "interval": "5m",
         "mode": "apply",
         "approval": "manual",
+        "default_owner": "orders-owner",
+        "profiles": {
+            "viewer": {
+                "grants": [
+                    {"privileges": ["USAGE"], "object": {"type": "schema"}},
+                    {"privileges": ["SELECT"], "object": {"type": "table", "name": "*"}},
+                    {"privileges": ["SELECT"], "object": {"type": "view", "name": "*"}},
+                ],
+                "default_privileges": [{"privileges": ["SELECT"], "on_type": "table"}],
+            },
+            "editor": {
+                "grants": [
+                    {"privileges": ["INSERT", "UPDATE"], "object": {"type": "table", "name": "*"}},
+                    {"privileges": ["USAGE"], "object": {"type": "sequence", "name": "*"}},
+                ],
+                "default_privileges": [
+                    {"privileges": ["INSERT", "UPDATE"], "on_type": "table"},
+                ],
+            },
+        },
+        "schemas": [
+            {"name": "orders", "owner": "orders-owner", "profiles": ["viewer", "editor"]},
+        ],
         "roles": [
             {"name": "ana", "login": true},
             {"name": "ben", "login": true},
             {"name": "cleo", "login": true},
+            {"name": "dana", "login": true},
+            {"name": "orders-app", "login": true, "password": {"generate": {}},
+             "connection_limit": 40, "comment": "The orders service"},
+            {"name": "orders-migrator", "login": true, "external": true},
+            {"name": "orders-owner", "comment": "Owns the tables. Nobody logs in as it."},
+        ],
+        "grants": [
+            {"role": "orders-editor", "privileges": ["DELETE"],
+             "object": {"type": "table", "schema": "orders", "name": "invoices"}},
+        ],
+        "memberships": [
+            {"role": "orders-viewer", "members": [
+                {"name": "ana"}, {"name": "cleo"}, {"name": "orders-editor"},
+            ]},
+            {"role": "orders-editor", "members": [
+                {"name": "dana"}, {"name": "orders-app"},
+                {"name": "cleo", "inherit": false, "admin": true},
+            ]},
+            {"role": "orders-owner", "members": [{"name": "orders-migrator"}]},
+        ],
+        "retirements": [
+            {"role": "contractor", "reassign_owned_to": "orders-owner", "drop_owned": true},
+        ],
+    });
+    let reporting = json!({
+        "connection": {"secretRef": {"name": "reporting-db"}},
+        "mode": "observe",
+        "approval": "manual",
+        "roles": [{"name": "analyst", "login": true}],
+        "grants": [
+            {"role": "analyst", "privileges": ["USAGE"],
+             "object": {"type": "schema", "name": "reporting"}},
+            {"role": "analyst", "privileges": ["SELECT"],
+             "object": {"type": "table", "schema": "reporting", "name": "daily_sales"}},
         ],
     });
     let mut candidate = plan(
@@ -592,16 +652,16 @@ pub fn client() -> Client {
     });
     let mut objects = vec![
         policy("shop", "orders", orders, pending()),
-        policy(
-            "shop",
-            "reporting",
-            json!({"mode": "observe", "approval": "manual"}),
-            pending(),
-        ),
+        policy("shop", "reporting", reporting, pending()),
         policy(
             "payments",
             "ledger",
-            json!({"mode": "apply", "approval": "auto"}),
+            json!({
+                "connection": {"secretRef": {"name": "ledger-db"}},
+                "mode": "apply",
+                "approval": "auto",
+                "roles": [{"name": "ledger-app", "login": true}],
+            }),
             settled(),
         ),
         plan(
