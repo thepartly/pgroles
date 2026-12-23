@@ -40,9 +40,6 @@ grants:
   - role: shipping_reports
     privileges: [CONNECT]
     object: { type: database, name: pgroles_test }
-  - role: team_fulfillment
-    privileges: [CONNECT]
-    object: { type: database, name: pgroles_test }
 
   - role: shipping_migrator
     privileges: [USAGE, CREATE]
