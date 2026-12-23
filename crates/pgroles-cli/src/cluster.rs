@@ -265,7 +265,7 @@ impl Caller {
             return Ok(PlanSql {
                 sql: string_at(plan, "status.sqlInline").unwrap_or_default(),
                 complete: false,
-                altered: false,
+                check: SqlCheck::Unknown,
             });
         }
         let sql = match select_plan_sql(plan).map_err(Refused::unreadable)? {
@@ -278,11 +278,15 @@ impl Caller {
         };
         // The preview can be in a ConfigMap, which others may be able to edit.
         let recorded = string_at(plan, "status.redactedSqlHash");
-        let altered = recorded.is_some_and(|recorded| recorded != sha256_hex(&sql));
+        let check = match recorded {
+            None => SqlCheck::Unknown,
+            Some(recorded) if recorded == sha256_hex(&sql) => SqlCheck::Matches,
+            Some(_) => SqlCheck::Altered,
+        };
         Ok(PlanSql {
             sql,
             complete: true,
-            altered,
+            check,
         })
     }
 }
@@ -299,6 +303,14 @@ pub(crate) struct PlanSql {
     pub sql: String,
     /// False when the operator could only store the start of it.
     pub complete: bool,
-    /// True when it is not what the operator recorded.
-    pub altered: bool,
+    pub check: SqlCheck,
+}
+
+/// How a preview compares with the hash that the operator recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SqlCheck {
+    Matches,
+    Altered,
+    /// There is no hash of this text to compare with.
+    Unknown,
 }

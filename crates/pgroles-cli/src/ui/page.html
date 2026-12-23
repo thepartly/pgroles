@@ -79,6 +79,8 @@ button.go{background:var(--go);border-color:var(--go);color:var(--on-go)}
 .request{padding:14px 16px;display:grid;gap:8px}
 .request .row,.detail .row,.declares .row{display:flex;gap:14px;justify-content:space-between;align-items:baseline}
 .request p{overflow-wrap:anywhere}
+.name{white-space:break-spaces}
+.edges{display:grid;gap:4px;padding:9px 13px;background:var(--well);border-left:4px solid var(--teal)}
 .left{font:600 20px/1.2 var(--display);white-space:nowrap}
 .meter{height:4px;background:var(--line);overflow:hidden;border-radius:2px}
 .meter i{display:block;height:100%;background:var(--teal)}
@@ -160,6 +162,7 @@ footer{max-width:1360px;margin:auto;padding:0 clamp(14px,2.5vw,32px) 28px;color:
 </div></header>
 <main>
   <p class="note warn" id="trouble" role="alert" hidden></p>
+  <p class="note small" id="stale" hidden></p>
   <section id="plans" role="tabpanel" aria-labelledby="tab-plans" class="split"><div id="plan-list"></div><div id="plan" class="panel"></div></section>
   <section id="access" role="tabpanel" aria-labelledby="tab-access" class="split form" hidden>
     <div id="requests"></div>
@@ -169,6 +172,7 @@ footer{max-width:1360px;margin:auto;padding:0 clamp(14px,2.5vw,32px) 28px;color:
       <div class="field"><label for="ask-subject">PostgreSQL role that gets it</label><input id="ask-subject" list="ask-subjects" required maxlength="63" spellcheck="false"><datalist id="ask-subjects"></datalist></div>
       <div class="field"><label for="ask-duration">For how long</label><div class="presets" id="ask-presets"></div><input id="ask-duration" maxlength="64" spellcheck="false" placeholder="Or type one, such as 45m"></div>
       <div class="field"><label for="ask-why">Why</label><input id="ask-why" maxlength="2048"></div>
+      <p class="note warn" id="ask-name" role="status" hidden></p>
       <p class="note" id="ask-outcome"></p>
       <p class="note warn" id="ask-refused" role="alert" hidden></p>
       <button class="go" id="ask-go">Ask for access</button>
@@ -184,6 +188,7 @@ footer{max-width:1360px;margin:auto;padding:0 clamp(14px,2.5vw,32px) 28px;color:
       <div class="field"><label for="order">Order</label><select id="order"><option value="alike">Similar access together</option><option value="name">By name</option></select></div>
       <div class="actions"><button type="button" id="open-file">Open a review file…</button><input type="file" id="file" accept=".json" hidden></div>
     </div>
+    <div class="note warn" id="map-recorded" role="note" hidden></div>
     <div id="map-missing" hidden></div>
     <div id="map-body" hidden>
       <div class="wide">
@@ -240,8 +245,12 @@ if (location.hash.length > 1) {
 const call = async (method, path, body) => {
   const headers = { 'x-pgroles-token': store.get('token') ?? '' };
   if (body) headers['content-type'] = 'application/json';
-  const answer = await fetch('/api/' + path, { method, headers, body: body && JSON.stringify(body) })
-    .catch(() => { throw new Error('pgroles ui has stopped. Start it again and open the address it prints.'); });
+  // A read that never ends would also end the refreshing. A write may have
+  // happened, so it is left to finish.
+  const signal = method === 'GET' ? AbortSignal.timeout(60000) : undefined;
+  const answer = await fetch('/api/' + path, { method, headers, signal, body: body && JSON.stringify(body) })
+    .catch(error => { throw new Error(error.name === 'TimeoutError' ? 'The Kubernetes API has not answered for a minute.'
+      : 'pgroles ui has stopped. Start it again and open the address it prints.'); });
   if (!answer.ok) throw new Error(await answer.text() || `The answer was ${answer.status}.`);
   return answer.json();
 };
@@ -251,22 +260,35 @@ const at = (...parts) => parts.map(encodeURIComponent).join('/');
 
 const seconds = text => /^([0-9]+[smh])+$/.test(text ?? '')
   ? [...text.matchAll(/([0-9]+)([smh])/g)].reduce((sum, [, n, unit]) => sum + n * { s: 1, m: 60, h: 3600 }[unit], 0) : NaN;
-/** Two units at most, as `1h 5m`. */
-const span = s => {
+const units = s => {
   s = Math.max(0, Math.floor(s));
-  const parts = [[Math.floor(s / 86400), 'd'], [Math.floor(s % 86400 / 3600), 'h'], [Math.floor(s % 3600 / 60), 'm'], [s % 60, 's']];
-  const first = parts.findIndex(([n]) => n);
-  return first < 0 ? '0s' : parts.slice(first, first + 2).filter(([n]) => n).map(([n, unit]) => n + unit).join(' ');
+  return [[Math.floor(s / 86400), 'd'], [Math.floor(s % 86400 / 3600), 'h'], [Math.floor(s % 3600 / 60), 'm'], [s % 60, 's']];
 };
+const inUnits = parts => parts.filter(([n]) => n).map(([n, unit]) => n + unit).join(' ') || '0s';
+/** All of a duration, as `1h 59s`. For what someone asks for or approves. */
+const exact = s => inUnits(units(s));
+/** Two units at most, as `1h 5m`. Only for time that is passing. */
+const span = s => {
+  const parts = units(s), first = parts.findIndex(([n]) => n);
+  return inUnits(parts.slice(first, first + 2));
+};
+/** A PostgreSQL name in quotes, with characters that can't be seen written out. */
+const quoted = name => '"' + name.replaceAll('"', '""').replace(/[^\P{C}]|[^\P{Z} ]/gu, char => `\\u{${char.codePointAt(0).toString(16)}}`) + '"';
+/** Quoted only where it could be mistaken for another name. */
+const named = name => h('span.name', {}, /^[\w$.@-]+$/.test(name) ? name : quoted(name));
 const ago = time => h('span', { data: { ago: Date.parse(time) }, title: new Date(time).toLocaleString() });
 const clock = time => new Date(time).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
-const and = words => words.length < 2 ? words.join('') : words.slice(0, -1).join(', ') + ' and ' + words.at(-1);
+/** Lists text or elements, as `a, b and c`. */
+const listed = words => words.flatMap((word, i) => [i && (i === words.length - 1 ? ' and ' : ', '), word]).filter(Boolean);
+const and = words => listed(words).join('');
 const tick = () => {
   const now = Date.now();
   for (const el of document.querySelectorAll('[data-ago]')) {
     const s = (now - el.dataset.ago) / 1000;
     el.textContent = s < 60 ? 'just now' : span(s).split(' ')[0] + ' ago';
   }
+  $('stale').hidden = !all || now - refreshed < 15000;
+  if (!$('stale').hidden) $('stale').textContent = `This is how things were ${span((now - refreshed) / 1000)} ago. The page is waiting for a newer answer.`;
   for (const el of document.querySelectorAll('[data-until]')) el.textContent = span((el.dataset.until - now) / 1000);
   for (const el of document.querySelectorAll('[data-end]')) {
     const { start, end } = el.dataset;
@@ -291,14 +313,28 @@ const trouble = error => {
   $('trouble').textContent = error?.message ?? '';
 };
 
-let latest = 0;
+const EVERY = 3000;
+let latest = 0, next, isLoading = false, refreshed = 0;
+/** Reads everything again. An answer still on its way is then not used. */
 const load = async () => {
   const asked = ++latest;
+  clearTimeout(next);
+  isLoading = true;
+  await read(asked);
+  if (asked !== latest) return;
+  isLoading = false;
+  // Counted from the answer, so a slow one is not replaced before it comes.
+  next = setTimeout(refresh, EVERY);
+};
+const refresh = () => { if (!document.hidden && !isLoading) load(); };
+const read = async asked => {
+  const sent = Date.now();
   try {
-    const next = await call('GET', at(space));
+    const found = await call('GET', at(space));
     // An answer about another namespace, or from before a change, comes too late.
     if (asked !== latest) return;
-    all = next;
+    all = found;
+    refreshed = sent;
     trouble();
   } catch (error) {
     if (asked === latest) trouble(error);
@@ -320,7 +356,7 @@ const newest = (key, ...more) => (a, b) => {
 
 /** Shows what is about to happen. `go` gets the message that was typed. */
 const confirm = ({ title, body, check, message, button, go }) => {
-  $('confirm-title').textContent = title;
+  $('confirm-title').replaceChildren(...[title].flat());
   $('confirm-body').replaceChildren(...body.filter(Boolean));
   $('confirm-check').hidden = !check;
   $('confirm-check-text').textContent = check ?? '';
@@ -370,17 +406,24 @@ const drawPlanList = () => {
   $('plan-list').replaceChildren(...[missing(all.plans), ...shown].filter(Boolean));
 };
 
-/** The SQL of plans by UID. A plan's SQL never changes. */
+/** SQL by plan and the hash recorded for it. Others may be able to change either. */
 const sqls = new Map();
+const sqlKey = plan => [plan.uid, plan.changeDigest, plan.sqlHash].join();
 const readSql = async plan => {
-  if (sqls.has(plan.uid)) return;
-  sqls.set(plan.uid, { loading: true });
+  const key = sqlKey(plan);
+  if (sqls.has(key)) return;
+  sqls.set(key, { loading: true });
   try {
     const found = await call('GET', at(space, 'plans', plan.name, 'sql'));
-    if (found.uid !== plan.uid) sqls.delete(plan.uid);
-    else sqls.set(plan.uid, found);
+    if (found.uid !== plan.uid || found.recordedHash !== plan.sqlHash) {
+      // The plan on the page is no longer the one in the cluster.
+      sqls.delete(key);
+      drawn = '';
+      return load();
+    }
+    sqls.set(key, found);
   } catch (error) {
-    sqls.set(plan.uid, { error: error.message });
+    sqls.set(key, { error: error.message });
   }
   drawn = '';
   draw();
@@ -394,8 +437,11 @@ const drawSql = sql => {
 };
 
 const decidePlan = (plan, approved) => {
-  const { sql, complete, error } = sqls.get(plan.uid) ?? {};
-  const isUnseen = approved && !(complete && sql != null);
+  const { sql, complete, verified, hash, error } = sqls.get(sqlKey(plan)) ?? {};
+  const doubt = !approved ? null
+    : sql == null ? 'I approve without having seen the SQL here.'
+    : !complete ? 'I approve having seen only the start of the SQL here.'
+    : !verified ? 'I approve although this SQL could not be checked.' : null;
   const takes = total(plan, 'takes');
   confirm({
     title: `${approved ? 'Approve' : 'Deny'} the changes to ${plan.policy}?`,
@@ -403,11 +449,13 @@ const decidePlan = (plan, approved) => {
       ? [h('p', {}, plan.effect), takes > 0 && h('p.note.warn', {}, `${takes} of its changes ${takes === 1 ? 'takes' : 'take'} access away.`)]
       : [h('p', {}, plan.candidate ? 'The proposal ends. A new version needs a new proposal.'
         : 'This plan never runs. The operator makes a new one while the policy still asks for changes.')],
-    check: isUnseen ? (error ? 'I approve without having seen the SQL here.' : 'I approve having seen only the start of the SQL here.') : null,
+    check: doubt,
     message: approved ? 'Note for the record (optional)' : 'Why, for whoever proposed it (optional)',
     button: approved ? 'Approve' : 'Deny',
     go: message => act(
-      () => call('POST', at(space, 'plans', plan.name, 'decision'), { approved, message, uid: plan.uid, changeDigest: plan.changeDigest, withoutSql: isUnseen }),
+      () => call('POST', at(space, 'plans', plan.name, 'decision'), { approved, message, uid: plan.uid, changeDigest: plan.changeDigest, sqlHash: hash, withoutSql: !!doubt })
+        // What was on the page may be why it was refused.
+        .catch(failed => { sqls.delete(sqlKey(plan)); drawn = ''; throw failed; }),
       ({ decidedBy }) => `${approved ? 'Approved' : 'Denied'}, recorded as ${decidedBy}`),
   });
 };
@@ -428,8 +476,8 @@ const drawPlan = () => {
   }
   chosen = plan.name;
   const isOpen = plan.state === 'waiting' || plan.state === 'operator';
-  const read = sqls.get(plan.uid) ?? {};
-  if (!sqls.has(plan.uid)) readSql(plan);
+  const key = sqlKey(plan), read = sqls.get(key) ?? {};
+  if (!sqls.has(key)) readSql(plan);
   const scroll = $('sql')?.dataset.uid === plan.uid ? [$('sql').scrollTop, $('sql').scrollLeft] : null;
   const isPast = plan.state === 'past';
   $('plan').replaceChildren(h('div.detail', {},
@@ -442,11 +490,12 @@ const drawPlan = () => {
     plan.changes.length > 0 && h('div.chips', {}, plan.changes.map(({ count, what, kind }) =>
       h('span.chip.' + kind, {}, `${{ takes: '−', gives: '+', changes: '~' }[kind]} ${count.toLocaleString()} ${what}`))),
     read.altered && h('p.note.warn', {}, 'This SQL is not what the operator recorded for the plan. Someone may have changed it. It can’t be approved here.'),
+    read.complete && !read.altered && !read.verified && h('p.note.warn', {}, 'The operator recorded no hash for this SQL, so this page can’t tell whether someone has changed it.'),
     read.complete === false && h('p.note.warn', {}, 'This is only the start of the SQL. The rest was too large for the operator to store.'),
     read.error ? h('p.note.warn', {}, 'The SQL can’t be shown: ' + read.error)
       : read.sql != null ? drawSql(read.sql) : h('p.soft', {}, 'Reading the SQL…'),
     isOpen && h('div.actions', {},
-      plan.state === 'waiting' && h('button.go', { id: 'approve', disabled: !!plan.refused || read.altered || read.loading || !sqls.has(plan.uid), onclick: () => decidePlan(plan, true) }, 'Approve…'),
+      plan.state === 'waiting' && h('button.go', { id: 'approve', disabled: !!plan.refused || read.altered || read.loading || !sqls.has(key), onclick: () => decidePlan(plan, true) }, 'Approve…'),
       h('button', { id: 'deny', disabled: !!plan.refused, onclick: () => decidePlan(plan, false) }, 'Deny…'),
       plan.refused && h('p.small.soft', {}, plan.refused)),
     h('dl.facts', {},
@@ -465,29 +514,47 @@ const drawPlan = () => {
 // ---- Temporary access ----
 
 const roles = request => {
-  const edges = request.memberships.length ? request.memberships
+  const edges = request.bundle ? request.bundle.memberships
     : all.accessPolicies.items.find(({ name }) => name === request.policy)?.memberships ?? [];
-  return edges.length ? and(edges.map(({ role }) => role)) : request.policy;
+  return edges.length ? listed(edges.map(({ role }) => named(role))) : [request.policy];
 };
-const length = request => Number.isNaN(seconds(request.duration)) ? request.duration : span(seconds(request.duration));
+const length = request => Number.isNaN(seconds(request.duration)) ? request.duration : exact(seconds(request.duration));
+const HOW = {
+  true: 'and has its privileges in every session',
+  false: 'and has its privileges only after SET ROLE',
+};
+/** What the operator froze for this request, which is what an approval covers. */
+const drawBundle = ({ database, databaseUid, fingerprint, existingLogin, subjectOid, memberships, hash }) => [
+  h('ul.edges', {}, memberships.map(({ role, member, inherit }) =>
+    h('li', {}, h('b.name', {}, quoted(member)), ' becomes a member of ', h('b.name', {}, quoted(role)), ` ${HOW[!!inherit]}.`))),
+  h('dl.facts', {},
+    h('dt', {}, 'Database'), h('dd', {}, database ? `Managed by the policy ${database}` : `Managed by a policy that this page can’t find, with UID ${databaseUid ?? 'not recorded'}`),
+    fingerprint && [h('dt', {}, 'Database identity'), h('dd.mono', {}, fingerprint)],
+    existingLogin && [h('dt', {}, 'Login'), h('dd', {}, `Must be the existing login with OID ${subjectOid ?? 'not recorded'}`)],
+    hash && [h('dt', {}, 'Bundle'), h('dd.mono', {}, hash)])];
+const drawKept = ({ retained }) => retained.length > 0 && h('p.note.warn', {},
+  'Still in place, as the policy gives it too: ', listed(retained.map(({ role, member }) => h('span', {}, named(role), ' for ', named(member)))), '.');
 const decideRequest = (request, approved) => confirm({
-  title: approved ? `Approve ${roles(request)} for ${request.subject}?` : `Deny the request by ${request.requestedBy}?`,
-  body: [approved && h('p', {}, `${request.subject} gets it for ${length(request)}, starting now. The operator then takes it back.`),
-    approved && request.escalated && h('p.note.warn', {}, `Check that the PostgreSQL role ${request.subject} belongs to ${request.requestedBy}. Nothing else checks it.`)],
+  title: approved ? ['Approve ', ...roles(request), ' for ', named(request.subject), '?'] : `Deny the request by ${request.requestedBy}?`,
+  body: [approved && h('p', {}, `It lasts ${length(request)}, starting when the operator grants it. The operator then takes it back.`),
+    ...(approved && request.bundle ? drawBundle(request.bundle) : []),
+    approved && request.escalated && h('p.note.warn', {}, 'Check that the PostgreSQL role ', named(request.subject), ` belongs to ${request.requestedBy}. Nothing else checks it.`)],
   message: approved ? 'Note for the record (optional)' : 'Why, for whoever asked (optional)',
   button: approved ? 'Approve' : 'Deny',
   go: message => act(
-    () => call('POST', at(space, 'requests', request.name, 'decision'), { approved, message, uid: request.uid, bundleHash: request.bundleHash, duration: request.duration, escalated: request.escalated }),
+    () => call('POST', at(space, 'requests', request.name, 'decision'), { approved, message, uid: request.uid, bundleHash: request.bundle?.hash, duration: request.duration, escalated: request.escalated }),
     ({ decidedBy }) => `${approved ? 'Approved' : 'Denied'}, recorded as ${decidedBy}`),
 });
 const endRequest = request => {
   const isActive = request.state === 'active';
   confirm({
-    title: isActive ? `End ${roles(request)} for ${request.subject} now?` : `Withdraw the request for ${roles(request)}?`,
-    body: [h('p', {}, isActive ? 'The operator takes the access back. A session that already switched to the role keeps it until it disconnects.' : 'Nobody can approve it any more.'),
+    title: isActive ? ['End ', ...roles(request), ' for ', named(request.subject), ' now?'] : ['Withdraw the request for ', ...roles(request), '?'],
+    body: [h('p', {}, isActive ? 'The operator takes back what only this request gives. What the policy or another active request also gives stays. A session that already switched to the role keeps it until it disconnects.' : 'Nobody can approve it any more.'),
+      isActive && request.alsoGivenBy.length > 0 && h('p.note.warn', {}, `At least part of it stays, as ${request.alsoGivenBy.join(', ')} gives it too.`),
+      drawKept(request),
       h('p.soft', {}, 'The request is deleted, so it won’t be listed under Earlier.')],
     button: isActive ? 'End access' : 'Withdraw',
-    go: () => act(() => call('DELETE', at(space, 'requests', request.name) + '?uid=' + encodeURIComponent(request.uid)), () => isActive ? 'The operator is taking the access back' : 'Withdrawn'),
+    go: () => act(() => call('DELETE', at(space, 'requests', request.name) + '?uid=' + encodeURIComponent(request.uid)), () => isActive ? 'The operator is ending this request' : 'Withdrawn'),
   });
 };
 
@@ -497,14 +564,17 @@ const drawRequest = request => {
   const until = isActive ? request.expiresAt : isWaiting ? request.approvalExpiresAt : null;
   return h('article.panel.request', {},
     h('div.row', {},
-      h('p', {}, h('b', {}, roles(request)), ' for ', h('b', {}, request.subject), request.duration && !isActive && `, ${length(request)}`),
+      h('p', {}, h('b', {}, roles(request)), ' for ', h('b', {}, named(request.subject)), request.duration && !isActive && `, ${length(request)}`),
       isActive && until && h('span.left', { data: { until: Date.parse(until) }, title: 'Ends ' + clock(until) })),
     isActive && until && h('div.meter', { 'aria-hidden': true }, h('i', { data: { start: Date.parse(request.activatedAt), end: Date.parse(until) } })),
+    request.bundle && h('p.small.soft', {}, `On the database of ${request.bundle.database ?? 'a policy that this page can’t find'}`,
+      request.bundle.memberships.some(({ inherit }) => !inherit) && ', only after SET ROLE'),
     request.justification && h('p', {}, request.justification),
     h('p.small.soft', {}, 'Asked by ', request.requestedBy, ' ', ago(request.created), isWaiting && until && [', lapses in ', h('span', { data: { until: Date.parse(until) } })]),
     request.escalated && isWaiting && h('p.note.warn', {}, `${request.requestedBy} doesn’t hold the use verb for ${request.policy}. Approving makes an exception.`),
     request.decision && !isWaiting && request.decision.by && h('p.small.soft', {}, `${request.decision.verb === 'approved' ? 'Approved' : 'Denied'} by ${request.decision.by}`),
     request.error && h('p.note.warn', {}, request.error),
+    drawKept(request),
     request.deleting ? h('p.soft', {}, 'The operator is taking it back')
       : state === 'starting' ? h('p.soft', {}, request.phase === 'Pending' ? 'The operator is working out the access' : 'The operator is granting it')
       : state === 'ending' ? h('p.soft', {}, 'The time is over. The operator is taking it back') : null,
@@ -516,9 +586,10 @@ const drawRequest = request => {
 };
 const ENDS = { Ended: 'Ended', Denied: 'Denied', Cancelled: 'Cancelled', ApprovalExpired: 'Nobody decided in time', Revoked: 'Revoked', Failed: 'Failed' };
 const drawPast = request => h('div.past', {},
-  h('p', {}, h('b', {}, roles(request)), ' for ', request.subject, h('span.soft', {}, ` · ${ENDS[request.phase] ?? request.phase} `, request.endedAt && ago(request.endedAt))),
+  h('p', {}, h('b', {}, roles(request)), ' for ', named(request.subject), h('span.soft', {}, ` · ${ENDS[request.phase] ?? request.phase} `, request.endedAt && ago(request.endedAt))),
   h('p.small.soft', {}, [request.requestedBy, request.justification].filter(Boolean).join(': ')),
   request.decision?.verb === 'denied' && h('p.small.soft', {}, `Denied by ${request.decision.by ?? 'someone who is not recorded'}${request.decision.message ? ': ' + request.decision.message : ''}`),
+  drawKept(request),
   request.error && h('p.small.soft', {}, request.error));
 
 const drawRequests = () => {
@@ -540,10 +611,19 @@ const PRESETS = ['15m', '30m', '1h', '4h'];
 let sending = false;
 const syncAsk = () => {
   const policy = askPolicy();
-  $('ask').hidden = !all.mayRequest || !policy;
+  const subject = $('ask-subject').value;
+  $('ask').hidden = !all.mayRequest || !all.accessPolicies.items.length;
   $('access').classList.toggle('form', !$('ask').hidden);
-  if (!policy) return;
-  $('ask-about').textContent = [policy.description, `Gives ${and(policy.memberships.map(({ role, inherit }) => role + (inherit ? '' : ' (with SET ROLE)')))} on ${policy.database}.`].filter(Boolean).join(' ');
+  $('ask-name').hidden = !subject || named(subject).textContent === subject;
+  $('ask-name').replaceChildren('This asks for the role ', h('b.name', {}, quoted(subject)), subject !== subject.trim() ? ', including the space around it.' : ', exactly as written here.');
+  if (!policy) {
+    $('ask-about').textContent = ask.policy ? `${ask.policy} is no longer here. Choose what to ask for again.` : '';
+    $('ask-outcome').textContent = 'Choose what to ask for.';
+    for (const button of $('ask-presets').children) button.disabled = true;
+    $('ask-go').disabled = true;
+    return;
+  }
+  $('ask-about').replaceChildren(policy.description ? policy.description + ' ' : '', 'Gives ', ...listed(policy.memberships.map(({ role, inherit }) => h('span', {}, named(role), !inherit && ' (with SET ROLE)'))), ` on ${policy.database}.`);
   const max = seconds(policy.maximumDuration), typed = ask.duration || policy.defaultDuration || '', lasts = seconds(typed);
   for (const button of $('ask-presets').children) {
     button.disabled = seconds(button.textContent) > max;
@@ -552,23 +632,26 @@ const syncAsk = () => {
   $('ask-why').required = policy.needsJustification || policy.mayUse === false;
   const wrong = policy.unavailable ? `This can’t be asked for now. ${policy.unavailable}`
     : Number.isNaN(lasts) ? 'Say for how long, such as 45m or 1h30m.'
-    : lasts > max ? `This policy gives at most ${span(max)}.` : '';
+    : lasts > max ? `This policy gives at most ${exact(max)}.` : '';
   const outcome = policy.mayUse === false
     ? (policy.escalates ? 'You don’t hold the use verb for this, so someone must approve it as an exception.' : 'You don’t hold the use verb for this, so pgroles will probably deny it.')
-    : policy.needsApproval ? `Someone has to approve it. The ${span(lasts)} starts then.`
-    : `You get it right away, for ${span(lasts)}.`;
+    : policy.needsApproval ? `Someone has to approve it. The ${exact(lasts)} starts then.`
+    : `You get it right away, for ${exact(lasts)}.`;
   $('ask-outcome').textContent = wrong || outcome;
   $('ask-go').disabled = !!wrong || sending;
 };
 const drawAsk = () => {
   const policies = all.accessPolicies.items;
-  if (!askPolicy()) ask.policy = (policies.find(({ unavailable }) => !unavailable) ?? policies[0])?.name ?? '';
-  $('ask-policy').replaceChildren(...policies.map(({ name, displayName }) => h('option', { value: name, selected: name === ask.policy }, displayName ? `${displayName} (${name})` : name)));
+  // Only a first choice is made here. If the chosen one is gone, another must
+  // not take its place under what was already typed.
+  if (!ask.policy) ask.policy = (policies.find(({ unavailable }) => !unavailable) ?? policies[0])?.name ?? '';
+  $('ask-policy').replaceChildren(...(askPolicy() ? [] : [h('option', { value: ask.policy, selected: true, disabled: true }, 'Choose…')]), ...policies.map(({ name, displayName }) => h('option', { value: name, selected: name === ask.policy }, displayName ? `${displayName} (${name})` : name)));
   $('ask-subjects').replaceChildren(...(askPolicy()?.subjects ?? []).map(value => h('option', { value })));
   syncAsk();
 };
 $('ask-presets').append(...PRESETS.map(text => h('button', { type: 'button', onclick: () => { ask.duration = text; $('ask-duration').value = ''; syncAsk(); } }, text)));
 $('ask-policy').onchange = event => { Object.assign(ask, { policy: event.target.value, duration: '' }); $('ask-duration').value = ''; drawAsk(); };
+$('ask-subject').oninput = () => syncAsk();
 $('ask-duration').oninput = event => { ask.duration = event.target.value.replaceAll(' ', ''); syncAsk(); };
 $('ask').addEventListener('submit', async event => {
   event.preventDefault();
@@ -577,7 +660,7 @@ $('ask').addEventListener('submit', async event => {
   $('ask-refused').hidden = true;
   syncAsk();
   try {
-    await call('POST', at(space, 'requests'), { policy: ask.policy, subject: $('ask-subject').value.trim(), duration: ask.duration, justification: $('ask-why').value });
+    await call('POST', at(space, 'requests'), { policy: ask.policy, subject: $('ask-subject').value, duration: ask.duration, justification: $('ask-why').value });
     $('ask-why').value = '';
     tell('Asked');
   } catch (error) {
@@ -667,9 +750,12 @@ const drawDeclared = policy => {
   const names = [...new Set([...schemas.map(({ name }) => name), ...grants.map(({ object }) => object.type === 'schema' ? object.name : object.schema), ...defaults.map(({ schema }) => schema)].filter(Boolean))].sort();
   const members = [...new Set(memberships.flatMap(({ members }) => members.map(({ name }) => name)))].filter(name => !known.has(name)).map(name => ({ name, isMember: true }));
   const people = [...roles, ...members].sort((a, b) => !!b.login - !!a.login || a.name.localeCompare(b.name));
-  const absent = [...grants.filter(rule => !isGiven(rule)).map(({ role, privileges, object }) => `${role} never has ${lower(privileges)} on ${onWhat(object)}${object.schema ? ` in ${object.schema}` : ''}`),
-    ...defaults.flatMap(({ owner, schema, grant }) => grant.filter(rule => !isGiven(rule)).map(({ role, privileges, on_type }) => `${role} never gets ${lower(privileges)} on a ${KINDS[on_type] ?? on_type} that ${owner} creates${schema ? ` in ${schema}` : ''}`)),
-    ...retirements.map(({ role, reassign_owned_to }) => `${role} is removed${reassign_owned_to ? `, and what it owns goes to ${reassign_owned_to}` : ''}`)];
+  const isAdditive = policy.reconciliation === 'additive';
+  const absent = [...grants.filter(rule => !isGiven(rule)).map(({ role, privileges, object }) => `${isAdditive ? 'Not revoked, as the policy is additive: ' : 'Revokes '}${lower(privileges)} on ${onWhat(object)}${object.schema ? ` in ${object.schema}` : ''} from ${role}`),
+    ...defaults.flatMap(({ owner, schema, grant }) => grant.filter(rule => !isGiven(rule)).map(({ role, privileges, on_type }) => `${isAdditive ? 'Not revoked, as the policy is additive: ' : 'Revokes '}the default that gives ${role} ${lower(privileges)} on a ${KINDS[on_type] ?? on_type} that ${owner ?? 'the default owner'} creates${schema ? ` in ${schema}` : ''}`)),
+    ...retirements.map(({ role, terminate_sessions, reassign_owned_to, drop_owned }) => policy.reconciliation === 'authoritative'
+      ? `Drops the role ${role}` + [terminate_sessions && 'ends its sessions', reassign_owned_to && `gives what it owns to ${reassign_owned_to}`, drop_owned && 'drops what it still owns and takes away its grants'].filter(Boolean).map((step, i) => (i ? ', then ' : '. First ') + step).join('')
+      : `Keeps the role ${role}, although the policy retires it, as reconciliation is ${policy.reconciliation}`)];
   const everywhere = [...grants.filter(rule => isGiven(rule) && rule.object.type === 'database').map(({ role, privileges, object }) => `${role} can ${lower(privileges)} on database ${object.name}`),
     ...defaults.filter(({ schema }) => !schema).flatMap(({ owner, grant }) => grant.filter(isGiven).map(({ role, privileges, on_type }) => `${role} gets ${lower(privileges)} on every ${KINDS[on_type] ?? on_type} that ${owner} creates, in any schema`))];
   const lines = (title, key, texts) => texts.length > 0 && h('section', {}, h('h3', {}, title), some(key, texts, text => h('p', {}, text)));
@@ -677,10 +763,11 @@ const drawDeclared = policy => {
     some('schemas', names, name => drawDeclaredSchema(found, name), 8),
     lines('In the whole database', 'everywhere', everywhere),
     people.length > 0 && h('section', {}, h('h3', {}, plural(people.length, 'role')), some('roles', people, drawDeclaredRole(found), 20)),
-    lines('Removed or kept away', 'absent', absent));
+    lines('Revoked and retired', 'absent', absent),
+    absent.length > 0 && h('p.small.soft', {}, policy.mode === 'observe' && 'The policy only observes, so none of this runs. ', 'Only what a role was granted directly is revoked. It can still have the same access as an owner, or through PUBLIC or another role.'));
 };
-const EVERY = policy => { const { interval } = declarations.get(versionOf(policy)) ?? {}; return interval ? ` every ${interval}` : ''; };
-const KEEPS = { authoritative: 'It takes away access that it manages and doesn’t declare.', additive: 'It only ever adds access.', adopt: 'It manages the roles it declares, and never drops others.' };
+const howOften = policy => { const { interval } = declarations.get(versionOf(policy)) ?? {}; return interval ? ` every ${interval}` : ''; };
+const KEEPS = { authoritative: 'It takes away access that it manages and doesn’t declare.', additive: 'It only ever adds access.', adopt: 'It takes away access that it manages and doesn’t declare, but never drops a role.' };
 const drawPolicy = () => {
   const { items } = all.policies;
   const policy = items.find(({ name }) => name === chosenPolicy) ?? items[0];
@@ -694,8 +781,8 @@ const drawPolicy = () => {
   const open = plans.filter(({ state }) => state !== 'past'), lent = all.accessPolicies.items.filter(({ database }) => database === policy.name);
   $('policy').replaceChildren(h('div.detail', {},
     h('div.row', {}, h('h2', {}, policy.name), h('span.state.' + policy.tone, {}, policy.state)),
-    h('p.say', {}, policy.mode === 'observe' ? `The operator compares the database with this policy${EVERY(policy)}, and never changes it.`
-      : `The operator compares the database with this policy${EVERY(policy)}. ${policy.approval === 'manual' ? 'Changes wait until someone approves the plan.' : 'It makes the changes by itself.'} ${KEEPS[policy.reconciliation] ?? ''}`),
+    h('p.say', {}, policy.mode === 'observe' ? `The operator compares the database with this policy${howOften(policy)}, and never changes it.`
+      : `The operator compares the database with this policy${howOften(policy)}. ${policy.approval === 'manual' ? 'Changes wait until someone approves the plan.' : 'It makes the changes by itself.'} ${KEEPS[policy.reconciliation] ?? ''}`),
     policy.message && h('p.note.warn', {}, policy.message),
     policy.notices.map(({ type, message }) => h('div.note.warn', {}, h('b', {}, type), message && h('p', {}, message))),
     policy.warnings.map(text => h('p.note', {}, text)),
@@ -743,6 +830,10 @@ $('namespace').onchange = event => {
   store.set('namespace', space);
   chosen = chosenPolicy = null;
   all = null;
+  // A role that was typed for one database may exist in another too.
+  Object.assign(ask, { policy: '', duration: '' });
+  $('ask').reset();
+  $('ask-refused').hidden = true;
   drawTabs();
   load();
 };
@@ -764,8 +855,7 @@ const start = async () => {
   $('namespace').replaceChildren(...me.namespaces.map(name => h('option', { value: name, selected: name === space }, name)));
   $('who').textContent = me.demo ? `Demo with made-up data. You are ${me.user}.` : `${me.user} on ${me.context}`;
   await load();
-  setInterval(() => { if (!document.hidden) load(); }, 3000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
+  document.addEventListener('visibilitychange', refresh);
 };
 start();
 }

@@ -350,6 +350,11 @@ fn step_request(request: &mut Value, policy: Option<&Value>) {
                 "grantedDuration": format!("{}s", seconds(duration)),
                 "bundleHash": format!("sha256:{}", sha256_hex(&format!("{memberships:?}{duration}"))),
                 "memberships": memberships,
+                "targetPolicyUid": format!(
+                    "uid-{}",
+                    policy["spec"]["postgresPolicyRef"]["name"].as_str().unwrap_or_default()
+                ),
+                "targetDatabaseFingerprint": format!("sha256:{}", sha256_hex("orders")),
             });
             if policy["spec"]["approval"]["mode"] == "Required" {
                 request["status"]["approvalRequirement"] = json!("Standard");
@@ -496,6 +501,8 @@ fn request(name: &str, policy: &str, subject: &str, by: &str, age: i64, why: &st
                 "grantedDuration": "1800s",
                 "bundleHash": format!("sha256:{}", sha256_hex(name)),
                 "memberships": [{"role": "orders-editor", "member": subject, "inherit": false}],
+                "targetPolicyUid": "uid-orders",
+                "targetDatabaseFingerprint": format!("sha256:{}", sha256_hex("orders")),
             },
         },
     })

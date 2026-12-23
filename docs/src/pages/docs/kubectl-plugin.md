@@ -72,9 +72,10 @@ The plugin writes the same status update as the `kubectl patch` commands in
 rules and your admission policies check it as usual. It also refuses to:
 
 - decide a plan that changed after it was shown
-- approve SQL that doesn't match the hash recorded on the plan
-- approve a plan whose SQL is truncated or that you may not read, unless you pass
-  `--without-sql`
+- approve SQL that doesn't match the hash recorded on the plan, or that changed
+  while it was asking you
+- approve a plan whose SQL is truncated, that you may not read, or that has no
+  recorded hash to check it against, unless you pass `--without-sql`
 
 Control characters in names and SQL are shown as escapes such as `\u{1b}`, so
 they can't change what your terminal displays.
@@ -106,6 +107,6 @@ need `get` on ConfigMaps in the namespace.
 | `--context` | Kubeconfig context to use instead of the current one |
 | `--digest` | Digest you reviewed. Decides without asking. |
 | `-m`, `--message` | Note to record with the decision |
-| `--without-sql` | Approve although not all of the SQL can be shown |
+| `--without-sql` | Approve although not all of the SQL can be shown, or not checked |
 
 Put flags after `pgroles`. `kubectl` doesn't accept them before a plugin's name.

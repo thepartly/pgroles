@@ -48,6 +48,14 @@ fn ask_pgroles(map: &AccessMap) -> BTreeSet<String> {
             if !ours(&schema.name) {
                 continue;
             }
+            let creators = schema.places.iter().filter(|place| place.future);
+            let creators = creators.filter_map(|place| place.owner.as_ref());
+            let everyone = creators.chain(&schema.other_creators.names);
+            // Superusers create anywhere, and have their next tables on the map
+            // only where they are likely to.
+            for creator in everyone.filter(|name| name.starts_with("map_") && **name != SUPERUSER) {
+                facts.insert(format!("anyone creates in {}: {creator}", schema.name));
+            }
             let reach = login.reach.get(&s);
             if reach.is_some_and(|reach| reach.schema.control & bits::CREATES != 0) {
                 facts.insert(format!("{name} creates in {}", schema.name));
@@ -79,6 +87,20 @@ fn ask_pgroles(map: &AccessMap) -> BTreeSet<String> {
                     .owns
                     .iter()
                     .any(|owned| owned.route.set.is_none());
+                // An owner can give anything, without a grant option.
+                for grant in &why.control.grants {
+                    if owns || place.future || grant.columns || grant.route.set.is_some() {
+                        continue;
+                    }
+                    for (privilege, _) in names.iter().filter(|(_, bit)| grant.mask & bit != 0) {
+                        for table in &place.names {
+                            facts.insert(format!(
+                                "{name} passes {privilege} {}.{table}",
+                                schema.name
+                            ));
+                        }
+                    }
+                }
                 let tables = if place.future {
                     let creator = place.owner.as_deref().expect("a creator");
                     vec![format!("new by {creator}")]
@@ -257,6 +279,7 @@ async fn make_up(conn: &mut PgConnection, dice: &mut StdRng, has_options: bool) 
 }
 
 const ROLES: usize = 16;
+const SUPERUSER: &str = "map_13";
 
 async fn ask_postgres(
     conn: &mut PgConnection,
@@ -317,6 +340,18 @@ async fn ask_postgres(
              WHERE pg_has_role(a.oid, t.relowner, 'USAGE') AND t.name NOT LIKE '%.new by %' \
              AND has_schema_privilege(a.oid, t.schema, 'USAGE')"
         ),
+        format!(
+            "SELECT DISTINCT a.rolname || ' passes ' || p || ' ' || t.name \
+             FROM ({logins}) a, ({tables}) t, unnest(ARRAY['{privileges}']) p \
+             WHERE t.name NOT LIKE '%.new by %' AND has_schema_privilege(a.oid, t.schema, 'USAGE') \
+             AND NOT pg_has_role(a.oid, t.relowner, 'USAGE') \
+             AND has_table_privilege(a.oid, t.oid, p || ' WITH GRANT OPTION')"
+        ),
+        "SELECT 'anyone creates in ' || n.nspname || ': ' || a.rolname \
+             FROM pg_roles a, pg_namespace n \
+             WHERE n.nspname ~ '^(map_|public$)' AND a.rolname ~ '^map_' AND NOT a.rolsuper \
+             AND has_schema_privilege(a.oid, n.oid, 'CREATE')"
+            .to_string(),
         format!(
             "SELECT a.rolname || ' owns ' || n.nspname FROM ({logins}) a, pg_namespace n \
              WHERE n.nspname ~ '^(map_|public$)' AND pg_has_role(a.oid, n.nspowner, 'USAGE')"
@@ -439,10 +474,92 @@ async fn the_access_map_agrees_with_postgresql() {
     }
     // Guards against comparing nothing with nothing.
     let kinds = [
-        "columns", "could", "creates", "hands", "now", "owns", "set", "switches",
+        "columns", "could", "creates", "hands", "now", "owns", "passes", "set", "switches",
     ];
     assert_eq!(said, kinds.map(String::from).into());
     assert!(told > 1000, "only {told} facts");
+}
+
+/// Whoever is given a role may already have what the role lacks.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL superuser in DATABASE_URL"]
+async fn handing_out_part_of_the_access_counts() {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let mut conn = PgConnection::connect(&url).await.expect("a connection");
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+        .fetch_one(&mut conn)
+        .await
+        .expect("a version");
+    let mut left_out = Vec::new();
+    let mut given = 0;
+    for seed in 100..120 {
+        let mut dice = StdRng::seed_from_u64(seed);
+        run(&mut conn, "BEGIN").await;
+        make_up(&mut conn, &mut dice, version >= 160_000).await;
+        let access = Access::new(read_access_map_on(&mut conn).await.expect("the map"));
+        let view = access.view();
+        for (l, login) in view.logins.iter().enumerate() {
+            if !login.name.starts_with("map_") || login.superuser {
+                continue;
+            }
+            let report = access.report(l, Lens::Control).expect("a login");
+            for hands in report.hands.iter().filter(|hands| {
+                hands.route.set.is_none() && hands.via.is_none() && hands.role.starts_with("map_")
+            }) {
+                for recipient in (0..ROLES).map(|n| format!("map_{n}")) {
+                    let reach = format!(
+                        "SELECT n.nspname || '.' || c.relname FROM pg_class c \
+                         JOIN pg_namespace n ON n.oid = c.relnamespace \
+                         JOIN pg_roles r ON r.rolname = '{recipient}' AND NOT r.rolsuper \
+                         WHERE c.relkind = 'r' AND n.nspname ~ '^map_' \
+                         AND has_schema_privilege(r.oid, n.oid, 'USAGE') \
+                         AND (has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
+                              OR has_any_column_privilege(r.oid, c.oid, 'SELECT, UPDATE'))"
+                    );
+                    let before: BTreeSet<_> = facts(&mut conn, &reach).await.into_iter().collect();
+                    run(&mut conn, "SAVEPOINT given").await;
+                    let grant = format!(
+                        "SET LOCAL ROLE {}; GRANT {} TO {recipient}; RESET ROLE",
+                        login.name, hands.role
+                    );
+                    let worked = sqlx::raw_sql(sqlx::AssertSqlSafe(grant))
+                        .execute(&mut conn)
+                        .await
+                        .is_ok();
+                    let after = if worked {
+                        facts(&mut conn, &reach).await
+                    } else {
+                        Vec::new()
+                    };
+                    run(&mut conn, "ROLLBACK TO given").await;
+                    for table in after.iter().filter(|table| !before.contains(*table)) {
+                        given += 1;
+                        let (schema, name) = table.split_once('.').expect("a schema");
+                        let schemas = &view.schemas;
+                        let s = schemas.iter().position(|s| s.name == schema).expect("it");
+                        let place = schemas[s].places.iter().position(|place| {
+                            !place.future && place.names.iter().any(|other| other == name)
+                        });
+                        let why = access.explain(l, s, place, Lens::Control).expect("a place");
+                        if !why
+                            .control
+                            .hands
+                            .iter()
+                            .any(|found| found.role == hands.role)
+                        {
+                            left_out.push(format!(
+                                "seed {seed}: {} gives {recipient} {table} with {}",
+                                login.name, hands.role
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        run(&mut conn, "ROLLBACK").await;
+    }
+    assert!(left_out.is_empty(), "{left_out:#?}");
+    assert!(given > 100, "only {given} were given anything");
 }
 
 #[tokio::test]

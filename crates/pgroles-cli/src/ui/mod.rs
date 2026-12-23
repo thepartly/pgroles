@@ -38,7 +38,8 @@ use sha2::{Digest, Sha256};
 use self::database::Database;
 use crate::candidate::{generate_name_prefix, string_at};
 use crate::cluster::{
-    ACCESS_POLICIES, CANDIDATES, Caller, PLANS, POLICIES, REQUESTS, Refused, Right, resource, whole,
+    ACCESS_POLICIES, CANDIDATES, Caller, PLANS, POLICIES, REQUESTS, Refused, Right, SqlCheck,
+    resource, sha256_hex, whole,
 };
 use crate::database::DatabaseAuth;
 use crate::decide::{PlanDecision, RequestDecision, Shown, write_decision};
@@ -515,7 +516,14 @@ async fn overview(State(ui): State<Arc<Ui>>, Path(namespace): Path<String>) -> A
             name: None,
         });
         let (may_decide, may_delete) = futures::join!(may_decide, may_delete);
-        view::request(request, &ui.caller.user, may_decide, may_delete)
+        view::request(
+            request,
+            policies.as_deref().unwrap_or_default(),
+            requests.as_deref().unwrap_or_default(),
+            &ui.caller.user,
+            may_decide,
+            may_delete,
+        )
     });
     let may_create = ui.caller.may(Right {
         namespace: namespace.clone(),
@@ -549,7 +557,11 @@ async fn plan_sql(
         "uid": string_at(&plan, "metadata.uid"),
         "sql": found.sql,
         "complete": found.complete,
-        "altered": found.altered,
+        "altered": found.check == SqlCheck::Altered,
+        "verified": found.check == SqlCheck::Matches,
+        // Of the text above. An approval has to name it.
+        "hash": sha256_hex(&found.sql),
+        "recordedHash": string_at(&plan, "status.redactedSqlHash"),
     })))
 }
 

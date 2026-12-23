@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::candidate::string_at;
-use crate::cluster::{Caller, Refused, whole};
+use crate::cluster::{Caller, Refused, SqlCheck, sha256_hex, whole};
 use crate::ui::view;
 
 /// How often a decision is tried again when the operator wrote the object
@@ -28,8 +28,11 @@ pub(crate) struct PlanDecision {
     /// The plan and the effects that were shown.
     pub uid: String,
     pub change_digest: String,
-    /// The caller was told that not all of the SQL could be shown, and
-    /// decides all the same.
+    /// The hash of the SQL that was shown, if there was any.
+    #[serde(default)]
+    pub sql_hash: Option<String>,
+    /// The caller was told that not all of the SQL could be shown, or not
+    /// checked, and decides all the same.
     #[serde(default)]
     pub without_sql: bool,
 }
@@ -124,7 +127,7 @@ impl Shown<'_> {
             } => {
                 check_plan(object, decision)?;
                 if decision.approved {
-                    check_sql_was_seen(caller, namespace, object, decision.without_sql).await?;
+                    check_sql_was_seen(caller, namespace, object, decision).await?;
                 }
                 Ok(decision_condition(
                     decision.approved,
@@ -183,23 +186,42 @@ fn check_plan(plan: &Value, decision: &PlanDecision) -> Result<(), Refused> {
 }
 
 /// An approval is of what the caller read. An altered preview is never that.
-/// Without a full preview, they must have said that they know.
+/// Without a full preview that can be checked, they must have said that they know.
 async fn check_sql_was_seen(
     caller: &Caller,
     namespace: &str,
     plan: &Value,
-    without_sql: bool,
+    decision: &PlanDecision,
 ) -> Result<(), Refused> {
     match caller.sql(namespace, plan).await {
-        Ok(found) if found.altered => Err(Refused::changed(
+        Ok(found) if found.check == SqlCheck::Altered => Err(Refused::changed(
             "The stored SQL is not what the operator recorded for this plan, so it can't be \
              approved here.",
         )),
-        Ok(found) if found.complete => Ok(()),
-        _ if without_sql => Ok(()),
-        Ok(_) => Err(Refused::changed(
+        // The preview and its recorded hash can both change under one digest,
+        // so matching each other does not make them what the caller read.
+        Ok(found)
+            if decision
+                .sql_hash
+                .as_ref()
+                .is_some_and(|shown| *shown != sha256_hex(&found.sql)) =>
+        {
+            Err(Refused::changed(
+                "The SQL of this plan is not what you looked at. Nothing was decided.",
+            ))
+        }
+        _ if decision.without_sql => Ok(()),
+        Ok(_) if decision.sql_hash.is_none() => Err(Refused::changed(
+            "The SQL of this plan was not shown. Nothing was decided.",
+        )),
+        Ok(found) if !found.complete => Err(Refused::changed(
             "Only the start of this plan's SQL could be shown. Nothing was decided.",
         )),
+        Ok(found) if found.check == SqlCheck::Unknown => Err(Refused::changed(
+            "The operator recorded no hash for this plan's SQL, so it could not be checked. \
+             Nothing was decided.",
+        )),
+        Ok(_) => Ok(()),
         Err(refused) => Err(Refused::changed(format!(
             "The SQL of this plan could not be read: {}",
             refused.message

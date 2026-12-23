@@ -14,7 +14,9 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::Value;
 
 use crate::candidate::string_at;
-use crate::cluster::{CANDIDATES, Caller, PLANS, POLICIES, PlanSql, Refused, whole};
+use crate::cluster::{
+    CANDIDATES, Caller, PLANS, POLICIES, PlanSql, Refused, SqlCheck, sha256_hex, whole,
+};
 use crate::decide::{PlanDecision, Shown, write_decision};
 use crate::ui::{self, view};
 
@@ -45,7 +47,7 @@ enum Command {
         #[command(flatten)]
         decision: DecisionArgs,
 
-        /// Approve although not all of the SQL can be shown.
+        /// Approve although not all of the SQL can be shown, or not checked.
         #[arg(long)]
         without_sql: bool,
     },
@@ -279,7 +281,7 @@ fn print_sql(sql: &Result<PlanSql, Refused>, output: &mut dyn Write) -> io::Resu
             for line in printable(&found.sql).lines() {
                 writeln!(output, "  {line}")?;
             }
-            if found.altered {
+            if found.check == SqlCheck::Altered {
                 writeln!(
                     output,
                     "\nThis SQL is not what the operator recorded for the plan. Someone may have \
@@ -290,6 +292,11 @@ fn print_sql(sql: &Result<PlanSql, Refused>, output: &mut dyn Write) -> io::Resu
                     output,
                     "\nThis is only the start of the SQL. The rest was too large for the operator \
                      to store."
+                )?;
+            } else if found.check == SqlCheck::Unknown {
+                writeln!(
+                    output,
+                    "\nThe operator recorded no hash for this SQL, so it can't be checked."
                 )?;
             }
         }
@@ -337,6 +344,10 @@ async fn decide(
     }
 
     let digest = string_at(&plan, "status.changeDigest").unwrap_or_default();
+    let sql = match is_approval {
+        true => Some(caller.sql(&caller.namespace, &plan).await),
+        false => None,
+    };
     if let Some(reviewed) = &args.digest {
         if *reviewed != digest {
             bail!(
@@ -352,22 +363,19 @@ async fn decide(
             );
         };
         print_summary(caller, &shown, output)?;
-        if let Verdict::Approve { without_sql } = verdict {
-            let sql = caller.sql(&caller.namespace, &plan).await;
-            print_sql(&sql, output)?;
-            let can_ask = match &sql {
-                Ok(found) if found.altered => false,
-                Ok(found) if found.complete => true,
-                _ => without_sql,
-            };
-            if !can_ask {
-                match &sql {
-                    Ok(found) if found.altered => bail!("nothing was decided"),
-                    _ => bail!(
-                        "pass --without-sql to approve without seeing all of the SQL. Nothing \
-                         was decided."
-                    ),
-                }
+        if let Some(sql) = &sql {
+            print_sql(sql, output)?;
+            match sql {
+                Ok(found) if found.check == SqlCheck::Altered => bail!("nothing was decided"),
+                Ok(found) if found.complete && found.check == SqlCheck::Matches => {}
+                _ if verdict == (Verdict::Approve { without_sql: true }) => {}
+                Ok(found) if found.complete => bail!(
+                    "pass --without-sql to approve SQL that can't be checked. Nothing was decided."
+                ),
+                _ => bail!(
+                    "pass --without-sql to approve without seeing all of the SQL. Nothing was \
+                     decided."
+                ),
             }
             match count(&shown, Some("takes")) {
                 0 => {}
@@ -406,6 +414,10 @@ async fn decide(
         message: message.unwrap_or_else(|| "Decided with kubectl pgroles".to_string()),
         uid: string_at(&plan, "metadata.uid").unwrap_or_default(),
         change_digest: digest,
+        // With --digest nothing was shown here. The digest names the effects
+        // that were reviewed, and this only ties the approval to the text that
+        // is there now.
+        sql_hash: sql.and_then(Result::ok).map(|found| sha256_hex(&found.sql)),
         without_sql: verdict == Verdict::Approve { without_sql: true },
     };
     let shown = Shown::Plan {
@@ -635,6 +647,51 @@ mod tests {
         }
     }
 
+    /// Answers yes, but only after the plan's SQL and its hash were replaced.
+    struct Swap(Arc<Mutex<Cluster>>);
+
+    impl io::Read for Swap {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            unreachable!("it is read by line")
+        }
+    }
+
+    impl BufRead for Swap {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            let status = &mut self.0.lock().expect("no panics").objects[0].value["status"];
+            status["sqlInline"] = json!("SELECT 1;");
+            status["redactedSqlHash"] = json!(sha256_hex("SELECT 1;"));
+            Ok(b"y\n")
+        }
+
+        fn consume(&mut self, _: usize) {}
+    }
+
+    #[tokio::test]
+    async fn sql_that_changed_with_its_hash_after_it_was_shown_is_not_approved() {
+        for verdict in [APPROVE, APPROVE_UNSEEN] {
+            let (client, cluster) = cluster().client();
+            let caller = Caller::new(client, "test".into(), "shop".into())
+                .await
+                .expect("the fake cluster answers");
+            let mut answers = Swap(cluster.clone());
+            let args = DecisionArgs::default();
+            let result = decide(
+                &caller,
+                PLAN,
+                verdict,
+                args,
+                Some(&mut answers),
+                &mut Vec::new(),
+            )
+            .await;
+            let error = result.expect_err("it was refused").to_string();
+            assert!(error.contains("not what you looked at"), "{error}");
+            let status = &cluster.lock().expect("no panics").objects[0].value["status"];
+            assert!(status["decidedBy"].is_null());
+        }
+    }
+
     #[tokio::test]
     async fn sql_that_cannot_be_shown_in_full_needs_a_flag() {
         let truncated = || {
@@ -650,7 +707,12 @@ mod tests {
             cluster.denied = vec!["get configmaps"];
             cluster
         };
-        for make in [&truncated as &dyn Fn() -> Cluster, &unreadable] {
+        let unchecked = || {
+            let mut cluster = cluster();
+            cluster.objects[0].value["status"]["redactedSqlHash"] = Value::Null;
+            cluster
+        };
+        for make in [&truncated as &dyn Fn() -> Cluster, &unreadable, &unchecked] {
             for by_digest in [false, true] {
                 let args = |cluster: &Cluster| match by_digest {
                     true => reviewed(digest(cluster)),
