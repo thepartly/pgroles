@@ -126,6 +126,17 @@ pub enum ManifestError {
     #[error("database grant targets must name the connected database explicitly")]
     DatabaseGrantMissingName,
 
+    // A target missing either half would render against `public` or the
+    // search path, which nothing in the manifest names.
+    #[error(
+        "grant to \"{role}\" on {target} needs `object.{field}` — pgroles does not assume a schema or object"
+    )]
+    IncompleteGrantTarget {
+        role: String,
+        target: String,
+        field: &'static str,
+    },
+
     #[error(
         "role \"{role}\" uses PostgreSQL's reserved `pg_` prefix — predefined roles cannot be lifecycle-managed; declare it with `external: true` (or omit it and reference it directly in `memberships`)"
     )]
@@ -1499,6 +1510,7 @@ pub(crate) fn expand_manifest_unchecked_grantees(
         &memberships,
     )?;
     validate_database_grant_targets(&grants)?;
+    validate_grant_targets_complete(&grants)?;
     validate_default_privilege_scopes(&default_privileges)?;
     validate_ensure_conflicts(
         manifest.default_owner.as_deref(),
@@ -1707,6 +1719,31 @@ fn validate_database_grant_targets(grants: &[Grant]) -> Result<(), ManifestError
         grant.object.object_type == ObjectType::Database && grant.object.name.is_none()
     }) {
         return Err(ManifestError::DatabaseGrantMissingName);
+    }
+    Ok(())
+}
+
+/// Every other grant names its schema, and schema objects also a name or `*`.
+///
+/// Inspection keys each privilege by schema and object name, so a target
+/// without them never matches live state. Bundle scope is decided by the
+/// schema a grant names, so one naming none would escape it.
+fn validate_grant_targets_complete(grants: &[Grant]) -> Result<(), ManifestError> {
+    for grant in grants {
+        let object = &grant.object;
+        let field = match object.object_type {
+            ObjectType::Database => continue,
+            ObjectType::Schema if object.name.is_none() => "name",
+            ObjectType::Schema => continue,
+            _ if object.schema.is_none() => "schema",
+            _ if object.name.is_none() => "name",
+            _ => continue,
+        };
+        return Err(ManifestError::IncompleteGrantTarget {
+            role: grant.role.clone(),
+            target: describe_object_target(object),
+            field,
+        });
     }
     Ok(())
 }
@@ -3471,6 +3508,39 @@ grants:
             result,
             Err(ManifestError::DatabaseGrantMissingName)
         ));
+    }
+
+    #[test]
+    fn grants_must_name_their_schema_and_object() {
+        let grant = |object: &str| {
+            expand(&format!(
+                "grants: [{{ role: PUBLIC, privileges: [SELECT], object: {object} }}]"
+            ))
+        };
+        for (object, missing) in [
+            ("{ type: table, name: orders }", "schema"),
+            ("{ type: view, name: '*' }", "schema"),
+            ("{ type: function, name: 'f()' }", "schema"),
+            ("{ type: table, schema: app }", "name"),
+            ("{ type: schema }", "name"),
+            // `schema` is not how a schema target names itself.
+            ("{ type: schema, schema: app }", "name"),
+        ] {
+            assert!(
+                matches!(
+                    grant(object),
+                    Err(ManifestError::IncompleteGrantTarget { field, .. }) if field == missing
+                ),
+                "{object}"
+            );
+        }
+        for object in [
+            "{ type: table, schema: app, name: orders }",
+            "{ type: table, schema: app, name: '*' }",
+            "{ type: schema, name: app }",
+        ] {
+            grant(object).unwrap_or_else(|error| panic!("{object}: {error}"));
+        }
     }
 
     #[test]

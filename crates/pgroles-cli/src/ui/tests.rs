@@ -105,6 +105,7 @@ impl Page {
             "message": "looks right",
             "uid": format!("uid-{PLAN}"),
             "changeDigest": digest,
+            "sqlHash": sha256_hex(SQL),
         });
         for (field, value) in change.as_object().expect("an object") {
             body[field] = value.clone();
@@ -284,7 +285,10 @@ async fn sql_that_cannot_be_shown_in_full_needs_an_acknowledgement() {
         json!({"name": "sql", "key": "plan.sql.gz", "compression": "gzip"});
     unreadable.denied = vec!["get configmaps"];
 
-    for cluster in [truncated, unreadable] {
+    let mut unverified = cluster();
+    unverified.objects[0].value["status"]["redactedSqlHash"] = Value::Null;
+
+    for cluster in [truncated, unreadable, unverified] {
         let page = Page::new(cluster).await;
         let (code, body) = page.decide_plan(json!({})).await;
         assert_eq!(code, StatusCode::CONFLICT, "{body}");
@@ -292,6 +296,38 @@ async fn sql_that_cannot_be_shown_in_full_needs_an_acknowledgement() {
         let (code, body) = page.decide_plan(json!({"withoutSql": true})).await;
         assert_eq!(code, StatusCode::OK, "{body}");
     }
+}
+
+#[tokio::test]
+async fn sql_that_changed_with_its_hash_is_not_approved() {
+    let mut cluster = cluster();
+    let status = &mut cluster.objects[0].value["status"];
+    status["sqlInline"] = json!("SELECT 1;");
+    status["redactedSqlHash"] = json!(sha256_hex("SELECT 1;"));
+    let page = Page::new(cluster).await;
+    let sql = page.get(&format!("shop/plans/{PLAN}/sql")).await;
+    assert_eq!(sql["verified"], true, "the new text matches the new hash");
+    for change in [
+        json!({}),
+        json!({"withoutSql": true}),
+        json!({"sqlHash": null}),
+    ] {
+        let (code, body) = page.decide_plan(change).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    }
+    assert!(page.plan_is_undecided());
+    let (code, body) = page.decide_plan(json!({"sqlHash": sql["hash"]})).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn sql_without_a_recorded_hash_is_not_called_verified() {
+    let mut cluster = cluster();
+    cluster.objects[0].value["status"]["redactedSqlHash"] = Value::Null;
+    let page = Page::new(cluster).await;
+    let sql = page.get(&format!("shop/plans/{PLAN}/sql")).await;
+    assert_eq!(sql["verified"], false);
+    assert_eq!(sql["altered"], false);
 }
 
 #[tokio::test]
@@ -409,6 +445,19 @@ async fn a_new_request_is_made_as_the_caller() {
             "requestedBy": {"username": "ana"},
         })
     );
+}
+
+/// PostgreSQL has room for both `ben` and `"ben "`.
+#[tokio::test]
+async fn the_role_of_a_new_request_is_kept_as_it_was_typed() {
+    let page = Page::new(cluster()).await;
+    let new = json!({"policy": "incident", "subject": "ben "});
+    let (code, body) = page.call("POST", "shop/requests", new).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let body: Value = serde_json::from_str(&body).expect("JSON");
+    let name = body["name"].as_str().expect("a name");
+    let made = page.stored("ephemeralaccessrequests", name);
+    assert_eq!(made["spec"]["subject"]["role"], "ben ");
 }
 
 #[tokio::test]

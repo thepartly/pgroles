@@ -4,6 +4,8 @@
 # fragments, rejects overlapping ownership, and then diffs/applies one desired
 # database policy.
 
+scope_enforcement: strict
+
 sources:
   - file: policies/platform.yaml
   - file: policies/billing.yaml

@@ -34,7 +34,8 @@ pgroles ui --demo
 | Who has access | See what every login can do in every schema, and why. Needs `--database-url` or a review file. |
 | Policies | See whether each policy matches its database, any condition that needs attention, and the roles, grants, memberships and default privileges it declares once its profiles are expanded. |
 
-The page refreshes every few seconds and shows one namespace at a time.
+The page refreshes every few seconds and shows one namespace at a time. If the
+Kubernetes API is slow to answer, it says how old the information is.
 
 ## Who has access
 
@@ -98,9 +99,17 @@ It also makes sure you decide what you read:
 
 - The decision applies only if the plan still has the digest that was on the
   page. For temporary access, the bundle hash and duration must match.
-- SQL that doesn't match the hash recorded on the plan can't be approved.
-- If the SQL is truncated or you may not read it, you have to confirm that you
-  are approving without seeing all of it.
+- SQL that doesn't match the hash recorded on the plan can't be approved. Nor can
+  SQL that changed after the page showed it, even if the recorded hash changed
+  with it.
+- If the SQL is truncated, you may not read it, or the plan has no hash to check
+  it against, you have to confirm that you are approving all the same.
+- Before you approve temporary access, the page lists each membership from the
+  resolved bundle, whether it is inherited or needs `SET ROLE`, the exact
+  duration and the database's identity.
+
+Role names are sent exactly as you type them. PostgreSQL treats `ben` and
+`"ben "` as different roles, so the page puts unusual names in quotes.
 
 ## Permissions
 

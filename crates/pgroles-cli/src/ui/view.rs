@@ -457,6 +457,7 @@ pub fn plan(
         "revalidatedAt": text(plan, "/status/revalidatedAt"),
         "appliedAt": text(plan, "/status/appliedAt"),
         "changeDigest": text(plan, "/status/changeDigest"),
+        "sqlHash": text(plan, "/status/redactedSqlHash"),
         "statements": plan.pointer("/status/sqlStatements"),
         "changes": changes(plan),
         "reconciliation": text(plan, "/spec/reconciliationMode"),
@@ -542,7 +543,65 @@ pub fn awaits_decision(request: &Value) -> bool {
         && decision(request).is_none()
 }
 
-pub fn request(request: &Value, me: &str, may_decide: Allowed, may_delete: Allowed) -> Value {
+/// What the request was resolved to, which is what an approval attests to.
+///
+/// `policies` are found by UID: another policy may have taken the name since.
+fn bundle(request: &Value, policies: &[Value]) -> Option<Value> {
+    let resolved = request
+        .pointer("/status/resolvedAccess")
+        .filter(|resolved| resolved.is_object())?;
+    let uid = text(resolved, "/targetPolicyUid");
+    let target = policies
+        .iter()
+        .find(|policy| uid.is_some() && text(policy, "/metadata/uid") == uid);
+    Some(json!({
+        "database": target.map(name),
+        "databaseUid": uid,
+        "fingerprint": text(resolved, "/targetDatabaseFingerprint"),
+        "existingLogin": text(resolved, "/subjectMode").as_deref() == Some("ExistingLogin"),
+        "subjectOid": resolved.get("subjectOid"),
+        "memberships": resolved.get("memberships").cloned().unwrap_or(json!([])),
+        "hash": text(resolved, "/bundleHash"),
+    }))
+}
+
+/// Other requests that give one of the same memberships right now. Ending this
+/// one leaves those memberships in place.
+fn also_given_by(request: &Value, requests: &[Value]) -> Vec<String> {
+    let edges = |request: &Value| -> Vec<(String, String)> {
+        request
+            .pointer("/status/resolvedAccess/memberships")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|edge| Some((text(edge, "/role")?, text(edge, "/member")?)))
+            .collect()
+    };
+    let target = |request: &Value| text(request, "/status/resolvedAccess/targetPolicyUid");
+    let own = edges(request);
+    requests
+        .iter()
+        .filter(|other| other.pointer("/metadata/uid") != request.pointer("/metadata/uid"))
+        .filter(|other| {
+            matches!(
+                text(other, "/status/phase").as_deref(),
+                Some("Active" | "Applying")
+            )
+        })
+        .filter(|other| target(other) == target(request))
+        .filter(|other| edges(other).iter().any(|edge| own.contains(edge)))
+        .map(name)
+        .collect()
+}
+
+pub fn request(
+    request: &Value,
+    policies: &[Value],
+    requests: &[Value],
+    me: &str,
+    may_decide: Allowed,
+    may_delete: Allowed,
+) -> Value {
     let requested_by = text(request, "/spec/requestedBy/username").unwrap_or_default();
     let policy = text(request, "/spec/accessPolicyRef/name").unwrap_or_default();
     let mine = requested_by == me;
@@ -579,14 +638,15 @@ pub fn request(request: &Value, me: &str, may_decide: Allowed, may_delete: Allow
         "justification": text(request, "/spec/justification"),
         "duration": text(request, "/status/resolvedAccess/grantedDuration")
             .or_else(|| text(request, "/spec/requestedDuration")),
-        "memberships": request
-            .pointer("/status/resolvedAccess/memberships")
+        "bundle": bundle(request, policies),
+        "retained": request
+            .pointer("/status/retainedMemberships")
             .cloned()
             .unwrap_or(json!([])),
+        "alsoGivenBy": also_given_by(request, requests),
         "phase": phase,
         "state": state,
         "escalated": escalated,
-        "bundleHash": text(request, "/status/resolvedAccess/bundleHash"),
         "created": text(request, "/metadata/creationTimestamp"),
         "approvalExpiresAt": text(request, "/status/approvalExpiresAt"),
         "activatedAt": text(request, "/status/activatedAt"),
@@ -764,8 +824,51 @@ mod tests {
             "status": {"phase": "PendingApproval"},
         });
         assert_eq!(deciding_verb(&object), "approve-unentitled");
-        assert!(request(&object, "ana", Some(true), None)["refused"].is_string());
-        assert!(request(&object, "ben", Some(true), None)["refused"].is_null());
-        assert!(request(&object, "ben", Some(false), None)["refused"].is_string());
+        let refused = |me, may| request(&object, &[], &[], me, may, None)["refused"].clone();
+        assert!(refused("ana", Some(true)).is_string());
+        assert!(refused("ben", Some(true)).is_null());
+        assert!(refused("ben", Some(false)).is_string());
+    }
+
+    fn resolved(name: &str, phase: &str, target: &str, inherit: bool) -> Value {
+        json!({
+            "metadata": {"name": name, "uid": format!("uid-{name}")},
+            "spec": {"accessPolicyRef": {"name": "incident"}, "subject": {"role": "ben"}},
+            "status": {"phase": phase, "resolvedAccess": {
+                "targetPolicyUid": target,
+                "targetDatabaseFingerprint": "sha256:db",
+                "bundleHash": "sha256:bb",
+                "memberships": [{"role": "editor", "member": "ben", "inherit": inherit}],
+            }},
+        })
+    }
+
+    #[test]
+    fn requests_for_different_bundles_do_not_look_the_same() {
+        let named = |name: &str, uid: &str| json!({"metadata": {"name": name, "uid": uid}});
+        // The policy that was resolved is gone, and another has its name.
+        let policies = [named("orders", "new"), named("billing", "b")];
+        let shown = |target, inherit| {
+            let object = resolved("r", "PendingApproval", target, inherit);
+            request(&object, &policies, &[], "ana", None, None)["bundle"].clone()
+        };
+        assert_eq!(shown("b", true)["database"], "billing");
+        assert!(shown("old", true)["database"].is_null());
+        assert_ne!(shown("b", true), shown("old", true));
+        assert_ne!(shown("b", true), shown("b", false));
+        assert_eq!(shown("b", true)["fingerprint"], "sha256:db");
+        assert_eq!(shown("b", true)["memberships"][0]["member"], "ben");
+    }
+
+    #[test]
+    fn access_that_another_request_also_gives_is_named() {
+        let requests = [
+            resolved("mine", "Active", "a", true),
+            resolved("same", "Active", "a", true),
+            resolved("elsewhere", "Active", "b", true),
+            resolved("over", "Ended", "a", true),
+        ];
+        let shown = request(&requests[0], &[], &requests, "ana", None, None);
+        assert_eq!(shown["alsoGivenBy"], json!(["same"]));
     }
 }
