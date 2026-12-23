@@ -56,6 +56,10 @@ fn ask_pgroles(map: &AccessMap) -> BTreeSet<String> {
                 facts.insert(format!("{name} owns {}", schema.name));
             }
             for (g, place) in schema.places.iter().enumerate() {
+                // Some servers ship with views in the schema public.
+                if !place.future && place.kind != "tables" {
+                    continue;
+                }
                 let cell = reach.map(|reach| reach.places[g]).unwrap_or_default();
                 let lens = if place.future {
                     Lens::Future
