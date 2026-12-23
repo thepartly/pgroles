@@ -13,6 +13,8 @@ import {
   validateReviewArtifactFileSize,
   validateSnapshotFileSize,
   describeChange,
+  groupConnections,
+  recordedChangeDetail,
   wasmAssetUrls,
   wasmModuleUrl,
 } from '../src/lib/pgrolesExplorer.mjs'
@@ -284,4 +286,43 @@ test('labels changes by who is affected for live and recorded shapes', () => {
     [{ TerminateSessions: { role: 'bob' } }, 'Terminate sessions · bob'],
   ]
   for (const [change, label] of cases) assert.equal(describeChange(change), label)
+})
+
+test('recorded change detail keeps the facts the one-line label drops', () => {
+  const state = { login: true, superuser: false, createdb: true, createrole: false, inherit: false, replication: false, bypassrls: false, connection_limit: 5, comment_present: false, password_valid_until: null, config_parameters: ['work_mem'] }
+  const cases = [
+    [{ kind: 'create_role', name: 'app', state }, 'LOGIN, CREATEDB, NOINHERIT, connection limit 5, set work_mem'],
+    [{ kind: 'create_role', name: 'app', state: { ...state, login: false, createdb: false, inherit: true, connection_limit: -1, config_parameters: [] } }, 'NOLOGIN'],
+    [{ kind: 'alter_role', name: 'app', attributes: [{ kind: 'superuser', value: false }, { kind: 'valid_until', value: null }, { kind: 'reset_config', parameter: 'work_mem' }] }, 'NOSUPERUSER, password valid until forever, reset work_mem'],
+    [{ kind: 'revoke', role: 'app', privileges: ['INSERT', 'UPDATE'], object_type: 'table', schema: 's', name: 't', grantor: 'owner' }, 'INSERT, UPDATE, granted by owner'],
+    [{ kind: 'add_member', role: 'r', member: 'm', inherit: false, admin: true }, 'NOINHERIT, ADMIN'],
+    [{ kind: 'update_member_options', role: 'r', member: 'm', grantor: 'g', admin: false }, 'no ADMIN'],
+    [{ kind: 'remove_member', role: 'r', member: 'm' }, ''],
+    [{ kind: 'drop_role', name: 'app' }, ''],
+  ]
+  for (const [change, detail] of cases) assert.equal(recordedChangeDetail(change), detail)
+})
+
+test('groups a role\u2019s connections by direction and names the other end', () => {
+  const node = (id, kind) => ({ id, kind, label: id.split(':')[1] })
+  const visual = {
+    nodes: [node('role:reader', 'role'), node('role:app', 'role'), node('role:base', 'role'), node('grant:orders', 'grant_target'), node('default:orders', 'default_privilege_target')],
+    edges: [
+      { source: 'role:app', target: 'role:reader', kind: 'membership', label: 'member, NOINHERIT, ADMIN' },
+      { source: 'role:reader', target: 'role:base', kind: 'membership', label: 'member' },
+      { source: 'role:reader', target: 'grant:orders', kind: 'grant', label: 'INSERT,SELECT' },
+      { source: 'default:orders', target: 'role:reader', kind: 'default_privilege', label: 'SELECT' },
+      { source: 'role:gone', target: 'role:reader', kind: 'membership', label: 'member' },
+    ],
+  }
+  const summarize = (id) => groupConnections(visual, id).map(({ title, entries }) => [title, ...entries.map((entry) => [entry.label, entry.detail])])
+  assert.deepEqual(summarize('role:reader'), [
+    ['Member of', ['base', '']],
+    ['Members', ['app', 'NOINHERIT, ADMIN'], ['role:gone', '']],
+    ['Direct grants', ['orders', 'INSERT, SELECT']],
+    ['Default privileges received', ['orders', 'SELECT']],
+  ])
+  assert.deepEqual(summarize('grant:orders'), [['Roles with a direct grant', ['reader', 'INSERT, SELECT']]])
+  assert.deepEqual(summarize('default:orders'), [['Roles that receive these defaults', ['reader', 'SELECT']]])
+  assert.equal(groupConnections(visual, 'role:reader')[1].entries[1].node, null)
 })
