@@ -172,7 +172,7 @@ test('uses compact mobile adjacency and bounds the optional graph for a larger p
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(explorerUrl)
   const roles = Array.from({ length: 80 }, (_, index) => `  - name: role_${index}`).join('\n')
-  await page.getByLabel('Desired YAML').fill(`roles:\n${roles}\n`)
+  await page.getByLabel('Desired YAML').fill(`roles:\n${roles}\nmemberships:\n  - role: role_79\n    members:\n      - name: role_78\n`)
   await page.getByLabel('Reconciliation mode').selectOption('authoritative')
   await analyze(page)
   await expect(page.getByRole('heading', { name: 'Role index' })).toBeVisible()
@@ -183,7 +183,10 @@ test('uses compact mobile adjacency and bounds the optional graph for a larger p
   expect(Number(await graph.getAttribute('width'))).toBeLessThanOrEqual(1080)
   expect(Number(await graph.getAttribute('height'))).toBeLessThanOrEqual(720)
   expect(Number(await graph.getAttribute('data-node-count'))).toBeLessThanOrEqual(48)
-  await expect(page.getByText(/Showing 48 of 80 nodes/)).toBeVisible()
+  await expect(page.getByText(/Showing the 48 most connected of 80 nodes/)).toBeVisible()
+  // Last in name order, but the only connected roles.
+  await expect(graph.getByRole('button', { name: 'Role role_78', exact: true })).toBeVisible()
+  await expect(graph.getByRole('button', { name: 'Role role_79', exact: true })).toBeVisible()
 })
 
 test('reports the core snapshot role limit', async ({ page }) => {

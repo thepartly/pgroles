@@ -11,7 +11,7 @@ async function analyzeByTouch(page) {
 async function expectRoleSheet(page) {
   const sheet = page.getByRole('dialog')
   await expect(sheet).toBeVisible()
-  await expect(sheet.getByRole('heading')).toBeInViewport()
+  await expect(sheet.getByRole('heading', { level: 3 })).toBeInViewport()
   await expect(sheet.getByText('Login', { exact: true })).toBeInViewport()
   await expect(sheet.getByText('Connections', { exact: true })).toBeInViewport()
   const close = sheet.getByRole('button', { name: 'Close role details' })
