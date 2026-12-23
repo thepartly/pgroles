@@ -67,15 +67,16 @@ owner and grants share a column. Arrow keys, Enter and Escape work too.
 An orange corner points out what the squares alone would hide:
 
 - Under **use the tables** and **call functions, use foreign servers**, the login
-  could give itself more, because it owns the object or has `ADMIN` on a role
-  with more access.
+  could give itself more, because it owns the object or has `ADMIN` or a grant
+  option that leads to more access.
 - Under **use the next table**, the login can use a table that is there today but
   gets nothing on the next one by a listed creator. Default privileges belong to
   the role that creates the table, so look at which role that is.
 
 The listed creators are the owner of the schema, owners of its tables and roles
 with default privileges. The page also names the other roles that can create
-tables there. Nobody but the creator has a grant on those tables.
+tables there. Nobody but the creator has a grant on those tables. Members of the
+creator, and of roles like `pg_read_all_data`, may still have access.
 
 ### Functions and triggers
 

@@ -47,6 +47,8 @@ fn map(memberships: Vec<MapMembership>) -> AccessMap {
             owner: Some("owner".to_string()),
             usage: of(&["owner", "visitor"]),
             create: of(&["owner"]),
+            grantable_usage: BTreeSet::new(),
+            grantable_create: BTreeSet::new(),
             groups: vec![ObjectGroup {
                 kind: GroupKind::Tables,
                 names: vec!["orders".to_string()],
@@ -386,6 +388,65 @@ fn whoever_is_given_a_role_may_bring_the_rest() {
         needs(hands_out_owner),
         Some(("owner".to_string(), Some(Needs::Nothing)))
     );
+}
+
+#[test]
+fn a_grant_option_on_the_schema_hands_out_access() {
+    let visits = |set: bool| member("ana", "visitor", !set, set, false);
+    for (is_create, set) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut map = map(vec![visits(set)]);
+        let schema = &mut map.schemas[0];
+        let options = if is_create {
+            &mut schema.grantable_create
+        } else {
+            &mut schema.grantable_usage
+        };
+        options.insert("visitor".to_string());
+        let found = cell(map.clone());
+        let expected = if set {
+            (0, bits::HANDS_OUT)
+        } else {
+            (bits::HANDS_OUT, 0)
+        };
+        assert_eq!((found.control, found.control_set), expected);
+        let found = control(map);
+        let route = Route {
+            path: vec!["ana".to_string(), "visitor".to_string()],
+            set: set.then(|| "visitor".to_string()),
+        };
+        let expected = if is_create {
+            (None, Some(route))
+        } else {
+            (Some(route), None)
+        };
+        assert_eq!((found.grants_usage, found.grants_create), expected);
+    }
+}
+
+#[test]
+fn a_login_can_open_the_schema_to_itself() {
+    // Without USAGE as itself, it can still give itself that as `visitor`.
+    let reads = member("ana", "reader", true, false, false);
+    let visits = member("ana", "visitor", false, true, false);
+    let mut map = map(vec![reads, visits]);
+    assert_eq!(cell(map.clone()).could, 0);
+    map.schemas[0].grantable_usage.insert("visitor".to_string());
+    let found = cell(map);
+    assert_eq!((found.now, found.set, found.could), (0, 0, bits::SELECT));
+}
+
+#[test]
+fn a_role_that_only_creates_tables_counts() {
+    let mut map = map(vec![member("ana", "maker", false, false, true)]);
+    map.roles.push(role("maker", false));
+    assert_eq!(cell(map.clone()).control, 0);
+    map.schemas[0].create.insert(Some("maker".to_string()));
+    assert_eq!(cell(map.clone()).control, bits::HANDS_OUT);
+    let [hand] = &control(map).hands[..] else {
+        panic!("one role");
+    };
+    assert_eq!((hand.role.as_str(), hand.creates), ("maker", true));
+    assert_eq!(hand.needs, None);
 }
 
 #[test]

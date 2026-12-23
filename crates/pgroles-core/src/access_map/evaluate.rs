@@ -142,6 +142,8 @@ struct SchemaHold {
     schema: usize,
     usage: bool,
     create: bool,
+    grantable_usage: bool,
+    grantable_create: bool,
     owns: bool,
 }
 
@@ -158,6 +160,8 @@ struct Held {
 struct HeldInSchema {
     usage: bool,
     create: bool,
+    grantable_usage: bool,
+    grantable_create: bool,
     owns: bool,
     places: Vec<Held>,
 }
@@ -285,7 +289,7 @@ pub struct SchemaView {
 }
 
 /// Roles that can create tables in a schema but have no place for their next
-/// one. No default privileges apply to them, so only the creator gets access.
+/// one. No default privileges apply to them, so only the creator gets a grant.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct OtherCreators {
     pub count: usize,
@@ -367,7 +371,9 @@ pub struct HandsOut {
     /// The role it would have to give itself first.
     pub via: Option<String>,
     pub others: bool,
-    /// In the schema that was asked about. `None` when none was.
+    /// Whether it lets them create tables in the schema that was asked about.
+    pub creates: bool,
+    /// For what is in that schema. `None` when it gives no access to it.
     pub needs: Option<Needs>,
 }
 
@@ -377,6 +383,9 @@ pub struct Control {
     pub owns: Vec<Owned>,
     pub owns_schema: Option<Route>,
     pub creates: Option<Route>,
+    /// Who it can let use the schema, or create in it, through a grant option.
+    pub grants_usage: Option<Route>,
+    pub grants_create: Option<Route>,
     pub grants: Vec<Grantable>,
     pub hands: Vec<HandsOut>,
 }
@@ -454,6 +463,8 @@ fn outside_schemas(servers: Vec<ObjectGroup>) -> MapSchema {
         owner: None,
         usage: BTreeSet::from([None]),
         create: BTreeSet::new(),
+        grantable_usage: BTreeSet::new(),
+        grantable_create: BTreeSet::new(),
         groups: servers,
         future: Vec::new(),
     }
@@ -505,6 +516,20 @@ impl Access {
             }
             for role in &schema.create {
                 schema_holds.push((id_or_public(role), SchemaHold { create: true, ..at }));
+            }
+            for role in &schema.grantable_usage {
+                let hold = SchemaHold {
+                    grantable_usage: true,
+                    ..at
+                };
+                schema_holds.push((id_of(role), hold));
+            }
+            for role in &schema.grantable_create {
+                let hold = SchemaHold {
+                    grantable_create: true,
+                    ..at
+                };
+                schema_holds.push((id_of(role), hold));
             }
             if let Some(owner) = &schema.owner {
                 schema_holds.push((id_of(owner), SchemaHold { owns: true, ..at }));
@@ -673,6 +698,8 @@ impl Access {
                 let schema = self.at(&mut found, hold.schema);
                 schema.usage |= hold.usage;
                 schema.create |= hold.create;
+                schema.grantable_usage |= hold.grantable_usage;
+                schema.grantable_create |= hold.grantable_create;
                 schema.owns |= hold.owns;
             }
             for hold in &self.holds[role] {
@@ -761,8 +788,19 @@ impl Access {
             }
         } else {
             let mut waiting = self.shut_out[schema][place?].iter();
-            (given.usage && waiting.any(is_open)).then_some(Needs::Privileges)
+            (given.grantable_usage || given.usage && waiting.any(is_open))
+                .then_some(Needs::Privileges)
         }
+    }
+
+    /// Whether handing out a role lets someone create tables in a schema, as
+    /// themselves or after switching.
+    fn gives_create(&self, role: RoleId, schema: usize) -> bool {
+        let switchable = self.switchable[role].iter().map(|&(role, _)| role);
+        [role].into_iter().chain(switchable).any(|role| {
+            let given = self.given[role].get(&schema);
+            given.is_some_and(|given| given.create)
+        })
     }
 
     fn uses(&self, role: RoleId, schema: usize) -> bool {
@@ -876,7 +914,12 @@ impl Access {
             for (&schema, held) in holdings {
                 let reach = at(self, &mut view.reach, schema);
                 let whole = if held.create { bits::CREATES } else { 0 }
-                    | if held.owns { bits::OWNS } else { 0 };
+                    | if held.owns { bits::OWNS } else { 0 }
+                    | if held.grantable_usage || held.grantable_create {
+                        bits::HANDS_OUT
+                    } else {
+                        0
+                    };
                 let control = |cell: &mut Cell, mask| {
                     if is_now {
                         cell.control |= mask;
@@ -950,14 +993,13 @@ impl Access {
                 .flat_map(|&role| self.given[role].keys().copied())
                 .collect();
             for schema in schemas {
+                let creates = self.gives_create(handing.role, schema);
                 let reach = at(self, &mut view.reach, schema);
                 let cells = reach.places.iter_mut().enumerate();
                 let cells = cells.map(|(place, cell)| (Some(place), cell));
                 for (place, cell) in [(None, &mut reach.schema)].into_iter().chain(cells) {
-                    if self
-                        .gives_access_in_all(handing.role, schema, place)
-                        .is_none()
-                    {
+                    let needs = self.gives_access_in_all(handing.role, schema, place);
+                    if !creates && needs.is_none() {
                         continue;
                     }
                     if handing.set.is_some() {
@@ -971,12 +1013,20 @@ impl Access {
         view.could_be_superuser = others.iter().any(|&role| self.superuser[role]);
         let held = self.gather(held.into_iter());
         let actors = others.iter().filter(|&&role| !self.superuser[role]);
-        for holdings in [&held]
+        let all: Vec<&Holdings> = [&held]
             .into_iter()
             .chain(actors.map(|&role| &self.own[role]))
-        {
+            .collect();
+        // One that may give USAGE can give it to all the others.
+        let opened: BTreeSet<usize> = all
+            .iter()
+            .flat_map(|holdings| holdings.iter())
+            .filter(|(_, held)| held.owns || held.grantable_usage)
+            .map(|(&schema, _)| schema)
+            .collect();
+        for holdings in all {
             for (&schema, held) in holdings {
-                if !held.usage && !held.owns {
+                if !held.usage && !opened.contains(&schema) {
                     continue;
                 }
                 let reach = at(self, &mut view.reach, schema);
@@ -1052,6 +1102,7 @@ impl Access {
             createrole: handing.holder.is_none(),
             via: self.name(handing.via),
             others: handing.others,
+            creates: false,
             needs: None,
         }
     }
@@ -1140,6 +1191,12 @@ impl Access {
                 if hold.owns && found.owns_schema.is_none() {
                     found.owns_schema = Some(self.route(way));
                 }
+                if hold.grantable_usage && found.grants_usage.is_none() {
+                    found.grants_usage = Some(self.route(way));
+                }
+                if hold.grantable_create && found.grants_create.is_none() {
+                    found.grants_create = Some(self.route(way));
+                }
             }
             if !self.uses(way.acts_as, schema) {
                 continue;
@@ -1187,9 +1244,11 @@ impl Access {
                 let places = [None].into_iter().chain(wanted.iter().copied().map(Some));
                 let needs = places
                     .filter_map(|place| self.gives_access_in_all(handing.role, schema, place))
-                    .min()?;
-                Some(HandsOut {
-                    needs: Some(needs),
+                    .min();
+                let creates = self.gives_create(handing.role, schema);
+                (creates || needs.is_some()).then(|| HandsOut {
+                    creates,
+                    needs,
                     ..self.handing(handing)
                 })
             })

@@ -290,9 +290,18 @@ async fn read_schemas(conn: &mut PgConnection) -> Result<Vec<MapSchema>, sqlx::E
                     .map(|grant| grant.role.clone())
                     .collect()
             };
+            let grantors = |privilege: &str| {
+                grants
+                    .iter()
+                    .filter(|grant| grant.grantable.contains(privilege))
+                    .filter_map(|grant| grant.role.clone())
+                    .collect()
+            };
             MapSchema {
                 usage: holders("USAGE"),
                 create: holders("CREATE"),
+                grantable_usage: grantors("USAGE"),
+                grantable_create: grantors("CREATE"),
                 name: schema.name,
                 owner: Some(schema.owner),
                 groups: groups.remove(&schema.oid).map(in_order).unwrap_or_default(),

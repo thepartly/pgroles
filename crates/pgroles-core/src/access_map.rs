@@ -96,6 +96,9 @@ pub struct MapSchema {
     pub usage: BTreeSet<Option<String>>,
     /// Who holds `CREATE`. `None` is `PUBLIC`.
     pub create: BTreeSet<Option<String>>,
+    /// Who holds `USAGE` and `CREATE` `WITH GRANT OPTION`. Owners need none.
+    pub grantable_usage: BTreeSet<String>,
+    pub grantable_create: BTreeSet<String>,
     pub groups: Vec<ObjectGroup>,
     /// What a table gets when it is created now, by who creates it.
     pub future: Vec<NewTables>,
@@ -271,6 +274,8 @@ pub fn from_review(file: serde_json::Value) -> Result<AccessMap, NotAReview> {
                 owner: None,
                 usage: BTreeSet::from([None]),
                 create: BTreeSet::new(),
+                grantable_usage: BTreeSet::new(),
+                grantable_create: BTreeSet::new(),
                 groups: groups
                     .into_iter()
                     .map(|(kind, grants)| ObjectGroup {
