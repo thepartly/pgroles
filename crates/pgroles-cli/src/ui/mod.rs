@@ -16,13 +16,13 @@ mod demo;
 mod samples;
 mod view;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -41,8 +41,8 @@ use kube::api::{
 use kube::config::KubeConfigOptions;
 use kube::core::GroupVersionKind;
 use kube::{Api, Client, Config, ResourceExt};
-use pgroles_inspect::access_map::AccessMap;
-use serde::Deserialize;
+use pgroles_core::access_map::{self, Access, AccessMap, AccessView, Lens};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -53,10 +53,13 @@ use crate::candidate::{
 use crate::database::DatabaseAuth;
 
 const PAGE: &str = include_str!("page.html");
-/// The parts of the page that show who has access. They have their own files
-/// because a test runs the first one by itself.
-const MODEL: &str = include_str!("model.js");
+/// The part of the page that shows who has access.
 const MAP: &str = include_str!("map.js");
+/// How many access maps are kept. Reading one again leaves the last one for
+/// other windows that still show it.
+const KEPT_MAPS: usize = 8;
+/// Review files grow with the number of grants.
+const MOST_REVIEW: usize = 64 << 20;
 const GROUP: &str = "pgroles.io";
 const TOKEN_HEADER: &str = "x-pgroles-token";
 
@@ -113,6 +116,8 @@ struct Ui {
     /// Why there is no cluster, when only a database is shown.
     no_cluster: Option<String>,
     databases: Vec<Database>,
+    /// The access maps that were read last, for the page to ask about.
+    maps: Mutex<VecDeque<(u64, Arc<Access>)>>,
     /// Other users of this machine and other pages in the browser can reach the
     /// port too. Only the holder of this may act as the caller.
     token: String,
@@ -210,6 +215,11 @@ fn app(ui: Arc<Ui>) -> Router {
         .route("/me", get(me))
         // No namespace can have this name.
         .route("/_databases/{number}", get(database))
+        .route(
+            "/_reviews",
+            post(review).layer(DefaultBodyLimit::max(MOST_REVIEW)),
+        )
+        .route("/_maps/{map}/{login}", get(explain))
         .route("/{namespace}", get(overview))
         .route("/{namespace}/policies/{name}", get(policy))
         .route("/{namespace}/plans/{name}/sql", get(plan_sql))
@@ -246,10 +256,7 @@ async fn page() -> Response {
         (header::REFERRER_POLICY, "no-referrer".to_owned()),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
     ];
-    let page = PAGE
-        .replace("{nonce}", &nonce)
-        .replace("/* {model} */", MODEL)
-        .replace("/* {map} */", MAP);
+    let page = PAGE.replace("{nonce}", &nonce).replace("/* {map} */", MAP);
     (headers, page).into_response()
 }
 
@@ -404,6 +411,7 @@ impl Ui {
             demo: false,
             no_cluster: None,
             databases: Vec::new(),
+            maps: Mutex::default(),
             token: random_token(),
             rights: Mutex::default(),
         })
@@ -425,6 +433,7 @@ impl Ui {
             demo: false,
             no_cluster: Some(why),
             databases: Vec::new(),
+            maps: Mutex::default(),
             token: random_token(),
             rights: Mutex::default(),
         }
@@ -586,17 +595,88 @@ async fn me(State(ui): State<Arc<Ui>>) -> Json<Value> {
     }))
 }
 
-/// Everything the page needs to work out who can do what in a database.
+/// Who can do what, and the number to ask why with.
+#[derive(Serialize)]
+struct ShownMap {
+    id: u64,
+    #[serde(flatten)]
+    view: AccessView,
+}
+
+/// Works out who can do what, and keeps it for the questions that follow.
+async fn show(ui: Arc<Ui>, map: AccessMap) -> Result<Json<ShownMap>, Refused> {
+    let work = move || {
+        let access = Arc::new(Access::new(map));
+        let view = access.view();
+        let mut maps = ui.maps.lock().expect("no panic while held");
+        let id = maps.back().map_or(0, |(id, _)| id + 1);
+        maps.push_back((id, access));
+        if maps.len() > KEPT_MAPS {
+            maps.pop_front();
+        }
+        Json(ShownMap { id, view })
+    };
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| Refused::unreadable(error.into()))
+}
+
+/// The access that a review file recorded. It goes no further than this process.
+async fn review(
+    State(ui): State<Arc<Ui>>,
+    Json(file): Json<Value>,
+) -> Result<Json<ShownMap>, Refused> {
+    let map = access_map::from_review(file).map_err(|error| Refused {
+        code: StatusCode::UNPROCESSABLE_ENTITY,
+        message: error.to_string(),
+    })?;
+    show(ui, map).await
+}
+
+#[derive(Deserialize)]
+struct Question {
+    lens: Lens,
+    schema: Option<usize>,
+    place: Option<usize>,
+}
+
+/// Why a login has its access, everywhere or in one schema.
+async fn explain(
+    State(ui): State<Arc<Ui>>,
+    Path((map, login)): Path<(u64, usize)>,
+    Query(asked): Query<Question>,
+) -> Answer {
+    let access = {
+        let maps = ui.maps.lock().expect("no panic while held");
+        let mut kept = maps.iter();
+        kept.find(|(id, _)| *id == map)
+            .map(|(_, kept)| kept.clone())
+    };
+    let access = access.ok_or_else(|| {
+        Refused::changed("This was read too long ago to explain. Read the database again.")
+    })?;
+    let answer = match asked.schema {
+        Some(schema) => access
+            .explain(login, schema, asked.place, asked.lens)
+            .map(|report| json!(report)),
+        None => access.report(login, asked.lens).map(|report| json!(report)),
+    };
+    answer.map(Json).ok_or(Refused {
+        code: StatusCode::NOT_FOUND,
+        message: "This is not on the map".to_string(),
+    })
+}
+
 async fn database(
     State(ui): State<Arc<Ui>>,
     Path(number): Path<usize>,
-) -> Result<Json<AccessMap>, Refused> {
+) -> Result<Json<ShownMap>, Refused> {
     let database = ui.databases.get(number).ok_or(Refused {
         code: StatusCode::NOT_FOUND,
         message: "pgroles ui was started without this database".to_string(),
     })?;
     let map = database.read().await.map_err(Refused::unreadable)?;
-    Ok(Json(map))
+    show(ui, map).await
 }
 
 /// What one policy declares. It only changes with the policy's generation.
@@ -1051,7 +1131,5 @@ async fn delete_request(
     Ok(Json(json!({})))
 }
 
-#[cfg(test)]
-mod live_tests;
 #[cfg(test)]
 mod tests;

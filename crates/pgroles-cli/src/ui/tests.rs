@@ -553,3 +553,37 @@ async fn a_database_is_named_without_its_password_and_needs_no_cluster() {
     let (code, _) = page.call("GET", "shop", Value::Null).await;
     assert_eq!(code, StatusCode::BAD_GATEWAY);
 }
+
+#[tokio::test]
+async fn a_review_file_is_shown_and_explained() {
+    let page = Page::over(Ui::without_cluster(String::new()));
+    let file = json!({"recorded": {"visual": {
+        "nodes": [{"label": "ana", "kind": "external_principal"}],
+        "edges": [{"source": "external:ana", "target": "grant:table:shop:*", "kind": "grant", "label": "SELECT"}],
+    }}});
+    let (code, map) = page.call("POST", "_reviews", file.clone()).await;
+    assert_eq!(code, StatusCode::OK, "{map}");
+    let map: Value = serde_json::from_str(&map).expect("a map");
+    assert_eq!(map["logins"][0]["reach"]["0"]["places"][0][0], 1);
+    let question = format!("_maps/{}/0?lens=access&schema=0", map["id"]);
+    assert_eq!(page.get(&question).await["reasons"][0]["kind"], "grant");
+    for (path, expected) in [
+        ("_maps/99/0?lens=access", StatusCode::CONFLICT),
+        ("_maps/0/1?lens=access", StatusCode::NOT_FOUND),
+        ("_maps/0/0?lens=access&schema=1", StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            page.call("GET", path, Value::Null).await.0,
+            expected,
+            "{path}"
+        );
+    }
+    // Only the last few are kept.
+    for _ in 0..KEPT_MAPS {
+        page.call("POST", "_reviews", file.clone()).await;
+    }
+    let (code, _) = page.call("GET", &question, Value::Null).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    let (code, _) = page.call("POST", "_reviews", json!({"a": 1})).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+}

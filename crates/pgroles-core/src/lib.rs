@@ -1,3 +1,4 @@
+pub mod access_map;
 pub mod approval;
 pub mod authoring;
 pub mod bounds;

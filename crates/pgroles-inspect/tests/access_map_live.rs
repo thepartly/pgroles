@@ -1,17 +1,13 @@
 //! Compares the access map with PostgreSQL's own answers, on made-up roles and
 //! grants. Everything happens in one transaction that is rolled back.
-//!
-//! The page works the map out in JavaScript, so this needs `node`.
 
 use std::collections::BTreeSet;
-use std::process::Stdio;
 
+use pgroles_core::access_map::{Access, AccessMap, Lens, bits};
 use pgroles_inspect::access_map::{read_access_map, read_access_map_on};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
-use tokio::io::AsyncWriteExt;
 
 const PRIVILEGES: [&str; 7] = [
     "SELECT",
@@ -23,64 +19,91 @@ const PRIVILEGES: [&str; 7] = [
     "TRIGGER",
 ];
 
-/// Prints what the page would say, one fact a line, in the words of
-/// `ask_postgres`.
-const FACTS: &str = r#"
-const map = new Access(JSON.parse(require('fs').readFileSync(0, 'utf8')));
-const facts = [], names = Object.entries(BITS).filter(([name]) => name !== 'MAINTAIN');
-const ours = name => name?.startsWith('map_');
-map.logins.forEach((login, l) => {
-  if (!ours(login) || map.isSuper[l]) return;
-  for (const role of map.handedOutBy(login).keys()) if (ours(role)) facts.push(`${login} hands out ${role}`);
-  if (map.reach[l].couldBeSuper) facts.push(`${login} could be a superuser`);
-  if (map.reach[l].switchesToSuper) facts.push(`${login} switches to a superuser`);
-  map.schemas.forEach((schema, s) => {
-    if (!ours(schema.name)) return;
-    schema.places.forEach((place, g) => {
-      const cell = map.reach[l].get(s)?.[g];
-      if (!cell) return;
-      const own = map.own(login).get(s);
-      for (const table of place.future ? ['new by ' + place.owner] : place.names) {
-        const at = `${schema.name}.${table}`;
-        for (const [name, bit] of names) {
-          if (cell.now & bit) facts.push(`${login} now ${name} ${at}`);
-          else if (cell.columns & bit) facts.push(`${login} columns ${name} ${at}`);
-          if (cell.set & bit) facts.push(`${login} set ${name} ${at}`);
-          if (!place.future && cell.could & bit) facts.push(`${login} could ${name} ${at}`);
+/// What pgroles says, one fact a line, in the words of `ask_postgres`.
+fn ask_pgroles(map: &AccessMap) -> BTreeSet<String> {
+    let access = Access::new(map.clone());
+    let view = access.view();
+    let ours = |name: &str| name.starts_with("map_");
+    let names = PRIVILEGES.map(|name| (name, bits::of(name)));
+    let mut facts = BTreeSet::new();
+    for (l, login) in view.logins.iter().enumerate() {
+        let name = &login.name;
+        if !ours(name) || login.superuser {
+            continue;
         }
-        if (!place.future && own?.usage && own.places[g].owns) facts.push(`${login} owns ${at}`);
-      }
-    });
-    const bare = map.reach[l].get(s)?.bare;
-    if (bare?.control & CREATE) facts.push(`${login} creates in ${schema.name}`);
-    if (bare?.control & OWNS) facts.push(`${login} owns ${schema.name}`);
-    // The reasons have to add up to the access.
-    for (const g of schema.places.keys()) {
-      const mask = map.why(l, s, g).reduce((all, reason) => all | reason.mask, 0), cell = map.reach[l].get(s)?.[g];
-      const most = cell ? cell.now | cell.columns | cell.set : 0;
-      if (mask !== most) throw new Error(`the reasons of ${login} on ${schema.name} ${g} give ${mask}, not ${most}`);
+        let report = access.report(l, Lens::Access).expect("a login");
+        for hands in report.hands {
+            let is_itself = hands.route.set.is_none() && hands.via.is_none();
+            if is_itself && ours(&hands.role) {
+                facts.insert(format!("{name} hands out {}", hands.role));
+            }
+        }
+        if login.could_be_superuser {
+            facts.insert(format!("{name} could be a superuser"));
+        }
+        if login.switches_to_superuser {
+            facts.insert(format!("{name} switches to a superuser"));
+        }
+        for (s, schema) in view.schemas.iter().enumerate() {
+            if !ours(&schema.name) {
+                continue;
+            }
+            let reach = login.reach.get(&s);
+            if reach.is_some_and(|reach| reach.schema.control & bits::CREATES != 0) {
+                facts.insert(format!("{name} creates in {}", schema.name));
+            }
+            if reach.is_some_and(|reach| reach.schema.control & bits::OWNS != 0) {
+                facts.insert(format!("{name} owns {}", schema.name));
+            }
+            for (g, place) in schema.places.iter().enumerate() {
+                let cell = reach.map(|reach| reach.places[g]).unwrap_or_default();
+                let lens = if place.future {
+                    Lens::Future
+                } else {
+                    Lens::Access
+                };
+                let why = access.explain(l, s, Some(g), lens).expect("a place");
+                let reasons = why.reasons.iter().fold(0, |all, reason| all | reason.mask);
+                assert_eq!(
+                    reasons,
+                    cell.now | cell.columns | cell.set,
+                    "the reasons of {name} on {} {g} have to add up to its access",
+                    schema.name
+                );
+                let owns = why
+                    .control
+                    .owns
+                    .iter()
+                    .any(|owned| owned.route.set.is_none());
+                let tables = if place.future {
+                    let creator = place.owner.as_deref().expect("a creator");
+                    vec![format!("new by {creator}")]
+                } else {
+                    place.names.clone()
+                };
+                for table in tables {
+                    let at = format!("{}.{table}", schema.name);
+                    for (privilege, bit) in names {
+                        if cell.now & bit != 0 {
+                            facts.insert(format!("{name} now {privilege} {at}"));
+                        } else if cell.columns & bit != 0 {
+                            facts.insert(format!("{name} columns {privilege} {at}"));
+                        }
+                        if cell.set & bit != 0 {
+                            facts.insert(format!("{name} set {privilege} {at}"));
+                        }
+                        if !place.future && cell.could & bit != 0 {
+                            facts.insert(format!("{name} could {privilege} {at}"));
+                        }
+                    }
+                    if !place.future && owns {
+                        facts.insert(format!("{name} owns {at}"));
+                    }
+                }
+            }
+        }
     }
-  });
-});
-console.log(JSON.stringify(facts));
-"#;
-
-async fn ask_the_page(map: &Value) -> BTreeSet<String> {
-    let mut node = tokio::process::Command::new("node")
-        .args(["-e", &format!("{}\n{FACTS}", super::MODEL)])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("node is needed to run the page's own code");
-    let mut stdin = node.stdin.take().expect("piped");
-    let input = map.to_string();
-    let write = async move {
-        stdin.write_all(input.as_bytes()).await.expect("node reads");
-    };
-    let (_, output) = tokio::join!(write, node.wait_with_output());
-    let output = output.expect("node ends");
-    assert!(output.status.success(), "the page's code failed");
-    serde_json::from_slice(&output.stdout).expect("a list of facts")
+    facts
 }
 
 async fn run(conn: &mut PgConnection, sql: &str) {
@@ -215,15 +238,19 @@ async fn make_up(conn: &mut PgConnection, dice: &mut StdRng, has_options: bool) 
 
 const ROLES: usize = 16;
 
-async fn ask_postgres(conn: &mut PgConnection, map: &Value, has_options: bool) -> BTreeSet<String> {
+async fn ask_postgres(
+    conn: &mut PgConnection,
+    map: &AccessMap,
+    has_options: bool,
+) -> BTreeSet<String> {
     // The tables that the map says someone could create, created by them.
-    for schema in map["schemas"].as_array().expect("schemas") {
-        let name = schema["name"].as_str().expect("a name");
+    for schema in &map.schemas {
+        let name = &schema.name;
         if !name.starts_with("map_") {
             continue;
         }
-        for new in schema["future"].as_array().expect("future") {
-            let creator = new["creator"].as_str().expect("a creator");
+        for new in &schema.future {
+            let creator = &new.creator;
             run(
                 conn,
                 &format!(
@@ -360,7 +387,7 @@ async fn take_all_it_can(conn: &mut PgConnection, login: &str, has_options: bool
 }
 
 #[tokio::test]
-#[ignore = "needs a PostgreSQL superuser in DATABASE_URL, and node"]
+#[ignore = "needs a PostgreSQL superuser in DATABASE_URL"]
 async fn the_access_map_agrees_with_postgresql() {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
     let mut conn = PgConnection::connect(&url).await.expect("a connection");
@@ -370,24 +397,23 @@ async fn the_access_map_agrees_with_postgresql() {
         .expect("a version");
     let has_options = version >= 160_000;
     let (mut said, mut told) = (BTreeSet::new(), 0);
-    for seed in 0..12 {
+    for seed in 0..40 {
         let mut dice = StdRng::seed_from_u64(seed);
         run(&mut conn, "BEGIN").await;
         make_up(&mut conn, &mut dice, has_options).await;
         let map = read_access_map_on(&mut conn).await.expect("the map");
-        let map = json!(map);
-        let page = ask_the_page(&map).await;
+        let ours = ask_pgroles(&map);
         let postgres = ask_postgres(&mut conn, &map, has_options).await;
         run(&mut conn, "ROLLBACK").await;
-        let wrong: Vec<_> = page.difference(&postgres).take(10).collect();
-        let left_out: Vec<_> = postgres.difference(&page).take(10).collect();
+        let wrong: Vec<_> = ours.difference(&postgres).take(10).collect();
+        let left_out: Vec<_> = postgres.difference(&ours).take(10).collect();
         assert!(
             wrong.is_empty() && left_out.is_empty(),
             "seed {seed}: wrong {wrong:#?}, left out {left_out:#?}"
         );
-        told += page.len();
+        told += ours.len();
         said.extend(
-            page.iter()
+            ours.iter()
                 .filter_map(|fact| fact.split(' ').nth(1).map(str::to_string)),
         );
     }

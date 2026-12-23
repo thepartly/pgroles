@@ -1,0 +1,235 @@
+//! Who can do what with the tables of a database, and why.
+//!
+//! An [`AccessMap`] is what the catalogs say: roles, memberships, owners and
+//! grants. [`Access`] applies PostgreSQL's rules to it. This is the one place
+//! in pgroles that does so for everyone and everything at once. A live test in
+//! `pgroles-inspect` compares it with PostgreSQL's own answers.
+//!
+//! Tables of one schema with the same owner and grants are one [`TableGroup`],
+//! so the size of a map depends on how many ways access is given rather than on
+//! how many tables there are.
+
+mod evaluate;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::visual::EdgeKind;
+
+pub use evaluate::{
+    Access, AccessView, Cell, Control, Grantable, HandsOut, Lens, LoginReport, LoginView, Owned,
+    PlaceReport, PlaceView, Reach, Reason, ReasonKind, Route, SchemaView, bits,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessMap {
+    /// `None` when the source doesn't say, as in a review file.
+    pub owner: Option<String>,
+    /// The major version. PostgreSQL 16 changed who may hand out a role.
+    pub server_version: i32,
+    pub roles: Vec<MapRole>,
+    pub memberships: Vec<MapMembership>,
+    pub schemas: Vec<MapSchema>,
+    /// Whether this comes from a review file, which names no tables or owners. A
+    /// grant on one table then looks the same as a grant on all of them.
+    pub vague: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapRole {
+    pub name: String,
+    pub login: bool,
+    pub superuser: bool,
+    /// Whether it inherits by default. Before PostgreSQL 16 this decided it.
+    pub inherit: bool,
+    pub createrole: bool,
+    /// Whether it may connect to this database.
+    pub connect: bool,
+}
+
+/// A membership, with the options PostgreSQL applies to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MapMembership {
+    pub member: String,
+    pub role: String,
+    pub inherit: bool,
+    pub set: bool,
+    pub admin: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapSchema {
+    pub name: String,
+    pub owner: Option<String>,
+    /// Who holds `USAGE`. `None` is `PUBLIC`.
+    pub usage: BTreeSet<Option<String>>,
+    /// Who holds `CREATE`. `None` is `PUBLIC`.
+    pub create: BTreeSet<Option<String>>,
+    pub groups: Vec<TableGroup>,
+    /// What a table gets when it is created now, by who creates it.
+    pub future: Vec<NewTables>,
+}
+
+/// Tables of one kind and schema with the same owner and grants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableGroup {
+    pub kind: &'static str,
+    /// Empty in a review file, which only says that there are some.
+    pub names: Vec<String>,
+    pub owner: Option<String>,
+    pub grants: Vec<MapGrant>,
+    /// Row security can hide rows from whoever may read the table.
+    pub row_security: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTables {
+    pub creator: String,
+    pub grants: Vec<MapGrant>,
+}
+
+/// What one role holds. The owner's own privileges are listed too, because an
+/// owner can revoke them from itself.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct MapGrant {
+    /// `None` is `PUBLIC`.
+    pub role: Option<String>,
+    pub privileges: BTreeSet<String>,
+    /// The part of `privileges` held `WITH GRANT OPTION`.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub grantable: BTreeSet<String>,
+    /// Whether this covers only some columns.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub columns: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("This is not a pgroles review file.")]
+pub struct NotAReview;
+
+/// The graph in a review file, or in the output of `pgroles graph`. Only what
+/// the map needs, so that a file from another version still opens.
+#[derive(Deserialize)]
+struct Graph {
+    nodes: Vec<Node>,
+    edges: Vec<Edge>,
+}
+
+#[derive(Deserialize)]
+struct Node {
+    label: String,
+    kind: String,
+    #[serde(default)]
+    login: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct Edge {
+    source: String,
+    target: String,
+    kind: EdgeKind,
+    label: String,
+}
+
+fn is_public(name: &str) -> bool {
+    name.eq_ignore_ascii_case("PUBLIC")
+}
+
+/// Reads the graph in a review file.
+///
+/// It doesn't say who may use a schema, so everyone is taken to.
+pub fn from_review(file: serde_json::Value) -> Result<AccessMap, NotAReview> {
+    let graph = file.pointer("/recorded/visual").cloned().unwrap_or(file);
+    let Graph { nodes, edges } = serde_json::from_value(graph).map_err(|_| NotAReview)?;
+    let grantee = |id: &str| {
+        let name = id
+            .strip_prefix("role:")
+            .or_else(|| id.strip_prefix("external:"))
+            .unwrap_or(id);
+        (!is_public(name)).then(|| name.to_string())
+    };
+    let mut memberships = Vec::new();
+    let mut schemas: BTreeMap<String, BTreeMap<&'static str, Vec<MapGrant>>> = BTreeMap::new();
+    for edge in edges {
+        match edge.kind {
+            EdgeKind::Membership => {
+                let (Some(member), Some(role)) = (grantee(&edge.source), grantee(&edge.target))
+                else {
+                    continue;
+                };
+                let options: Vec<&str> = edge.label.split(',').map(str::trim).collect();
+                memberships.push(MapMembership {
+                    member,
+                    role,
+                    inherit: !options.contains(&"NOINHERIT"),
+                    set: true,
+                    admin: options.contains(&"ADMIN"),
+                });
+            }
+            EdgeKind::Grant => {
+                let mut target = edge.target.split(':').skip(1);
+                let kind = match target.next() {
+                    Some("table") => "tables",
+                    Some("view") => "views",
+                    Some("materialized_view") => "materialized views",
+                    _ => continue,
+                };
+                let Some(schema) = target.next() else {
+                    continue;
+                };
+                let grants = schemas.entry(schema.to_string()).or_default();
+                grants.entry(kind).or_default().push(MapGrant {
+                    role: grantee(&edge.source),
+                    privileges: edge.label.split(',').map(|p| p.trim().into()).collect(),
+                    grantable: BTreeSet::new(),
+                    columns: false,
+                });
+            }
+            EdgeKind::DefaultPrivilege => {}
+        }
+    }
+    let mut roles: Vec<MapRole> = nodes
+        .into_iter()
+        .filter(|node| !is_public(&node.label))
+        .filter_map(|node| {
+            let is_external = node.kind == "external_principal";
+            (is_external || node.kind == "role").then_some(MapRole {
+                name: node.label,
+                login: is_external || node.login == Some(true),
+                superuser: false,
+                inherit: true,
+                createrole: false,
+                connect: true,
+            })
+        })
+        .collect();
+    roles.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(AccessMap {
+        owner: None,
+        server_version: 16,
+        roles,
+        memberships,
+        schemas: schemas
+            .into_iter()
+            .map(|(name, groups)| MapSchema {
+                name,
+                owner: None,
+                usage: BTreeSet::from([None]),
+                create: BTreeSet::new(),
+                groups: groups
+                    .into_iter()
+                    .map(|(kind, grants)| TableGroup {
+                        kind,
+                        names: Vec::new(),
+                        owner: None,
+                        grants,
+                        row_security: false,
+                    })
+                    .collect(),
+                future: Vec::new(),
+            })
+            .collect(),
+        vague: true,
+    })
+}

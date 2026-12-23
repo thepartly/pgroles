@@ -77,7 +77,7 @@ drawn. Row security can hide rows from someone who may read a table, and the
 page says where it is on.
 {% /callout %}
 
-You can also open the review file from `pgroles diff`. It stays in your browser.
+You can also open the review file from `pgroles diff`. It stays on your machine.
 Review files don't name tables, owners or schema usage, so a grant on one table
 looks the same as a grant on all of them.
 

@@ -1,12 +1,96 @@
 // ---- Who has access ----
+//
+// pgroles works out who can do what, and why. This only adds up its answers for
+// a square, and draws them.
+
+const BITS = { SELECT: 1, INSERT: 2, UPDATE: 4, DELETE: 8, TRUNCATE: 16, REFERENCES: 32, TRIGGER: 64, MAINTAIN: 128 };
+/** What control over a place consists of. */
+const CREATES = 1, HANDS_OUT = 2, OWNS = 4;
 
 const USES = [['R', 'read', 1], ['I', 'insert', 2], ['U', 'update', 4], ['D', 'delete', 8]];
 const MORE_USES = [['truncate', 16], ['reference', 32], ['add triggers', 64], ['maintain', 128]];
 /** What the map can be about: its title, letters and colours, and what each colour means. */
 const SHOWS = {
   access: { title: 'use the tables', letters: USES, ink: 'l', levels: ['read', 'insert or update', 'delete, on at least one table'], corner: 'could give itself more, as the owner or through ADMIN' },
-  control: { title: 'own or hand out', letters: [['O', 'own', OWNS], ['H', 'hand out access', HANDS_OUT], ['C', 'create tables', CREATE]], ink: 'c', levels: ['create tables', 'hand out access, through ADMIN or a grant option', 'own the schema or a table in it'] },
+  control: { title: 'own or hand out', letters: [['O', 'own', OWNS], ['H', 'hand out access', HANDS_OUT], ['C', 'create tables', CREATES]], ink: 'c', levels: ['create tables', 'hand out access, through ADMIN or a grant option', 'own the schema or a table in it'] },
   future: { title: 'use the next table', letters: USES, ink: 'l', levels: ['read', 'insert or update', 'delete'], corner: 'has access today, but gets none on new tables' },
+};
+/** How far access goes, from 0 for none to 3, for the colour of a square. */
+const depthOf = (mask, lens) => lens === 'control' ? mask & OWNS ? 3 : mask & HANDS_OUT ? 2 : mask & CREATES ? 1 : 0 : mask & 24 ? 3 : mask & 6 ? 2 : mask & 1 ? 1 : 0;
+
+/** One answer of pgroles. Logins, schemas and the places in a schema go by their number. */
+class Shown {
+  constructor(data) {
+    Object.assign(this, data);
+    this.names = data.logins.map(({ name }) => name);
+    this.sizes = this.schemas.map(({ places }) => places.reduce((sum, { future, count }) => sum + (future ? 0 : count), 0));
+    this.parents = Map.groupBy(data.memberships, ({ member }) => member);
+    this.answers = new Map();
+    const levels = this.logins.map((_, l) => this.schemas.map((_, s) => this.level(l, s).most));
+    this.orders = { rows: alike(levels), cols: alike(this.schemas.map((_, s) => levels.map(row => row[s]))) };
+  }
+  /** Asks why. The same question is only asked once. */
+  why(l, lens, s, g) {
+    const query = new URLSearchParams({ lens, ...(s != null && { schema: s }), ...(g != null && { place: g }) });
+    const key = `_maps/${this.id}/${l}?${query}`;
+    if (!this.answers.has(key)) this.answers.set(key, call('GET', key).catch(error => { this.answers.delete(key); throw error; }));
+    return this.answers.get(key);
+  }
+  /** The places of a schema that a lens is about. */
+  placesOf(s, lens) { return [...this.schemas[s].places.keys()].filter(g => this.schemas[s].places[g].future === (lens === 'future')); }
+  /** What a login can do in the places of a lens. `set` is what SET ROLE adds. */
+  cells(l, s, g, lens) {
+    const reach = this.logins[l].reach[s], places = g == null ? this.placesOf(s, lens) : [g];
+    if (!reach) return [];
+    const read = ([now, columns, set, could, control, controlSet], count) => lens === 'control' ? { now: control, columns: 0, set: controlSet, could: 0, count } : { now, columns, set, could, count };
+    if (lens === 'control' && !places.length) return [read(reach.schema, 1)];
+    return places.map(g => read(reach.places[g], this.schemas[s].places[g].count));
+  }
+  /** Whether a login can do anything, and if only after SET ROLE. */
+  all(l) { const { superuser, switchesToSuperuser } = this.logins[l]; return superuser ? 'now' : switchesToSuperuser ? 'set' : null; }
+  /** `now` without and `most` with SET ROLE. */
+  level(l, s, g, lens = 'access') {
+    if (this.logins[l].superuser) return { now: 3, most: 3 };
+    let now = 0, set = 0;
+    for (const cell of this.cells(l, s, g, lens)) { now |= cell.now | cell.columns; set |= cell.set; }
+    return { now: depthOf(now, lens), most: this.all(l) ? 3 : depthOf(now | set, lens) };
+  }
+  couldGain(l, s, g) {
+    if (this.all(l)) return false;
+    return this.logins[l].couldBeSuperuser || this.cells(l, s, g, 'access').some(({ now, columns, set, could }) => depthOf(could) > depthOf(now | columns | set));
+  }
+  can(l, s, g, bit, lens) { return !!this.all(l) || this.cells(l, s, g, lens).some(({ now, columns, set }) => (now | columns | set) & bit); }
+  /** How one privilege is held over a square: none, has, some or set. */
+  kind(l, s, g, bit, lens) {
+    if (this.logins[l].superuser) return { kind: 'has', n: 0, of: 0 };
+    let of = 0, now = 0, columns = 0, set = 0;
+    for (const place of g == null ? this.placesOf(s, lens) : [g]) of += this.schemas[s].places[place].count;
+    for (const cell of this.cells(l, s, g, lens)) {
+      if (cell.now & bit) now += cell.count; else if (cell.columns & bit) columns += cell.count; else if (cell.set & bit) set += cell.count;
+    }
+    of ||= 1;
+    if (this.all(l) && !now && !columns) return { kind: 'set', n: of, of };
+    if (now + columns) return { kind: now === of && !this.vague ? 'has' : 'some', n: now + columns, of, columns: columns > 0 };
+    return set ? { kind: 'set', n: set, of } : { kind: 'none', n: 0, of };
+  }
+}
+/** Puts what is most alike next to each other, from the widest reach on. */
+const alike = vectors => {
+  const left = new Set(vectors.keys()), sum = vectors.map(vector => vector.reduce((a, b) => a + b, 0)), order = [];
+  let last = [...left].reduce((a, b) => sum[b] > sum[a] ? b : a, 0);
+  while (left.size) {
+    left.delete(last);
+    order.push(last);
+    let best = -1, score = -1;
+    for (const i of left) {
+      let both = 0;
+      for (let k = 0; k < vectors[i].length; k++) both += Math.min(vectors[i][k], vectors[last][k]);
+      const now = both / (sum[i] + sum[last] - both || 1) + sum[i] / 1e7;
+      if (now > score) { score = now; best = i; }
+    }
+    last = best;
+  }
+  return order;
 };
 const verbs = mask => [...USES.map(([, verb, bit]) => [verb, bit]), ...MORE_USES].filter(([, bit]) => mask & bit).map(([verb]) => verb);
 /** What can be shown, by key. A model is kept once it is read. */
@@ -19,7 +103,7 @@ const readSource = async key => {
   const source = sources[key], asked = ++reading;
   if ($('refresh')) $('refresh').disabled = true;
   try {
-    source.model = new Access(await call('GET', source.path));
+    source.model = new Shown(await call('GET', source.path));
     source.readAt = new Date().toISOString();
     delete source.error;
   } catch (error) { source.error = error.message; }
@@ -38,10 +122,6 @@ const openSource = async (key, again) => {
   $('map-body').hidden = false;
   $('map-missing').hidden = !shownError;
   if (shownError) $('map-missing').replaceChildren(h('p.note.warn', {}, `This is what was read before. Reading it again failed: ${shownError}`));
-  if (!model.orders) {
-    const levels = model.logins.map((_, l) => model.schemas.map((_, s) => model.level(l, s).most));
-    model.orders = { rows: Access.alike(levels), cols: Access.alike(model.schemas.map((_, s) => levels.map(row => row[s]))) };
-  }
   Object.assign(view, { schema: null, picked: null, cursor: [0, 0] });
   if (!again) {
     Object.assign(view, { role: '', place: '', only: 0 });
@@ -71,14 +151,14 @@ const tableName = (s, g) => {
 const placeName = ({ s, g }) => g == null ? model.schemas[s].name : `${model.schemas[s].name}.${tableName(s, g)}`;
 
 /** Whether a login has access to what is there now, but gets none when the next table is created. */
-const misses = (l, s, g) => !!model.level(l, s, null).most && (g == null ? model.placesOf(s, 'future').map(([g]) => g) : [g]).some(g => !model.level(l, s, g, 'future').most);
+const misses = (l, s, g) => !!model.level(l, s, null).most && (g == null ? model.placesOf(s, 'future') : [g]).some(g => !model.level(l, s, g, 'future').most);
 
 /** Chooses what is on the map. What nobody shown has access to is left out. */
 const arrange = () => {
-  const { logins, schemas } = model, role = view.role.toLowerCase(), place = view.place.toLowerCase();
+  const { names: logins, schemas } = model, role = view.role.toLowerCase(), place = view.place.toLowerCase();
   const { lens } = view, has = (l, { s, g }) => view.only ? model.can(l, s, g, view.only, lens) : model.level(l, s, g, lens).most || (lens === 'future' && misses(l, s, g));
   const order = view.order === 'alike' ? model.orders : { rows: [...logins.keys()], cols: [...schemas.keys()] };
-  let cols = view.schema != null ? model.placesOf(view.schema, lens).map(([g]) => ({ s: view.schema, g })) : order.cols.filter(s => lens === 'control' || model.placesOf(s, lens).length).map(s => ({ s, g: null }));
+  let cols = view.schema != null ? model.placesOf(view.schema, lens).map(g => ({ s: view.schema, g })) : order.cols.filter(s => lens === 'control' || model.placesOf(s, lens).length).map(s => ({ s, g: null }));
   if (place && view.schema == null) cols = cols.filter(({ s }) => schemas[s].name.toLowerCase().includes(place) || schemas[s].places.some(({ names }) => names.some(name => name.toLowerCase().includes(place))));
   let rows = order.rows.filter(l => logins[l].toLowerCase().includes(role));
   if (view.only || view.schema != null || place) rows = rows.filter(l => cols.some(place => has(l, place)));
@@ -117,7 +197,7 @@ const mixInks = () => {
 const layout = () => {
   const box = $('grid'), { rows, cols } = view, width = box.clientWidth;
   if (!width) return;
-  shape.label = Math.min(width < 500 ? 120 : 200, 30 + Math.max(60, ...rows.map(l => model.logins[l].length * 7.2)));
+  shape.label = Math.min(width < 500 ? 120 : 200, 30 + Math.max(60, ...rows.map(l => model.names[l].length * 7.2)));
   const room = width - shape.label;
   shape.letters = cols.length * 112 <= room || cols.length <= 3;
   shape.cw = shape.letters ? Math.max(112, Math.min(190, room / cols.length)) : Math.max(8, Math.min(24, room / cols.length));
@@ -207,7 +287,7 @@ const paint = () => {
     const isOn = picked?.l === rows[r];
     if (r === cr || isOn) { pen.fillStyle = isOn ? ink['amber-bg'] : ink.well; pen.fillRect(0, y(r), label, ch); }
     pen.fillStyle = ink.ink; pen.font = `${isOn || r === cr ? 600 : 500} ${letters ? 14 : 13}px ${ink.sans}`;
-    pen.fillText(fit(pen, model.logins[rows[r]], label - 22), 14, y(r) + ch / 2 + 1);
+    pen.fillText(fit(pen, model.names[rows[r]], label - 22), 14, y(r) + ch / 2 + 1);
   }
   pen.restore();
   pen.save();
@@ -231,7 +311,7 @@ const paint = () => {
   if (!rows.length || !cols.length) { pen.fillStyle = ink.soft; pen.font = `15px ${ink.sans}`; pen.fillText('Nothing matches.', 14, head + 30); }
 };
 const inWords = (l, { s, g }) => {
-  if (model.isSuper[l]) return 'everything, as a superuser';
+  if (model.logins[l].superuser) return 'everything, as a superuser';
   const { lens } = view, isCounted = !model.vague && lens !== 'control';
   const words = SHOWS[lens].letters.map(([, verb, bit]) => ({ verb, ...model.kind(l, s, g, bit, lens) })).filter(({ kind }) => kind !== 'none').map(({ verb, kind, n, of, columns }) =>
     verb + (kind === 'set' ? ' after SET ROLE' : '') + (isCounted && n < of ? ` ${n} of ${of}` : '') + (columns ? ' (some columns)' : ''));
@@ -239,7 +319,7 @@ const inWords = (l, { s, g }) => {
 };
 const say = () => {
   const [r, c] = view.cursor, l = view.rows[r], place = view.cols[c];
-  $('says').textContent = l != null && place ? `${model.logins[l]} on ${placeName(place)}: ${inWords(l, place)}.` : l != null ? `${model.logins[l]}: Enter or click lists its access`
+  $('says').textContent = l != null && place ? `${model.names[l]} on ${placeName(place)}: ${inWords(l, place)}.` : l != null ? `${model.names[l]}: Enter or click lists its access`
     : place ? `${placeName(place)}${place.g == null ? ': Enter or click opens it' : ''}` : 'Point at a square to see what it means, or click it to see why.';
 };
 /** Brings the row or square under the cursor into view. */
@@ -332,9 +412,9 @@ const drawWeb = (role, paths) => {
     !shown.every(isUsed) && h('p.small.soft', {}, 'A dotted line means ADMIN: it can hand the role out, but doesn’t have it.'),
     shown !== edges && h('p.small.soft', {}, `It can act as ${reach.size - 1} roles in all.`));
 };
-const because = ({ route: { path, set }, how }) => {
+const because = ({ path, set, kind }) => {
   const last = path.at(-1), self = path.length === 1;
-  const text = { owner: self ? 'as the owner' : `through ${last}, the owner`, predefined: `through ${last}, which PostgreSQL defines`, public: 'granted to PUBLIC, so every role has it' }[how] ?? (self ? 'granted directly' : `through ${last}`);
+  const text = { owner: self ? 'as the owner' : `through ${last}, the owner`, predefined: `through ${last}, which PostgreSQL defines`, public: 'granted to PUBLIC, so every role has it' }[kind] ?? (self ? 'granted directly' : `through ${last}`);
   return set ? `${text}, after SET ROLE ${set}` : text;
 };
 const through = ({ path, set }) => (path.length === 1 ? 'by itself' : `through ${path.at(-1)}`) + (set ? `, after SET ROLE ${set}` : '');
@@ -349,19 +429,18 @@ const few = (names, max = 6) => names.length <= max ? and(names) : `${names.slic
 const plural = (n, one, many = one + 's') => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 const pick = picked => { view.picked = picked; drawWhy(); paint(); };
 const reason = (what, why) => h('div', {}, h('p', {}, what), h('p.small.soft', {}, capital(why)));
-const handOver = ({ role, others, path, holder, via, set }) => {
-  const who = holder === null ? `${path.at(-1)} has CREATEROLE` : path.length === 1 && !via && !set ? 'it has ADMIN on it' : `${holder} has ADMIN on it`;
+const handOver = ({ role, others, path, createrole, via, set }) => {
+  const who = createrole ? `${path.at(-1)} has CREATEROLE` : path.length === 1 && !via ? 'it has ADMIN on it' : `${path.at(-1)} has ADMIN on it`;
   return [`Can give ${role} to ${others ? 'others' : 'itself or others'}`, [who, via && `after giving itself ${via}`, set && `after SET ROLE ${set}`].filter(Boolean).join(', ')];
 };
 /** What the login controls in a place. */
-const drawControl = (l, s, g) => {
-  const { owns, ownsSchema, creates, grants, hands } = model.control(l, s, g), { places } = model.schemas[s];
+const drawControl = (s, g, { owns, ownsSchema, creates, grants, hands }) => {
   const names = some => g == null && some.length === model.placesOf(s, 'access').length ? 'every table' : and(some.map(g => tableName(s, g)));
   const shown = [
     ownsSchema && reason('Owns the schema. It can drop what is in it, and decide who may use it.', through(ownsSchema)),
-    ...owns.map(({ route, places }) => reason(`Owns ${names(places)}. It can change or drop that, and give anyone access.`, through(route))),
+    ...owns.map(owned => reason(`Owns ${names(owned.places)}. It can change or drop that, and give anyone access.`, through(owned))),
     creates && reason('Can create tables here.', through(creates)),
-    ...grants.map(({ route, mask, places }) => reason(`Can let others ${and(verbs(mask))} ${names(places)}.`, `with a grant option, ${through(route)}`)),
+    ...grants.map(grant => reason(`Can let others ${and(verbs(grant.mask))} ${names(grant.places)}.`, `with a grant option, ${through(grant)}`)),
     ...hands.slice(0, 5).map(hand => reason(...handOver(hand))),
     hands.length > 5 && h('p.small.soft', {}, `It can also hand out ${plural(hands.length - 5, 'other role')} with access here.`),
   ].filter(Boolean);
@@ -371,65 +450,74 @@ const drawControl = (l, s, g) => {
 const drawFuture = (l, s) => {
   const next = model.placesOf(s, 'future');
   if (!next.length) return null;
-  return [h('h3', {}, 'When a table is created'), h('div.reach.still', {}, next.map(([g]) => h('div', {}, rights(l, { s, g }, 'future'),
+  return [h('h3', {}, 'When a table is created'), h('div.reach.still', {}, next.map(g => h('div', {}, rights(l, { s, g }, 'future'),
     h('span', {}, `by ${model.schemas[s].places[g].owner}`, misses(l, s, g) && h('small.takes', {}, 'No access, unlike today’s tables')))))];
 };
 const SUPER = 'A superuser skips every permission check. No grant or revoke changes what it can do.';
-const drawWhy = () => {
-  const { picked, lens } = view, parts = [];
+/** What the panel shows waits for an answer, unless something else was chosen since. */
+let asking = 0;
+const drawWhy = async () => {
+  const { picked, lens } = view, shown = model, asked = ++asking, parts = [];
+  let answer;
+  if (picked && !model.logins[picked.l].superuser) {
+    try { answer = await model.why(picked.l, lens, picked.s, picked.g); } catch (error) {
+      if (asked === asking) $('why').replaceChildren(h('div.detail', {}, h('p.note.warn', {}, error.message)));
+      return;
+    }
+    if (asked !== asking || shown !== model) return;
+  }
   if (picked?.s != null) {
-    const { l, s, g } = picked, login = model.logins[l], isSuper = model.isSuper[l], { places } = model.schemas[s];
-    const reasons = isSuper || lens === 'control' ? [] : model.why(l, s, g, lens), wanted = model.placesOf(s, lens);
-    const control = isSuper ? null : drawControl(l, s, places[g]?.future ? null : g), cells = model.reach[l].get(s);
-    const paths = lens === 'control' ? (({ owns, ownsSchema, creates, grants, hands }) => [...owns.map(({ route }) => route), ownsSchema, creates, ...grants.map(({ route }) => route), ...hands.filter(({ via, holder }) => !via && holder !== null).map(({ role, path, way, set }) => ({ path: [...(way ?? []), ...(way ? path.slice(1) : path), role], set }))])(model.control(l, s, g)).filter(Boolean).map(({ path }) => path) : reasons.map(({ route }) => route.path);
-    const setsSuper = !isSuper && model.all(l) && [...model.switchable(login).keys()].find(role => model.isAll(role));
+    const { l, s, g } = picked, login = model.names[l], isSuper = model.logins[l].superuser, { places } = model.schemas[s];
+    const { reasons = [], control, blocked, superuser } = answer ?? {}, wanted = model.placesOf(s, lens);
+    const controls = control && drawControl(s, places[g]?.future ? null : g, control);
+    const paths = lens !== 'control' ? reasons.map(({ path }) => path) : !control ? []
+      : [...control.owns, control.ownsSchema, control.creates, ...control.grants, ...control.hands.filter(({ via, createrole }) => !via && !createrole).map(({ role, path }) => ({ path: [...path, role] }))].filter(Boolean).map(({ path }) => path);
     const hidden = reasons.length > 0 && [...new Set(reasons.flatMap(({ places }) => places))].filter(g => places[g].rowSecurity);
     const uses = lens !== 'control' && [
-      h('div.routes', {}, reasons.map(({ mask, how, places: some, ...rest }) => reason(
-        [`Can ${and(verbs(mask))}`, how === 'columns' && ' some columns of', g == null && ` ${some.length === wanted.length ? lens === 'future' ? 'any new table' : 'everything' : lens === 'future' ? `new tables by ${and(some.map(g => places[g].owner))}` : and(some.map(g => tableName(s, g)))}`], because({ how, ...rest })))),
-      !reasons.length && !isSuper && !setsSuper && h('p.soft', {}, 'No access.'),
-      !isSuper && !model.own(login).get(s)?.usage && cells?.some(({ blocked }) => blocked) && h('p.note', {}, 'It holds privileges on tables here, but can’t use them without USAGE on the schema.'),
+      h('div.routes', {}, reasons.map(({ mask, places: some, ...why }) => reason(
+        [`Can ${and(verbs(mask))}`, why.kind === 'columns' && ' some columns of', g == null && ` ${some.length === wanted.length ? lens === 'future' ? 'any new table' : 'everything' : lens === 'future' ? `new tables by ${and(some.map(g => places[g].owner))}` : and(some.map(g => tableName(s, g)))}`], because(why)))),
+      !reasons.length && !isSuper && !superuser && h('p.soft', {}, 'No access.'),
+      blocked && h('p.note', {}, 'It holds privileges on tables here, but can’t use them without USAGE on the schema.'),
       hidden.length > 0 && h('p.note', {}, `Row security may hide some rows of ${and(hidden.map(g => tableName(s, g)))}.`),
       reasons.length > 0 && h('p.small.soft', {}, 'These are the shortest reasons. Taking one away may leave another.'),
     ];
     parts.push(h('div', {}, h('h2', {}, login), h('p.soft', {}, 'on ' + placeName(picked))),
       isSuper ? h('p.note.warn', {}, SUPER) : drawWeb(login, paths),
-      setsSuper && h('p.note.warn', {}, `After SET ROLE ${setsSuper} it is a superuser, and can do anything.`),
-      uses, control || (lens === 'control' && !isSuper && h('p.soft', {}, 'No control over it.')), lens === 'access' && g == null && !isSuper && drawFuture(l, s),
+      superuser && h('p.note.warn', {}, `After SET ROLE ${superuser} it is a superuser, and can do anything.`),
+      uses, controls || (lens === 'control' && !isSuper && h('p.soft', {}, 'No control over it.')), lens === 'access' && g == null && !isSuper && drawFuture(l, s),
       model.vague && h('p.note.small', {}, 'A review file doesn’t say which tables. A grant on one table looks the same as a grant on all of them.'),
       h('div.actions', {}, view.schema == null && model.placesOf(s, lens).length > 1 && h('button', { type: 'button', onclick: () => { view.schema = s; arrange(); } }, `Open ${model.schemas[s].name}`),
         h('button', { type: 'button', onclick: () => pick({ l }) }, `All access of ${login}`)));
   } else if (picked) {
-    const { l } = picked, login = model.logins[l], places = model.schemas.map((_, s) => s).filter(s => model.reach[l].has(s) && model.level(l, s, null, lens).most);
+    const { l } = picked, login = model.names[l], places = model.schemas.map((_, s) => s).filter(s => model.logins[l].reach[s] && model.level(l, s, null, lens).most);
     places.sort((a, b) => model.level(l, b, null, lens).most - model.level(l, a, null, lens).most || a - b);
-    const hands = [...model.handsOut(login)].map(([role, how]) => ({ role, ...how })), direct = hands.filter(({ via }) => !via);
-    const ownsDatabase = model.owner != null && !model.isSuper[l] && [login, ...model.switchable(login).keys()].some(role => model.inherited(role).has(model.owner));
+    const { hands = [], ownsDatabase, reasons = {} } = answer ?? {}, direct = hands.filter(({ via }) => !via);
     const say = { access: () => `Reaches ${plural(places.length, 'schema')} of ${model.schemas.length}, and can change rows in ${places.filter(s => model.level(l, s).most > 1).length}.`,
       control: () => places.length ? `Has some control over ${plural(places.length, 'schema')} of ${model.schemas.length}.` : 'Owns nothing here, and can’t hand out access.',
       future: () => places.length ? `Can use new tables in ${plural(places.length, 'schema')} of ${model.schemas.length}.` : 'Gets no access to new tables.' }[lens];
-    const why = s => lens === 'control' ? inWords(l, { s, g: null }) : [...new Set(model.why(l, s, null, lens).map(because))].join('; ');
-    parts.push(h('h2', {}, login), model.isSuper[l] ? h('p.note.warn', {}, SUPER) : [h('p', {}, say()), drawWeb(login, []),
+    const why = s => lens === 'control' ? inWords(l, { s, g: null }) : [...new Set((reasons[s] ?? []).map(because))].join('; ');
+    parts.push(h('h2', {}, login), model.logins[l].superuser ? h('p.note.warn', {}, SUPER) : [h('p', {}, say()), drawWeb(login, []),
       ownsDatabase && h('p.note', {}, 'It owns the database, so it can drop it and create schemas in it.'),
       direct.length > 0 && [h('h3', {}, `Can hand out ${plural(direct.length, 'role')}`), h('p', {}, few(direct.map(({ role }) => role)) + '.'),
         h('p.small.soft', {}, direct.every(({ others }) => others) ? 'Only to others.' : `It can give them to itself too, and then has their access${hands.length > direct.length ? ` and can hand out ${plural(hands.length - direct.length, 'more role')}` : ''}.`)],
       list(places, s => h('button', { type: 'button', onclick: () => pick({ l, s, g: null }) }, rights(l, { s, g: null }), h('span', {}, model.schemas[s].name, h('small', {}, why(s)))))]);
   } else if (view.schema != null) {
-    const s = view.schema, { name, owner, create, places } = model.schemas[s], count = level => model.logins.filter((_, l) => model.level(l, s, null, lens).most >= level).length;
+    const s = view.schema, { name, owner, create, places } = model.schemas[s], count = level => model.names.filter((_, l) => model.level(l, s, null, lens).most >= level).length;
     const words = { access: `have access. ${count(2)} can change rows and ${count(3)} can delete`, control: `have some control over it. ${count(3)} own the schema or a table in it`, future: 'get access to a new table' }[lens];
     parts.push(h('h2', {}, name), h('p', {}, `${count(1)} of ${model.logins.length} logins ${words}.`),
       lens === 'future' ? h('p.soft', {}, 'Default privileges belong to whoever creates a table, so each creator has a column. Only the owner of the schema, owners of its tables and roles with default privileges are listed.')
         : !model.vague && h('p.small.soft', {}, 'Tables with the same owner and grants share a column.'),
       owner != null && h('dl.facts', {}, h('dt', {}, 'Owner'), h('dd', {}, owner), h('dt', {}, 'Can create'), h('dd', {}, few(create.map(role => role ?? 'PUBLIC')) || 'nobody'),
-        model.placesOf(s, lens).map(([g, n]) => [h('dt', {}, places[g].future ? 'New tables' : n === 1 ? places[g].type.slice(0, -1) : `${n} ${places[g].type}`),
+        model.placesOf(s, lens).map(g => [h('dt', {}, places[g].future ? 'New tables' : places[g].count === 1 ? places[g].type.slice(0, -1) : `${places[g].count} ${places[g].type}`),
           h('dd', {}, places[g].future ? [places[g].owner, h('span.soft', {}, places[g].grants.some(({ role }) => role !== places[g].owner) ? ' gives ' + few(places[g].grants.filter(({ role }) => role !== places[g].owner).map(({ role, privileges }) => `${role ?? 'PUBLIC'} ${and(privileges.map(name => name.toLowerCase()))}`)) : ' gives nobody else access')] : [tableName(s, g), h('span.soft', {}, `, owned by ${places[g].owner}`)])])));
   } else {
     const at = { access: 2, control: 3, future: 1 }[lens], what = { access: 'can change rows in', control: 'owns something in', future: 'can use new tables in' }[lens];
-    const wide = [...model.logins.keys()].map(l => ({ l, n: model.all(l) ? model.schemas.length : [...model.reach[l].keys()].filter(s => model.level(l, s, null, lens).most >= at).length })).filter(({ n }) => n).sort((a, b) => b.n - a.n).slice(0, 8);
+    const wide = [...model.logins.keys()].map(l => ({ l, n: model.all(l) ? model.schemas.length : Object.keys(model.logins[l].reach).filter(s => model.level(l, s, null, lens).most >= at).length })).filter(({ n }) => n).sort((a, b) => b.n - a.n).slice(0, 8);
     const lost = lens === 'future' ? model.schemas.map((_, s) => ({ s, n: model.logins.filter((_, l) => !model.all(l) && misses(l, s, null)).length })).filter(({ n }) => n).sort((a, b) => b.n - a.n) : [];
     parts.push(lost.length > 0 && [h('h3', {}, 'New tables that some can’t use'), h('p.small.soft', {}, 'They have access to today’s tables here, but default privileges give them none on the next one.'),
       list(lost.slice(0, 8), ({ s, n }) => h('button', { type: 'button', onclick: () => { Object.assign(view, { schema: s, picked: null }); arrange(); } }, h('b', {}, n), h('span', {}, model.schemas[s].name, h('small', {}, `${plural(n, 'login')} would have to be given access`))))],
       h('h3', {}, { access: 'Who can change the most', control: 'Who owns the most', future: 'Who gets the most' }[lens]), list(wide, ({ l, n }) => h('button', { type: 'button', onclick: () => { move(view.rows.indexOf(l), -1); pick({ l }); reveal(); } },
-      h('b', {}, n), h('span', {}, model.logins[l], h('small', {}, model.isSuper[l] ? 'superuser' : `${what} ${n} of ${plural(model.schemas.length, 'schema')}`)))),
+      h('b', {}, n), h('span', {}, model.names[l], h('small', {}, model.logins[l].superuser ? 'superuser' : `${what} ${n} of ${plural(model.schemas.length, 'schema')}`)))),
       h('p.soft', {}, 'Click a square to see why. Click a login to list all its access, or a schema to open it.'),
       model.shutOut.length > 0 && h('p.small.soft', {}, `Not shown, because they may not connect to this database: ${few(model.shutOut)}.`));
   }
@@ -473,7 +561,7 @@ $('file').onchange = async event => {
   const [file] = event.target.files;
   if (!file) return;
   try {
-    sources.file = { title: file.name, model: fromReview(JSON.parse(await file.text())) };
+    sources.file = { title: file.name, model: new Shown(await call('POST', '_reviews', JSON.parse(await file.text()))) };
     view.source = 'file';
     drawSources();
     openSource('file');

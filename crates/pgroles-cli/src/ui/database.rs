@@ -4,7 +4,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use pgroles_inspect::access_map::{AccessMap, read_access_map};
+use pgroles_core::access_map::AccessMap;
+use pgroles_inspect::access_map::read_access_map;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection};
 

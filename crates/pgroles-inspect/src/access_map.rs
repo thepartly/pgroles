@@ -1,98 +1,32 @@
-//! Everything needed to work out who can reach which tables of a database.
-//!
-//! This only reads the catalogs. Whoever shows the map follows the memberships
-//! and combines them with the grants, which keeps the answer small and lets it
-//! explain itself. Tables of one schema with the same owner and grants are one
-//! [`TableGroup`], so the size depends on how many ways access is given rather
-//! than on how many tables there are.
+//! Reads an [`AccessMap`] from the catalogs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Serialize;
+use pgroles_core::access_map::{
+    AccessMap, MapGrant, MapMembership, MapRole, MapSchema, NewTables, TableGroup,
+};
 use sqlx::{Connection, PgConnection};
 
 /// Schemas that belong to PostgreSQL itself.
 const OWN_SCHEMAS: &str = "n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccessMap {
-    pub database: String,
-    pub owner: String,
-    /// The major version. PostgreSQL 16 changed who may hand out a role.
-    pub server_version: i32,
-    pub roles: Vec<MapRole>,
-    pub memberships: Vec<MapMembership>,
-    pub schemas: Vec<MapSchema>,
+#[derive(sqlx::FromRow)]
+struct RoleRow {
+    name: String,
+    login: bool,
+    superuser: bool,
+    inherit: bool,
+    createrole: bool,
+    connect: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
-pub struct MapRole {
-    pub name: String,
-    pub login: bool,
-    pub superuser: bool,
-    /// Whether it inherits by default. Before PostgreSQL 16 this decided it.
-    pub inherit: bool,
-    pub createrole: bool,
-    /// Whether it may connect to this database.
-    pub connect: bool,
-}
-
-/// A membership, with the options PostgreSQL applies to it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
-pub struct MapMembership {
-    pub member: String,
-    pub role: String,
-    pub inherit: bool,
-    pub set: bool,
-    pub admin: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct MapSchema {
-    pub name: String,
-    pub owner: String,
-    /// Who holds `USAGE`. `None` is `PUBLIC`.
-    pub usage: BTreeSet<Option<String>>,
-    /// Who holds `CREATE`. `None` is `PUBLIC`.
-    pub create: BTreeSet<Option<String>>,
-    pub groups: Vec<TableGroup>,
-    /// What a table gets when it is created now, by who creates it.
-    pub future: Vec<NewTables>,
-}
-
-/// Tables of one kind and schema with the same owner and grants.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TableGroup {
-    #[serde(rename = "type")]
-    pub kind: &'static str,
-    pub names: Vec<String>,
-    pub owner: String,
-    pub grants: Vec<MapGrant>,
-    /// Row security can hide rows from whoever may read the table.
-    pub row_security: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct NewTables {
-    pub creator: String,
-    pub grants: Vec<MapGrant>,
-}
-
-/// What one role holds. The owner's own privileges are listed too, because an
-/// owner can revoke them from itself.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub struct MapGrant {
-    /// `None` is `PUBLIC`.
-    pub role: Option<String>,
-    pub privileges: BTreeSet<String>,
-    /// The part of `privileges` held `WITH GRANT OPTION`.
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    pub grantable: BTreeSet<String>,
-    /// Whether this covers only some columns.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub columns: bool,
+#[derive(sqlx::FromRow)]
+struct MembershipRow {
+    member: String,
+    role: String,
+    inherit: bool,
+    set: bool,
+    admin: bool,
 }
 
 /// One entry of an ACL. `of` tells which object it belongs to.
@@ -151,14 +85,14 @@ pub async fn read_access_map(conn: &mut PgConnection) -> Result<AccessMap, sqlx:
 
 /// Read the map as the transaction that `conn` is in sees it.
 pub async fn read_access_map_on(conn: &mut PgConnection) -> Result<AccessMap, sqlx::Error> {
-    let (database, owner, version): (String, String, i32) = sqlx::query_as(
-        "SELECT datname::text, pg_get_userbyid(datdba)::text, \
+    let (owner, version): (String, i32) = sqlx::query_as(
+        "SELECT pg_get_userbyid(datdba)::text, \
          current_setting('server_version_num')::int \
          FROM pg_database WHERE datname = current_database()",
     )
     .fetch_one(&mut *conn)
     .await?;
-    let roles = sqlx::query_as(
+    let roles: Vec<RoleRow> = sqlx::query_as(
         "SELECT rolname::text AS name, rolcanlogin AS login, rolsuper AS superuser, \
          rolinherit AS inherit, \
          rolcreaterole AS createrole, \
@@ -170,12 +104,22 @@ pub async fn read_access_map_on(conn: &mut PgConnection) -> Result<AccessMap, sq
     let memberships = read_memberships(conn, version, &owner).await?;
     let schemas = read_schemas(conn).await?;
     Ok(AccessMap {
-        database,
-        owner,
+        owner: Some(owner),
         server_version: version / 10_000,
-        roles,
+        roles: roles
+            .into_iter()
+            .map(|row| MapRole {
+                name: row.name,
+                login: row.login,
+                superuser: row.superuser,
+                inherit: row.inherit,
+                createrole: row.createrole,
+                connect: row.connect,
+            })
+            .collect(),
         memberships,
         schemas,
+        vague: false,
     })
 }
 
@@ -191,7 +135,7 @@ async fn read_memberships(
     } else {
         "bool_or(m.rolinherit) AS inherit, true AS set"
     };
-    let mut memberships: Vec<MapMembership> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT m.rolname::text AS member, g.rolname::text AS role, {options}, \
          bool_or(a.admin_option) AS admin \
          FROM pg_auth_members a JOIN pg_roles g ON g.oid = a.roleid \
@@ -200,6 +144,16 @@ async fn read_memberships(
     )))
     .fetch_all(&mut *conn)
     .await?;
+    let mut memberships: Vec<MapMembership> = rows
+        .into_iter()
+        .map(|row| MapMembership {
+            member: row.member,
+            role: row.role,
+            inherit: row.inherit,
+            set: row.set,
+            admin: row.admin,
+        })
+        .collect();
     // The owner of the database is in this role without a catalog row.
     memberships.push(MapMembership {
         member: owner.to_string(),
@@ -279,7 +233,7 @@ async fn read_schemas(conn: &mut PgConnection) -> Result<Vec<MapSchema>, sqlx::E
                     TableGroup {
                         kind,
                         names,
-                        owner,
+                        owner: Some(owner),
                         grants,
                         row_security,
                     }
@@ -292,7 +246,7 @@ async fn read_schemas(conn: &mut PgConnection) -> Result<Vec<MapSchema>, sqlx::E
                 usage: holders("USAGE"),
                 create: holders("CREATE"),
                 name: schema.name,
-                owner: schema.owner,
+                owner: Some(schema.owner),
                 groups,
                 future: future.remove(&schema.oid).unwrap_or_default(),
             }

@@ -26,3 +26,4 @@ serde = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+rand = "0.10.4"

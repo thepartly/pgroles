@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use pgroles_inspect::access_map::{
+use pgroles_core::access_map::{
     AccessMap, MapGrant, MapMembership, MapRole, MapSchema, NewTables, TableGroup,
 };
 
@@ -99,7 +99,7 @@ fn tables(owner: &str, names: &[&str], grants: &[(&str, &[&str])]) -> TableGroup
     TableGroup {
         kind: "tables",
         names: names.iter().map(ToString::to_string).collect(),
-        owner: owner.to_string(),
+        owner: Some(owner.to_string()),
         grants: all,
         row_security: false,
     }
@@ -116,7 +116,7 @@ fn schema(name: &str, owner: &str, usage: &[&str], create: &[&str]) -> MapSchema
     let holders = |names: &[&str]| names.iter().copied().chain([owner]).map(grantee).collect();
     MapSchema {
         name: name.to_string(),
-        owner: owner.to_string(),
+        owner: Some(owner.to_string()),
         usage: holders(usage),
         create: holders(create),
         groups: Vec::new(),
@@ -262,12 +262,12 @@ fn small() -> AccessMap {
     ];
 
     AccessMap {
-        database: "orders".to_string(),
-        owner: "postgres".to_string(),
+        owner: Some("postgres".to_string()),
         server_version: 17,
         roles,
         memberships,
         schemas: vec![billing, orders, reference],
+        vague: false,
     }
 }
 
@@ -410,11 +410,11 @@ fn large() -> AccessMap {
     roles.sort_by(|a: &MapRole, b: &MapRole| a.name.cmp(&b.name));
     schemas.sort_by(|a: &MapSchema, b: &MapSchema| a.name.cmp(&b.name));
     AccessMap {
-        database: "warehouse".to_string(),
-        owner: "postgres".to_string(),
+        owner: Some("postgres".to_string()),
         server_version: 17,
         roles,
         memberships,
         schemas,
+        vague: false,
     }
 }
