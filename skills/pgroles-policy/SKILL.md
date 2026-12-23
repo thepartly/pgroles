@@ -276,7 +276,9 @@ database state.
 Before completing a change:
 
 1. run `pgroles validate`
-2. render bundles before reviewing their effective policy
+2. render bundles before reviewing their effective policy, and resolve every
+   scope warning; set `scope_enforcement: strict` in the bundle root when
+   fragments belong to teams that must not change each other's access
 3. inspect `pgroles graph` and the complete SQL diff
 4. confirm external roles and referenced undeclared schemas already exist
 5. verify executor authority for each SQL phase: `ADMIN` manages role

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::manifest::{
-    AuthProvider, DefaultPrivilege, ExpandedManifest, Grant, ManifestError, Membership,
+    AuthProvider, DefaultPrivilege, ExpandedManifest, Grant, ManifestError, Membership, ObjectType,
     PolicyManifest, Profile, RoleDefinition, RoleRetirement, SchemaBinding, SchemaBindingFacet,
     expand_manifest,
 };
@@ -39,6 +39,21 @@ pub enum CompositionError {
         "policy document \"{document}\" declares global default privileges for owner \"{owner}\" but does not own that role — global defaults affect every schema, so only the document with role \"{owner}\" in its scope may manage them"
     )]
     GlobalDefaultPrivilegeOutOfScope { document: String, owner: String },
+
+    #[error(
+        "schema \"{schema}\" declares no owner, so it would be transferred to the shared default_owner \"{owner}\", but no policy document manages that schema's owner — add the `owner` facet for \"{schema}\" to one document's scope, or set `owner` in the document that holds it"
+    )]
+    DefaultOwnerUnclaimed { schema: String, owner: String },
+
+    #[error("policy documents \"{first}\" and \"{second}\" both claim database \"{database}\"")]
+    DuplicateManagedDatabase {
+        database: String,
+        first: String,
+        second: String,
+    },
+
+    #[error("policy documents reach outside their declared scope:{}", format_violations(.0))]
+    ScopeViolations(Vec<ScopeViolation>),
 
     #[error("policy documents \"{first}\" and \"{second}\" both manage role \"{role}\"")]
     DuplicateManagedRole {
@@ -100,8 +115,77 @@ pub enum CompositionError {
     InvalidComposedManifest(ManifestError),
 }
 
+/// A declaration that reaches outside its document's scope.
+///
+/// These are the checks [`ScopeEnforcement`] governs. Declarations that were
+/// always bounded by scope (roles, schema facets, schema-object grants) are
+/// [`CompositionError`]s in either mode.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ScopeViolation {
+    #[error(
+        "policy documents \"{first}\" and \"{second}\" both claim role \"{role}\" — keep it in the scope of the document that manages it"
+    )]
+    SharedRoleClaim {
+        role: String,
+        first: String,
+        second: String,
+    },
+
+    #[error(
+        "policy document \"{document}\" declares members of role \"{role}\", which it does not own — move the membership to the document that owns \"{role}\", or add \"{role}\" to this document's `scope.roles` if none does"
+    )]
+    MembershipOutOfScope { document: String, role: String },
+
+    #[error(
+        "policy document \"{document}\" declares privileges on database \"{database}\" for \"{grantee}\", which it does not own — move the rule to the document that owns \"{grantee}\", or add \"{database}\" to this document's `scope.databases`"
+    )]
+    DatabaseGrantOutOfScope {
+        document: String,
+        database: String,
+        grantee: String,
+    },
+
+    #[error(
+        "policy document \"{document}\" declares privileges on database \"{database}\" for PUBLIC, which affects every role — add \"{database}\" to the `scope.databases` of the one document that manages it"
+    )]
+    PublicDatabaseGrantOutOfScope { document: String, database: String },
+
+    // The rule names no database, so claiming any one is what authorizes it.
+    #[error(
+        "policy document \"{document}\" declares privileges on {object_type} \"{name}\" for \"{grantee}\", which it does not own — move the rule to the document that owns \"{grantee}\", or add the database to the `scope.databases` of the one document that manages it"
+    )]
+    ForeignGrantOutOfScope {
+        document: String,
+        object_type: ObjectType,
+        name: String,
+        grantee: String,
+    },
+}
+
+fn format_violations(violations: &[ScopeViolation]) -> String {
+    violations
+        .iter()
+        .map(|violation| format!("\n  - {violation}"))
+        .collect()
+}
+
+/// What composition does with a [`ScopeViolation`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeEnforcement {
+    /// Compose anyway and report each one in
+    /// [`ComposedPolicy::scope_violations`].
+    #[default]
+    Warn,
+    /// Fail composition.
+    Strict,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PolicyBundle {
+    #[serde(default)]
+    pub scope_enforcement: ScopeEnforcement,
+
     #[serde(default)]
     pub shared: SharedPolicy,
 
@@ -190,6 +274,12 @@ pub struct FragmentScope {
 
     #[serde(default)]
     pub schemas: Vec<ScopedSchema>,
+
+    /// Databases whose `PUBLIC` privileges, and privileges for roles other
+    /// documents own, this document manages. Foreign servers and wrappers
+    /// count as part of the database.
+    #[serde(default)]
+    pub databases: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +298,8 @@ pub struct ComposedPolicy {
     pub ownership: OwnershipIndex,
     pub managed_scope: ManagedScope,
     pub managed_change_surface: ManagedChangeSurface,
+    /// Always empty under [`ScopeEnforcement::Strict`].
+    pub scope_violations: Vec<ScopeViolation>,
 }
 
 impl ComposedPolicy {
@@ -236,6 +328,8 @@ pub fn compose_bundle(
     }
 
     let mut ownership = OwnershipIndex::default();
+    let mut claims = ScopeClaims::default();
+    let mut scope_violations = Vec::new();
     let mut merged_schemas: BTreeMap<String, SchemaBinding> = BTreeMap::new();
     let mut manifest = PolicyManifest {
         role_pattern: bundle.shared.role_pattern.clone(),
@@ -252,6 +346,7 @@ pub fn compose_bundle(
 
     for document in documents {
         validate_document_scope(bundle, document)?;
+        claims.claim_databases(document)?;
 
         let document_manifest = document_manifest(bundle, &document.fragment);
         let expanded = crate::manifest::expand_manifest_unchecked_grantees(&document_manifest)
@@ -267,7 +362,29 @@ pub fn compose_bundle(
                 })?;
 
         register_document_ownership(&mut ownership, document, &expanded, &desired)?;
+        claims.check_document(document, &expanded, &mut scope_violations);
         merge_document_manifest(&mut manifest, &mut merged_schemas, &document.fragment);
+    }
+
+    if bundle.scope_enforcement == ScopeEnforcement::Strict && !scope_violations.is_empty() {
+        return Err(CompositionError::ScopeViolations(scope_violations));
+    }
+
+    // Checked once merged: a document that only binds profiles to a schema
+    // need not know whether another one sets or claims its owner.
+    if let Some(owner) = &bundle.shared.default_owner {
+        for schema in merged_schemas.values() {
+            let claimed = ownership.schema_facets.contains_key(&SchemaFacetKey {
+                schema: schema.name.clone(),
+                facet: SchemaBindingFacet::Owner,
+            });
+            if schema.owner.is_none() && !claimed {
+                return Err(CompositionError::DefaultOwnerUnclaimed {
+                    schema: schema.name.clone(),
+                    owner: owner.clone(),
+                });
+            }
+        }
     }
 
     manifest.schemas = merged_schemas.into_values().collect();
@@ -285,7 +402,139 @@ pub fn compose_bundle(
         ownership,
         managed_scope,
         managed_change_surface,
+        scope_violations,
     })
+}
+
+/// Roles and databases each document claims, by document label.
+///
+/// Separate from [`OwnershipIndex`], which decides what is inspected and
+/// changed: listing a role in `scope.roles` reserves it without managing it.
+#[derive(Default)]
+struct ScopeClaims {
+    roles: BTreeMap<String, String>,
+    databases: BTreeMap<String, String>,
+}
+
+impl ScopeClaims {
+    fn claim_databases(&mut self, document: &PolicyDocument) -> Result<(), CompositionError> {
+        let databases: BTreeSet<&String> = document.fragment.scope.databases.iter().collect();
+        for database in databases {
+            if let Some(first) = self
+                .databases
+                .insert(database.clone(), document.label().to_string())
+            {
+                return Err(CompositionError::DuplicateManagedDatabase {
+                    database: database.clone(),
+                    first,
+                    second: document.label().to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Authority follows the granted thing, not the grantee: a document may
+    /// give access to what it owns to any role, and may not assert anything,
+    /// present or absent, about what it does not own.
+    fn check_document(
+        &mut self,
+        document: &PolicyDocument,
+        expanded: &ExpandedManifest,
+        violations: &mut Vec<ScopeViolation>,
+    ) {
+        let label = document.label();
+        let fragment = &document.fragment;
+
+        // Roles generated from the document's schema bindings are its own.
+        let owned_roles: BTreeSet<&str> = fragment
+            .scope
+            .roles
+            .iter()
+            .map(String::as_str)
+            .chain(expanded.roles.iter().map(|role| role.name.as_str()))
+            .collect();
+
+        for role in &owned_roles {
+            match self.roles.get(*role) {
+                Some(first) => violations.push(ScopeViolation::SharedRoleClaim {
+                    role: role.to_string(),
+                    first: first.clone(),
+                    second: label.to_string(),
+                }),
+                None => {
+                    self.roles.insert(role.to_string(), label.to_string());
+                }
+            }
+        }
+
+        let membership_roles: BTreeSet<&str> = fragment
+            .memberships
+            .iter()
+            .map(|membership| membership.role.as_str())
+            .collect();
+        for role in membership_roles {
+            if !owned_roles.contains(role) {
+                violations.push(ScopeViolation::MembershipOutOfScope {
+                    document: label.to_string(),
+                    role: role.to_string(),
+                });
+            }
+        }
+
+        let database_grants: BTreeSet<(&str, &str)> = fragment
+            .grants
+            .iter()
+            .filter(|grant| grant.object.object_type == ObjectType::Database)
+            .filter_map(|grant| Some((grant.object.name.as_deref()?, grant.role.as_str())))
+            .collect();
+        for (database, grantee) in database_grants {
+            if fragment.scope.databases.iter().any(|name| name == database) {
+                continue;
+            }
+            if grantee == "PUBLIC" {
+                violations.push(ScopeViolation::PublicDatabaseGrantOutOfScope {
+                    document: label.to_string(),
+                    database: database.to_string(),
+                });
+            } else if !owned_roles.contains(grantee) {
+                violations.push(ScopeViolation::DatabaseGrantOutOfScope {
+                    document: label.to_string(),
+                    database: database.to_string(),
+                    grantee: grantee.to_string(),
+                });
+            }
+        }
+
+        // Foreign servers and wrappers belong to the database, not a schema.
+        if !fragment.scope.databases.is_empty() {
+            return;
+        }
+        let foreign_grants: BTreeSet<(ObjectType, &str, &str)> = fragment
+            .grants
+            .iter()
+            .filter(|grant| {
+                matches!(
+                    grant.object.object_type,
+                    ObjectType::ForeignServer | ObjectType::ForeignDataWrapper
+                )
+            })
+            .filter_map(|grant| {
+                let name = grant.object.name.as_deref()?;
+                Some((grant.object.object_type, name, grant.role.as_str()))
+            })
+            .collect();
+        for (object_type, name, grantee) in foreign_grants {
+            if !owned_roles.contains(grantee) {
+                violations.push(ScopeViolation::ForeignGrantOutOfScope {
+                    document: label.to_string(),
+                    object_type,
+                    name: name.to_string(),
+                    grantee: grantee.to_string(),
+                });
+            }
+        }
+    }
 }
 
 fn document_manifest(bundle: &PolicyBundle, fragment: &PolicyFragment) -> PolicyManifest {
@@ -349,8 +598,7 @@ fn validate_document_scope(
             });
         }
 
-        let manages_owner = schema.owner.is_some() || bundle.shared.default_owner.is_some();
-        if manages_owner
+        if schema.owner.is_some()
             && !has_schema_facet(&schema_scope, &schema.name, SchemaBindingFacet::Owner)
         {
             return Err(CompositionError::SchemaOwnerOutOfScope {
@@ -434,7 +682,7 @@ fn has_schema_facet(
 fn schema_name_for_grant(grant: &Grant) -> Option<&str> {
     match grant.object.object_type {
         object_type if object_type.is_database_wide() => None,
-        crate::manifest::ObjectType::Schema => grant.object.name.as_deref(),
+        ObjectType::Schema => grant.object.name.as_deref(),
         _ => grant.object.schema.as_deref(),
     }
 }
@@ -682,7 +930,7 @@ fn merge_document_manifest(
 mod tests {
     use super::*;
     use crate::diff::Change;
-    use crate::manifest::{ObjectType, Privilege};
+    use crate::manifest::Privilege;
     use crate::ownership::{
         ManagedChangeError, ManagedChangeSurface, ManagedSchemaScope, OwnershipIndex,
         validate_changes_against_managed_surface,
@@ -798,6 +1046,7 @@ schemas:
     #[test]
     fn compose_bundle_rejects_role_outside_scope() {
         let bundle = PolicyBundle {
+            scope_enforcement: ScopeEnforcement::default(),
             shared: SharedPolicy::default(),
             sources: vec![BundleSource {
                 file: "app.yaml".to_string(),
@@ -825,6 +1074,7 @@ roles:
     #[test]
     fn compose_bundle_rejects_duplicate_generated_roles() {
         let bundle = PolicyBundle {
+            scope_enforcement: ScopeEnforcement::default(),
             shared: SharedPolicy {
                 profiles: BTreeMap::from([(
                     "viewer".to_string(),
@@ -891,6 +1141,7 @@ roles:
     #[test]
     fn compose_bundle_rejects_duplicate_grants() {
         let bundle = PolicyBundle {
+            scope_enforcement: ScopeEnforcement::default(),
             shared: SharedPolicy::default(),
             sources: vec![
                 BundleSource {
@@ -951,7 +1202,7 @@ grants:
             scope: crate::model::DefaultPrivilegeScope::Schema {
                 schema: "inventory".to_string(),
             },
-            on_type: crate::manifest::ObjectType::Table,
+            on_type: ObjectType::Table,
             grantee: "app".into(),
         };
 
@@ -969,6 +1220,7 @@ grants:
     #[test]
     fn compose_bundle_rejects_split_exclusive_membership() {
         let bundle = PolicyBundle {
+            scope_enforcement: ScopeEnforcement::default(),
             shared: SharedPolicy::default(),
             sources: vec![
                 BundleSource {
@@ -1021,6 +1273,7 @@ memberships:
     #[test]
     fn compose_bundle_accepts_non_exclusive_membership_split() {
         let bundle = PolicyBundle {
+            scope_enforcement: ScopeEnforcement::default(),
             shared: SharedPolicy::default(),
             sources: vec![
                 BundleSource {
@@ -1067,6 +1320,7 @@ memberships:
     #[test]
     fn compose_bundle_rejects_duplicate_membership_selectors() {
         let bundle = PolicyBundle {
+            scope_enforcement: ScopeEnforcement::default(),
             shared: SharedPolicy::default(),
             sources: vec![
                 BundleSource {
@@ -1171,6 +1425,7 @@ memberships:
 
     fn single_source_bundle(file: &str) -> PolicyBundle {
         PolicyBundle {
+            scope_enforcement: ScopeEnforcement::default(),
             shared: SharedPolicy::default(),
             sources: vec![BundleSource {
                 file: file.to_string(),
@@ -1235,6 +1490,7 @@ default_privileges:
     #[test]
     fn fragments_may_grant_to_roles_declared_in_another_fragment() {
         let bundle = PolicyBundle {
+            scope_enforcement: ScopeEnforcement::default(),
             shared: SharedPolicy::default(),
             sources: vec![
                 BundleSource {
@@ -1304,6 +1560,7 @@ grants:
     #[test]
     fn two_fragments_may_not_split_one_assertion_into_present_and_absent() {
         let bundle = PolicyBundle {
+            scope_enforcement: ScopeEnforcement::default(),
             shared: SharedPolicy::default(),
             sources: vec![
                 BundleSource {
@@ -1427,5 +1684,316 @@ grants:
             });
         validate_changes_against_managed_surface(&[change_for("stranger")], &surface)
             .expect("explicit claim is in scope");
+    }
+
+    // -----------------------------------------------------------------------
+    // Scope enforcement
+    // -----------------------------------------------------------------------
+
+    const PLATFORM: &str = r#"
+policy: { name: platform }
+scope: { roles: [platform_admin] }
+roles: [{ name: platform_admin, createrole: true }]
+"#;
+
+    /// Compose `platform` with one team fragment, in both modes. Returns the
+    /// violations `warn` reports, having checked that `strict` fails with
+    /// exactly those.
+    fn team_violations(team: &str) -> Vec<ScopeViolation> {
+        let documents = [
+            document("platform.yaml", PLATFORM),
+            document("team.yaml", &format!("policy: {{ name: team }}\n{team}")),
+        ];
+        let mut bundle = single_source_bundle("platform.yaml");
+        assert_eq!(bundle.scope_enforcement, ScopeEnforcement::Warn);
+        let violations = compose_bundle(&bundle, &documents)
+            .expect("warn mode composes")
+            .scope_violations;
+
+        bundle.scope_enforcement = ScopeEnforcement::Strict;
+        match compose_bundle(&bundle, &documents) {
+            Ok(composed) => {
+                assert!(violations.is_empty(), "strict accepted {violations:?}");
+                assert!(composed.scope_violations.is_empty());
+            }
+            Err(CompositionError::ScopeViolations(strict)) => assert_eq!(strict, violations),
+            Err(error) => panic!("unexpected error: {error}"),
+        }
+        violations
+    }
+
+    #[test]
+    fn memberships_need_the_granted_role() {
+        let outside = |role: &str| ScopeViolation::MembershipOutOfScope {
+            document: "team".to_string(),
+            role: role.to_string(),
+        };
+        assert_eq!(
+            team_violations(
+                r#"
+scope: { roles: [team_app] }
+roles: [{ name: team_app, login: true }]
+memberships:
+  - role: platform_admin
+    members: [{ name: team_app, admin: true }]
+  - role: pg_read_all_data
+    exclusive: true
+    members: [{ name: team_app }]
+"#
+            ),
+            [outside("pg_read_all_data"), outside("platform_admin")]
+        );
+
+        // A document decides who joins its own roles, including predefined
+        // roles it claims, whoever owns the member.
+        assert_eq!(
+            team_violations(
+                r#"
+scope: { roles: [team_app, pg_monitor] }
+roles: [{ name: team_app }]
+memberships:
+  - role: team_app
+    members: [{ name: platform_admin }]
+  - role: pg_monitor
+    members: [{ name: team_app }]
+"#
+            ),
+            []
+        );
+    }
+
+    #[test]
+    fn database_grants_need_the_grantee_or_the_database() {
+        for ensure in ["present", "absent"] {
+            let grants = format!(
+                r#"
+roles: [{{ name: team_app }}]
+grants:
+  - role: team_app
+    ensure: {ensure}
+    privileges: [CONNECT]
+    object: {{ type: database, name: appdb }}
+  - role: platform_admin
+    ensure: {ensure}
+    privileges: [CONNECT]
+    object: {{ type: database, name: appdb }}
+  - role: PUBLIC
+    ensure: {ensure}
+    privileges: [CONNECT]
+    object: {{ type: database, name: appdb }}
+"#
+            );
+            assert_eq!(
+                team_violations(&format!("scope: {{ roles: [team_app] }}{grants}")),
+                [
+                    ScopeViolation::PublicDatabaseGrantOutOfScope {
+                        document: "team".to_string(),
+                        database: "appdb".to_string(),
+                    },
+                    ScopeViolation::DatabaseGrantOutOfScope {
+                        document: "team".to_string(),
+                        database: "appdb".to_string(),
+                        grantee: "platform_admin".to_string(),
+                    },
+                ]
+            );
+            assert_eq!(
+                team_violations(&format!(
+                    "scope: {{ roles: [team_app], databases: [appdb] }}{grants}"
+                )),
+                []
+            );
+            // Claiming one database gives nothing on another.
+            assert_eq!(
+                team_violations(&format!(
+                    "scope: {{ roles: [team_app], databases: [other] }}{grants}"
+                ))
+                .len(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_server_grants_need_the_grantee_or_a_database() {
+        for (object_type, name) in [
+            (ObjectType::ForeignServer, "foreign_server"),
+            (ObjectType::ForeignDataWrapper, "foreign_data_wrapper"),
+        ] {
+            let grant = |role: &str| {
+                format!(
+                    "  - {{ role: {role}, privileges: [USAGE], object: {{ type: {name}, name: remote }} }}\n"
+                )
+            };
+            let rules = format!(
+                "roles: [{{ name: team_app }}]\ngrants:\n{}{}{}",
+                grant("team_app"),
+                grant("platform_admin"),
+                grant("PUBLIC")
+            );
+            let outside = |grantee: &str| ScopeViolation::ForeignGrantOutOfScope {
+                document: "team".to_string(),
+                object_type,
+                name: "remote".to_string(),
+                grantee: grantee.to_string(),
+            };
+            assert_eq!(
+                team_violations(&format!("scope: {{ roles: [team_app] }}\n{rules}")),
+                [outside("PUBLIC"), outside("platform_admin")]
+            );
+            assert_eq!(
+                team_violations(&format!(
+                    "scope: {{ roles: [team_app], databases: [appdb] }}\n{rules}"
+                )),
+                []
+            );
+        }
+    }
+
+    #[test]
+    fn listing_another_documents_role_is_a_violation() {
+        // Without the claim check, listing the role would authorize both
+        // rules below.
+        assert_eq!(
+            team_violations(
+                r#"
+scope: { roles: [team_app, platform_admin] }
+roles: [{ name: team_app }]
+memberships:
+  - role: platform_admin
+    members: [{ name: team_app }]
+default_privileges:
+  - owner: platform_admin
+    scope: { type: global }
+    grant: [{ role: team_app, privileges: [SELECT], on_type: table }]
+"#
+            ),
+            [ScopeViolation::SharedRoleClaim {
+                role: "platform_admin".to_string(),
+                first: "platform".to_string(),
+                second: "team".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn roles_listed_but_not_defined_are_reserved_not_managed() {
+        let composed = compose_bundle(
+            &single_source_bundle("a.yaml"),
+            &[document("a.yaml", "scope: { roles: [reserved] }")],
+        )
+        .unwrap();
+        assert!(!composed.managed_scope.roles.contains("reserved"));
+        assert!(!composed.managed_change_surface.roles.contains("reserved"));
+    }
+
+    #[test]
+    fn generated_roles_belong_to_the_document_that_binds_them() {
+        let mut bundle = bundle_with_editor_profile();
+        bundle.scope_enforcement = ScopeEnforcement::Strict;
+        let app = document(
+            "app.yaml",
+            r#"
+scope: { schemas: [{ name: inventory, facets: [bindings] }] }
+schemas: [{ name: inventory, profiles: [editor] }]
+memberships:
+  - role: inventory-editor
+    members: [{ name: someone }]
+grants:
+  - role: inventory-editor
+    privileges: [CONNECT]
+    object: { type: database, name: appdb }
+"#,
+        );
+        compose_bundle(&bundle, std::slice::from_ref(&app)).expect("the document owns the role");
+
+        let squatter = document("squatter.yaml", "scope: { roles: [inventory-editor] }");
+        for documents in [[app.clone(), squatter.clone()], [squatter, app]] {
+            assert!(matches!(
+                compose_bundle(&bundle, &documents),
+                Err(CompositionError::ScopeViolations(violations))
+                    if matches!(&violations[..], [ScopeViolation::SharedRoleClaim { role, .. }] if role == "inventory-editor")
+            ));
+        }
+    }
+
+    #[test]
+    fn a_database_has_one_claimant_in_either_mode() {
+        let claims = |source| document(source, "scope: { databases: [appdb] }");
+        let error = compose_bundle(
+            &single_source_bundle("a.yaml"),
+            &[claims("a.yaml"), claims("b.yaml")],
+        )
+        .expect_err("two claims collide");
+        assert!(matches!(
+            error,
+            CompositionError::DuplicateManagedDatabase { database, first, second }
+                if database == "appdb" && first == "a.yaml" && second == "b.yaml"
+        ));
+    }
+
+    #[test]
+    fn default_owner_needs_one_document_to_hold_the_owner_facet() {
+        let mut bundle = bundle_with_editor_profile();
+        bundle.shared.default_owner = Some("app_owner".to_string());
+        let app = document(
+            "app.yaml",
+            r#"
+scope: { schemas: [{ name: inventory, facets: [bindings] }] }
+schemas: [{ name: inventory, profiles: [editor] }]
+"#,
+        );
+        let owner = document(
+            "platform.yaml",
+            r#"
+scope: { schemas: [{ name: inventory, facets: [owner] }] }
+schemas: [{ name: inventory }]
+"#,
+        );
+
+        let composed = compose_bundle(&bundle, &[app.clone(), owner])
+            .expect("the owner facet is held by another document");
+        assert_eq!(
+            composed.expanded.schemas[0].owner.as_deref(),
+            Some("app_owner")
+        );
+        assert!(matches!(
+            compose_bundle(&bundle, &[app]),
+            Err(CompositionError::DefaultOwnerUnclaimed { schema, owner })
+                if schema == "inventory" && owner == "app_owner"
+        ));
+    }
+
+    #[test]
+    fn a_grant_without_a_schema_does_not_escape_scope() {
+        for (privilege, object) in [
+            ("SELECT", "{ type: table, name: customers }"),
+            ("SELECT", "{ type: table, name: '*' }"),
+            ("EXECUTE", "{ type: function, name: 'f()' }"),
+            ("CREATE", "{ type: schema }"),
+        ] {
+            let fragment = document(
+                "billing.yaml",
+                &format!(
+                    r#"
+scope: {{ roles: [billing_api], schemas: [{{ name: billing, facets: [bindings] }}] }}
+roles: [{{ name: billing_api }}]
+grants: [{{ role: billing_api, privileges: [{privilege}], object: {object} }}]
+"#
+                ),
+            );
+            let error = compose_bundle(&single_source_bundle("billing.yaml"), &[fragment])
+                .expect_err("the grant names no schema");
+            assert!(
+                matches!(
+                    error,
+                    CompositionError::InvalidDocument {
+                        error: ManifestError::IncompleteGrantTarget { .. },
+                        ..
+                    }
+                ),
+                "unexpected error: {error}"
+            );
+        }
     }
 }
