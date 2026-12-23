@@ -180,7 +180,7 @@ footer{max-width:1360px;margin:auto;padding:0 clamp(14px,2.5vw,32px) 28px;color:
       <div class="field"><label for="lens">Show who can</label><select id="lens"></select></div>
       <div class="field"><label for="only">Narrow to those who</label><select id="only"></select></div>
       <div class="field"><label for="find-role">Find a login</label><input id="find-role" type="search" spellcheck="false" autocomplete="off"></div>
-      <div class="field"><label for="find-place">Find a schema or table</label><input id="find-place" type="search" spellcheck="false" autocomplete="off"></div>
+      <div class="field"><label for="find-place">Find a schema or object</label><input id="find-place" type="search" spellcheck="false" autocomplete="off"></div>
       <div class="field"><label for="order">Order</label><select id="order"><option value="alike">Similar access together</option><option value="name">By name</option></select></div>
       <div class="actions"><button type="button" id="open-file">Open a review file…</button><input type="file" id="file" accept=".json" hidden></div>
     </div>
@@ -618,7 +618,8 @@ const drawPolicyList = () => {
 };
 const showPolicy = name => { chosenPolicy = name; store.set('policy', name); drawn = ''; draw(); };
 
-const KINDS = { table: 'table', view: 'view', materialized_view: 'materialized view', sequence: 'sequence', function: 'function', procedure: 'procedure', routine: 'routine', type: 'type', schema: 'schema', database: 'database' };
+const KINDS = { table: 'table', view: 'view', materialized_view: 'materialized view', sequence: 'sequence', function: 'function', procedure: 'procedure', routine: 'routine', type: 'type', schema: 'schema', database: 'database', foreign_table: 'foreign table', foreign_server: 'foreign server', foreign_data_wrapper: 'foreign-data wrapper' };
+const OUTSIDE = new Set(['foreign_server', 'foreign_data_wrapper']);
 const lower = privileges => and(privileges.map(name => name.toLowerCase()));
 /** Squares for what a policy gives on the tables of a schema. */
 const declaredRights = grants => h('span.rights', { 'aria-hidden': true }, USES.map(([letter, , bit]) => {
@@ -671,6 +672,7 @@ const drawDeclared = policy => {
     ...defaults.flatMap(({ owner, schema, grant }) => grant.filter(rule => !isGiven(rule)).map(({ role, privileges, on_type }) => `${role} never gets ${lower(privileges)} on a ${KINDS[on_type] ?? on_type} that ${owner} creates${schema ? ` in ${schema}` : ''}`)),
     ...retirements.map(({ role, reassign_owned_to }) => `${role} is removed${reassign_owned_to ? `, and what it owns goes to ${reassign_owned_to}` : ''}`)];
   const everywhere = [...grants.filter(rule => isGiven(rule) && rule.object.type === 'database').map(({ role, privileges, object }) => `${role} can ${lower(privileges)} on database ${object.name}`),
+    ...grants.filter(rule => isGiven(rule) && OUTSIDE.has(rule.object.type)).map(({ role, privileges, object }) => `${role} has ${lower(privileges)} on ${onWhat(object)}`),
     ...defaults.filter(({ schema }) => !schema).flatMap(({ owner, grant }) => grant.filter(isGiven).map(({ role, privileges, on_type }) => `${role} gets ${lower(privileges)} on every ${KINDS[on_type] ?? on_type} that ${owner} creates, in any schema`))];
   const lines = (title, key, texts) => texts.length > 0 && h('section', {}, h('h3', {}, title), some(key, texts, text => h('p', {}, text)));
   return h('div.declares', {},

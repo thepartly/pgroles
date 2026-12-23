@@ -49,30 +49,46 @@ role that may connect can do this. The database doesn't have to be managed by
 pgroles.
 
 The map has a row for each login and a column for each schema, with similar
-access side by side. Choose what it shows:
+access side by side. Foreign servers and wrappers are in no schema, so they share
+a column of their own. Choose what it shows:
 
 | Show who can | What it covers |
 |---|---|
 | use the tables | Reading, changing and deleting rows, now or after `SET ROLE`. |
-| own or hand out | Owning the schema or its tables, creating tables, and giving access to others through `ADMIN` or a grant option. |
+| own or hand out | Owning the schema or what is in it, creating tables and functions, and giving access to others through `ADMIN` or a grant option. |
 | use the next table | What a table gets when it is created now, from default privileges. |
+| call functions, use foreign servers | `EXECUTE` on functions, procedures and trigger functions, and `USAGE` on foreign servers and foreign-data wrappers. |
 
 Click a square to see the memberships and grants behind it, a login to list all
-its access, or a schema to split it into tables. Tables with the same owner and
-grants share a column. Arrow keys, Enter and Escape work too.
+its access, or a schema to split it into what it holds. Tables or functions with the same
+owner and grants share a column. Arrow keys, Enter and Escape work too.
 
 An orange corner points out what the squares alone would hide:
 
-- Under **use the tables**, the login could give itself more, because it owns the
-  table or has `ADMIN` on a role with more access.
+- Under **use the tables** and **call functions, use foreign servers**, the login
+  could give itself more, because it owns the object or has `ADMIN` on a role
+  with more access.
 - Under **use the next table**, the login can use a table that is there today but
   gets nothing on the next one. Default privileges belong to the role that
   creates the table, so look at which role that is.
 
+### Functions and triggers
+
+PostgreSQL lets everyone call a new function, so most squares under **call
+functions, use foreign servers** are pale. Look for the dark ones: there the login
+can call a `SECURITY DEFINER` function, which runs with the rights of its owner.
+The page also lists the ones that `PUBLIC` may call.
+
+`EXECUTE` on a trigger function only allows adding triggers that run it, together
+with `TRIGGER` on a table. A trigger that is there runs for whoever changes the
+table, with or without `EXECUTE`. See
+[Grants](/docs/grants).
+
 {% callout title="What the map leaves out" %}
-It covers tables, views, materialized views and foreign tables. It doesn't cover
-sequences, functions, other databases, or what a function or view does with its
-owner's rights. Logins that may not connect to the database are named but not
+It covers tables, views, materialized views, foreign tables, functions, foreign
+servers and foreign-data wrappers. It doesn't cover sequences, other databases,
+user mappings, default privileges on functions, which triggers a table has, or
+what a function or view does with its owner's rights. Logins that may not connect to the database are named but not
 drawn. Row security can hide rows from someone who may read a table, and the
 page says where it is on.
 {% /callout %}

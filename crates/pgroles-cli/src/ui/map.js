@@ -3,27 +3,36 @@
 // pgroles works out who can do what, and why. This only adds up its answers for
 // a square, and draws them.
 
-const BITS = { SELECT: 1, INSERT: 2, UPDATE: 4, DELETE: 8, TRUNCATE: 16, REFERENCES: 32, TRIGGER: 64, MAINTAIN: 128 };
+const BITS = { SELECT: 1, INSERT: 2, UPDATE: 4, DELETE: 8, TRUNCATE: 16, REFERENCES: 32, TRIGGER: 64, MAINTAIN: 128, EXECUTE: 256, AS_OWNER: 512, IN_TRIGGERS: 1024, USAGE: 2048 };
 /** What control over a place consists of. */
 const CREATES = 1, HANDS_OUT = 2, OWNS = 4;
 
 const USES = [['R', 'read', 1], ['I', 'insert', 2], ['U', 'update', 4], ['D', 'delete', 8]];
-const MORE_USES = [['truncate', 16], ['reference', 32], ['add triggers', 64], ['maintain', 128]];
+const MORE_USES = [['truncate', 16], ['reference', 32], ['add triggers', 64], ['maintain', 128], ['call', 256], ['add triggers that run', 1024], ['use', 2048]];
+const CALLS = [['E', 'call', 256], ['O', 'call with its owner’s rights', 512], ['T', 'add triggers that run it', 1024], ['F', 'use a foreign server', 2048]];
+/** What the places of a schema are called, one and many. */
+const THINGS = { tables: 'table', views: 'view', materialized_views: 'materialized view', foreign_tables: 'foreign table', functions: 'function', procedures: 'procedure', trigger_functions: 'trigger function', foreign_servers: 'foreign server', foreign_data_wrappers: 'foreign-data wrapper', new_tables: 'new table' };
+/** Which of them a lens is about. Control is about all but the next table. */
+const ON_TABLES = new Set(['tables', 'views', 'materialized_views', 'foreign_tables']);
+const isShownBy = ({ type, future }, lens) => future ? lens === 'future' : lens === 'control' || (lens !== 'future' && ON_TABLES.has(type) === (lens === 'access'));
 /** What the map can be about: its title, letters and colours, and what each colour means. */
 const SHOWS = {
   access: { title: 'use the tables', letters: USES, ink: 'l', levels: ['read', 'insert or update', 'delete, on at least one table'], corner: 'could give itself more, as the owner or through ADMIN' },
-  control: { title: 'own or hand out', letters: [['O', 'own', OWNS], ['H', 'hand out access', HANDS_OUT], ['C', 'create tables', CREATES]], ink: 'c', levels: ['create tables', 'hand out access, through ADMIN or a grant option', 'own the schema or a table in it'] },
+  control: { title: 'own or hand out', letters: [['O', 'own', OWNS], ['H', 'hand out access', HANDS_OUT], ['C', 'create tables', CREATES]], ink: 'c', levels: ['create tables', 'hand out access, through ADMIN or a grant option', 'own the schema or something in it'] },
   future: { title: 'use the next table', letters: USES, ink: 'l', levels: ['read', 'insert or update', 'delete'], corner: 'has access today, but gets none on new tables' },
+  functions: { title: 'call functions, use foreign servers', letters: CALLS, ink: 'l', levels: ['call functions, or add triggers that run them', 'use a foreign server', 'call a function with its owner’s rights'], corner: 'could give itself more, as the owner or through ADMIN' },
 };
+const MAY_GAIN = new Set(['access', 'functions']);
 /** How far access goes, from 0 for none to 3, for the colour of a square. */
-const depthOf = (mask, lens) => lens === 'control' ? mask & OWNS ? 3 : mask & HANDS_OUT ? 2 : mask & CREATES ? 1 : 0 : mask & 24 ? 3 : mask & 6 ? 2 : mask & 1 ? 1 : 0;
+const depthOf = (mask, lens) => lens === 'control' ? mask & OWNS ? 3 : mask & HANDS_OUT ? 2 : mask & CREATES ? 1 : 0 : lens === 'functions' ? mask & 512 ? 3 : mask & 2048 ? 2 : mask & 1280 ? 1 : 0 : mask & 24 ? 3 : mask & 6 ? 2 : mask & 1 ? 1 : 0;
 
 /** One answer of pgroles. Logins, schemas and the places in a schema go by their number. */
 class Shown {
   constructor(data) {
     Object.assign(this, data);
     this.names = data.logins.map(({ name }) => name);
-    this.sizes = this.schemas.map(({ places }) => places.reduce((sum, { future, count }) => sum + (future ? 0 : count), 0));
+    // Foreign servers are in no schema, but have a column like one.
+    for (const schema of this.schemas) if (schema.name == null) Object.assign(schema, { name: 'Foreign servers', isOutside: true });
     this.parents = Map.groupBy(data.memberships, ({ member }) => member);
     this.answers = new Map();
     const levels = this.logins.map((_, l) => this.schemas.map((_, s) => this.level(l, s).most));
@@ -37,7 +46,9 @@ class Shown {
     return this.answers.get(key);
   }
   /** The places of a schema that a lens is about. */
-  placesOf(s, lens) { return [...this.schemas[s].places.keys()].filter(g => this.schemas[s].places[g].future === (lens === 'future')); }
+  placesOf(s, lens) { return [...this.schemas[s].places.keys()].filter(g => isShownBy(this.schemas[s].places[g], lens)); }
+  /** How many things a lens shows in a schema. */
+  size(s, lens) { return this.placesOf(s, lens).reduce((sum, g) => sum + this.schemas[s].places[g].count, 0); }
   /** What a login can do in the places of a lens. `set` is what SET ROLE adds. */
   cells(l, s, g, lens) {
     const reach = this.logins[l].reach[s], places = g == null ? this.placesOf(s, lens) : [g];
@@ -55,16 +66,20 @@ class Shown {
     for (const cell of this.cells(l, s, g, lens)) { now |= cell.now | cell.columns; set |= cell.set; }
     return { now: depthOf(now, lens), most: this.all(l) ? 3 : depthOf(now | set, lens) };
   }
-  couldGain(l, s, g) {
+  couldGain(l, s, g, lens) {
     if (this.all(l)) return false;
-    return this.logins[l].couldBeSuperuser || this.cells(l, s, g, 'access').some(({ now, columns, set, could }) => depthOf(could) > depthOf(now | columns | set));
+    return this.logins[l].couldBeSuperuser || this.cells(l, s, g, lens).some(({ now, columns, set, could }) => depthOf(could, lens) > depthOf(now | columns | set, lens));
   }
-  can(l, s, g, bit, lens) { return !!this.all(l) || this.cells(l, s, g, lens).some(({ now, columns, set }) => (now | columns | set) & bit); }
+  /** How many things there are in a square that this can be done with. */
+  extent(s, g, bit, lens) {
+    return (g == null ? this.placesOf(s, lens) : [g]).map(g => this.schemas[s].places[g]).reduce((sum, { uses, count }) => sum + (lens === 'control' || uses & bit ? count : 0), 0);
+  }
+  can(l, s, g, bit, lens) { return this.all(l) ? lens === 'control' || this.extent(s, g, bit, lens) > 0 : this.cells(l, s, g, lens).some(({ now, columns, set }) => (now | columns | set) & bit); }
   /** How one privilege is held over a square: none, has, some or set. */
   kind(l, s, g, bit, lens) {
+    let of = this.extent(s, g, bit, lens), now = 0, columns = 0, set = 0;
+    if (!of && lens !== 'control') return { kind: 'none', n: 0, of };
     if (this.logins[l].superuser) return { kind: 'has', n: 0, of: 0 };
-    let of = 0, now = 0, columns = 0, set = 0;
-    for (const place of g == null ? this.placesOf(s, lens) : [g]) of += this.schemas[s].places[place].count;
     for (const cell of this.cells(l, s, g, lens)) {
       if (cell.now & bit) now += cell.count; else if (cell.columns & bit) columns += cell.count; else if (cell.set & bit) set += cell.count;
     }
@@ -146,9 +161,9 @@ const drawLens = () => {
 const tableName = (s, g) => {
   const { names, type, count, future, owner } = model.schemas[s].places[g];
   if (future) return `New, by ${owner}`;
-  return names.length ? names.length === 1 ? names[0] : `${names[0]} and ${count - 1} more` : type;
+  return names.length ? names.length === 1 ? names[0] : `${names[0]} and ${count - 1} more` : THINGS[type] + 's';
 };
-const placeName = ({ s, g }) => g == null ? model.schemas[s].name : `${model.schemas[s].name}.${tableName(s, g)}`;
+const placeName = ({ s, g }) => g == null ? model.schemas[s].name : model.schemas[s].isOutside ? tableName(s, g) : `${model.schemas[s].name}.${tableName(s, g)}`;
 
 /** Whether a login has access to what is there now, but gets none when the next table is created. */
 const misses = (l, s, g) => !!model.level(l, s, null).most && (g == null ? model.placesOf(s, 'future') : [g]).some(g => !model.level(l, s, g, 'future').most);
@@ -159,7 +174,7 @@ const arrange = () => {
   const { lens } = view, has = (l, { s, g }) => view.only ? model.can(l, s, g, view.only, lens) : model.level(l, s, g, lens).most || (lens === 'future' && misses(l, s, g));
   const order = view.order === 'alike' ? model.orders : { rows: [...logins.keys()], cols: [...schemas.keys()] };
   let cols = view.schema != null ? model.placesOf(view.schema, lens).map(g => ({ s: view.schema, g })) : order.cols.filter(s => lens === 'control' || model.placesOf(s, lens).length).map(s => ({ s, g: null }));
-  if (place && view.schema == null) cols = cols.filter(({ s }) => schemas[s].name.toLowerCase().includes(place) || schemas[s].places.some(({ names }) => names.some(name => name.toLowerCase().includes(place))));
+  if (place && view.schema == null) cols = cols.filter(({ s }) => schemas[s].name.toLowerCase().includes(place) || model.placesOf(s, lens).some(g => schemas[s].places[g].names.some(name => name.toLowerCase().includes(place))));
   let rows = order.rows.filter(l => logins[l].toLowerCase().includes(role));
   if (view.only || view.schema != null || place) rows = rows.filter(l => cols.some(place => has(l, place)));
   if (role || view.only) cols = cols.filter(place => rows.some(l => has(l, place)));
@@ -173,10 +188,11 @@ const arrange = () => {
 };
 const drawCrumbs = () => {
   const { rows, cols } = view, of = (n, all, one, many) => n === all ? `${n.toLocaleString()} ${n === 1 ? one : many}` : `${n.toLocaleString()} of ${all.toLocaleString()} ${many}`;
-  const tables = cols.reduce((sum, { s, g }) => sum + (g == null ? model.sizes[s] : model.schemas[s].places[g].count), 0);
+  const things = cols.reduce((sum, { s, g }) => sum + (g == null ? model.size(s, view.lens) : model.schemas[s].places[g].count), 0), one = view.lens === 'access' ? 'table' : 'object';
+  const columns = cols.filter(({ s }) => !model.schemas[s].isOutside).length, all = model.schemas.filter(({ isOutside }) => !isOutside).length;
   $('crumbs').replaceChildren(...[view.schema != null && h('button', { id: 'back', type: 'button', onclick: back }, '← All'),
     h('p', {}, view.schema != null && [h('b', {}, model.schemas[view.schema].name), ' · '],
-      h('span.soft', {}, [of(rows.length, model.logins.length, 'login', 'logins'), view.schema == null && of(cols.length, model.schemas.length, 'schema', 'schemas'), !model.vague && view.lens !== 'future' && `${tables.toLocaleString()} ${tables === 1 ? 'table' : 'tables'}`].filter(Boolean).join(', '))),
+      h('span.soft', {}, [of(rows.length, model.logins.length, 'login', 'logins'), view.schema == null && of(columns, all, 'schema', 'schemas'), !model.vague && view.lens !== 'future' && plural(things, one)].filter(Boolean).join(', '))),
     sources[view.source].readAt && h('p.small.soft.read-at', {}, 'Read ', ago(sources[view.source].readAt), h('button', { id: 'refresh', type: 'button', onclick: () => openSource(view.source, true) }, 'Read again'))].filter(Boolean));
   tick();
 };
@@ -262,12 +278,12 @@ const paint = () => {
         pen.fillText(kind === 'none' ? '·' : letter, bx + 11, by + 11.5);
       });
       pen.setLineDash([]); pen.globalAlpha = 1;
-      if (lens === 'access' && model.couldGain(l, s, g)) corner(x(c) + 8 + signs.length * 25, y(r) + 9, 11);
+      if (MAY_GAIN.has(lens) && model.couldGain(l, s, g, lens)) corner(x(c) + 8 + signs.length * 25, y(r) + 9, 11);
       if (lens === 'future' && misses(l, s, g)) corner(x(c) + 8 + signs.length * 25, y(r) + 9, 11);
     } else {
       const { now, most } = model.level(l, s, g, lens), w = Math.min(cw, 24) - gap * 2, t = ch - gap * 2;
       if (view.only && !model.can(l, s, g, view.only, lens)) continue;
-      const marked = lens === 'access' ? model.couldGain(l, s, g) : lens === 'future' && misses(l, s, g);
+      const marked = MAY_GAIN.has(lens) ? model.couldGain(l, s, g, lens) : lens === 'future' && misses(l, s, g);
       if (!most) { if (marked) corner(x(c) + gap + w, y(r) + gap, Math.min(w, 9)); continue; }
       // The edge is what SET ROLE adds.
       pen.fillStyle = ink[hue + most];
@@ -315,7 +331,7 @@ const inWords = (l, { s, g }) => {
   const { lens } = view, isCounted = !model.vague && lens !== 'control';
   const words = SHOWS[lens].letters.map(([, verb, bit]) => ({ verb, ...model.kind(l, s, g, bit, lens) })).filter(({ kind }) => kind !== 'none').map(({ verb, kind, n, of, columns }) =>
     verb + (kind === 'set' ? ' after SET ROLE' : '') + (isCounted && n < of ? ` ${n} of ${of}` : '') + (columns ? ' (some columns)' : ''));
-  return (words.join(', ') || 'nothing') + (lens === 'access' && model.couldGain(l, s, g) ? '. It could give itself more' : lens === 'future' && misses(l, s, g) ? '. It has access today, but not to every new table' : '');
+  return (words.join(', ') || 'nothing') + (MAY_GAIN.has(lens) && model.couldGain(l, s, g, lens) ? '. It could give itself more' : lens === 'future' && misses(l, s, g) ? '. It has access today, but not to every new table' : '');
 };
 const say = () => {
   const [r, c] = view.cursor, l = view.rows[r], place = view.cols[c];
@@ -435,11 +451,11 @@ const handOver = ({ role, others, path, createrole, via, set }) => {
 };
 /** What the login controls in a place. */
 const drawControl = (s, g, { owns, ownsSchema, creates, grants, hands }) => {
-  const names = some => g == null && some.length === model.placesOf(s, 'access').length ? 'every table' : and(some.map(g => tableName(s, g)));
+  const names = some => g == null && some.length === model.placesOf(s, view.lens === 'future' ? 'access' : view.lens).length ? view.lens === 'control' || view.lens === 'functions' ? 'everything here' : 'every table' : and(some.map(g => tableName(s, g)));
   const shown = [
     ownsSchema && reason('Owns the schema. It can drop what is in it, and decide who may use it.', through(ownsSchema)),
     ...owns.map(owned => reason(`Owns ${names(owned.places)}. It can change or drop that, and give anyone access.`, through(owned))),
-    creates && reason('Can create tables here.', through(creates)),
+    creates && reason('Can create tables and functions here.', through(creates)),
     ...grants.map(grant => reason(`Can let others ${and(verbs(grant.mask))} ${names(grant.places)}.`, `with a grant option, ${through(grant)}`)),
     ...hands.slice(0, 5).map(hand => reason(...handOver(hand))),
     hands.length > 5 && h('p.small.soft', {}, `It can also hand out ${plural(hands.length - 5, 'other role')} with access here.`),
@@ -475,9 +491,11 @@ const drawWhy = async () => {
     const hidden = reasons.length > 0 && [...new Set(reasons.flatMap(({ places }) => places))].filter(g => places[g].rowSecurity);
     const uses = lens !== 'control' && [
       h('div.routes', {}, reasons.map(({ mask, places: some, ...why }) => reason(
-        [`Can ${and(verbs(mask))}`, why.kind === 'columns' && ' some columns of', g == null && ` ${some.length === wanted.length ? lens === 'future' ? 'any new table' : 'everything' : lens === 'future' ? `new tables by ${and(some.map(g => places[g].owner))}` : and(some.map(g => tableName(s, g)))}`], because(why)))),
+        [`Can ${and(verbs(mask))}`, why.kind === 'columns' && ' some columns of', g == null && ` ${some.length === wanted.length && (lens !== 'functions' || some.length > 1) ? lens === 'future' ? 'any new table' : 'everything' : lens === 'future' ? `new tables by ${and(some.map(g => places[g].owner))}` : and(some.map(g => tableName(s, g)))}`, !!(mask & BITS.AS_OWNER) && `, with the rights of ${and([...new Set(some.map(g => places[g].owner))])}`], because(why)))),
       !reasons.length && !isSuper && !superuser && h('p.soft', {}, 'No access.'),
-      blocked && h('p.note', {}, 'It holds privileges on tables here, but can’t use them without USAGE on the schema.'),
+      blocked && h('p.note', {}, 'It holds privileges here, but can’t use them without USAGE on the schema.'),
+      reasons.some(({ mask }) => mask & BITS.IN_TRIGGERS) && h('p.note', {}, 'That also takes TRIGGER on a table. Once a trigger is there, it runs for whoever changes the table, with or without EXECUTE on the function.'),
+      reasons.some(({ mask, places: some }) => mask & BITS.USAGE && some.some(g => places[g].type === 'foreign_servers')) && h('p.note', {}, 'With a foreign server it can create user mappings for itself, and foreign tables where it may create tables. Reading a foreign table that is there takes SELECT on the table only.'),
       hidden.length > 0 && h('p.note', {}, `Row security may hide some rows of ${and(hidden.map(g => tableName(s, g)))}.`),
       reasons.length > 0 && h('p.small.soft', {}, 'These are the shortest reasons. Taking one away may leave another.'),
     ];
@@ -492,9 +510,11 @@ const drawWhy = async () => {
     const { l } = picked, login = model.names[l], places = model.schemas.map((_, s) => s).filter(s => model.logins[l].reach[s] && model.level(l, s, null, lens).most);
     places.sort((a, b) => model.level(l, b, null, lens).most - model.level(l, a, null, lens).most || a - b);
     const { hands = [], ownsDatabase, reasons = {} } = answer ?? {}, direct = hands.filter(({ via }) => !via);
-    const say = { access: () => `Reaches ${plural(places.length, 'schema')} of ${model.schemas.length}, and can change rows in ${places.filter(s => model.level(l, s).most > 1).length}.`,
-      control: () => places.length ? `Has some control over ${plural(places.length, 'schema')} of ${model.schemas.length}.` : 'Owns nothing here, and can’t hand out access.',
-      future: () => places.length ? `Can use new tables in ${plural(places.length, 'schema')} of ${model.schemas.length}.` : 'Gets no access to new tables.' }[lens];
+    const real = model.schemas.filter(({ isOutside }) => !isOutside).length, within = places.filter(s => !model.schemas[s].isOutside).length;
+    const say = { access: () => `Reaches ${plural(places.length, 'schema')} of ${real}, and can change rows in ${places.filter(s => model.level(l, s).most > 1).length}.`,
+      control: () => places.length ? `Has some control over ${plural(within, 'schema')} of ${real}${within < places.length ? ', and over foreign servers' : ''}.` : 'Owns nothing here, and can’t hand out access.',
+      functions: () => places.length ? `Can call functions in ${plural(within, 'schema')} of ${real}, and with their owner’s rights in ${places.filter(s => model.level(l, s, null, lens).most > 2).length}.` : 'Can’t call any functions or use foreign servers.',
+      future: () => places.length ? `Can use new tables in ${plural(places.length, 'schema')} of ${real}.` : 'Gets no access to new tables.' }[lens];
     const why = s => lens === 'control' ? inWords(l, { s, g: null }) : [...new Set((reasons[s] ?? []).map(because))].join('; ');
     parts.push(h('h2', {}, login), model.logins[l].superuser ? h('p.note.warn', {}, SUPER) : [h('p', {}, say()), drawWeb(login, []),
       ownsDatabase && h('p.note', {}, 'It owns the database, so it can drop it and create schemas in it.'),
@@ -503,21 +523,26 @@ const drawWhy = async () => {
       list(places, s => h('button', { type: 'button', onclick: () => pick({ l, s, g: null }) }, rights(l, { s, g: null }), h('span', {}, model.schemas[s].name, h('small', {}, why(s)))))]);
   } else if (view.schema != null) {
     const s = view.schema, { name, owner, create, places } = model.schemas[s], count = level => model.names.filter((_, l) => model.level(l, s, null, lens).most >= level).length;
-    const words = { access: `have access. ${count(2)} can change rows and ${count(3)} can delete`, control: `have some control over it. ${count(3)} own the schema or a table in it`, future: 'get access to a new table' }[lens];
+    const words = { access: `have access. ${count(2)} can change rows and ${count(3)} can delete`, control: `have some control over it. ${count(3)} own ${model.schemas[s].isOutside ? 'some of it' : 'the schema or something in it'}`, functions: model.schemas[s].isOutside ? 'can use some of it' : `can call something here. ${count(3)} can call a function with its owner’s rights`, future: 'get access to a new table' }[lens];
     parts.push(h('h2', {}, name), h('p', {}, `${count(1)} of ${model.logins.length} logins ${words}.`),
       lens === 'future' ? h('p.soft', {}, 'Default privileges belong to whoever creates a table, so each creator has a column. Only the owner of the schema, owners of its tables and roles with default privileges are listed.')
-        : !model.vague && h('p.small.soft', {}, 'Tables with the same owner and grants share a column.'),
-      owner != null && h('dl.facts', {}, h('dt', {}, 'Owner'), h('dd', {}, owner), h('dt', {}, 'Can create'), h('dd', {}, few(create.map(role => role ?? 'PUBLIC')) || 'nobody'),
-        model.placesOf(s, lens).map(g => [h('dt', {}, places[g].future ? 'New tables' : places[g].count === 1 ? places[g].type.slice(0, -1) : `${places[g].count} ${places[g].type}`),
-          h('dd', {}, places[g].future ? [places[g].owner, h('span.soft', {}, places[g].grants.some(({ role }) => role !== places[g].owner) ? ' gives ' + few(places[g].grants.filter(({ role }) => role !== places[g].owner).map(({ role, privileges }) => `${role ?? 'PUBLIC'} ${and(privileges.map(name => name.toLowerCase()))}`)) : ' gives nobody else access')] : [tableName(s, g), h('span.soft', {}, `, owned by ${places[g].owner}`)])])));
+        : !model.vague && h('p.small.soft', {}, 'What has the same owner and grants shares a column.'),
+      (owner != null || model.schemas[s].isOutside) && h('dl.facts', {}, owner != null && [h('dt', {}, 'Owner'), h('dd', {}, owner), h('dt', {}, 'Can create'), h('dd', {}, few(create.map(role => role ?? 'PUBLIC')) || 'nobody')],
+        model.placesOf(s, lens).map(g => [h('dt', {}, places[g].future ? 'New tables' : places[g].count === 1 ? THINGS[places[g].type] : plural(places[g].count, THINGS[places[g].type])),
+          h('dd', {}, places[g].future ? [places[g].owner, h('span.soft', {}, places[g].grants.some(({ role }) => role !== places[g].owner) ? ' gives ' + few(places[g].grants.filter(({ role }) => role !== places[g].owner).map(({ role, privileges }) => `${role ?? 'PUBLIC'} ${and(privileges.map(name => name.toLowerCase()))}`)) : ' gives nobody else access')] : [tableName(s, g), h('span.soft', {}, `, owned by ${places[g].owner}${places[g].asOwner ? ', whose rights it runs with' : ''}`)])])));
   } else {
-    const at = { access: 2, control: 3, future: 1 }[lens], what = { access: 'can change rows in', control: 'owns something in', future: 'can use new tables in' }[lens];
-    const wide = [...model.logins.keys()].map(l => ({ l, n: model.all(l) ? model.schemas.length : Object.keys(model.logins[l].reach).filter(s => model.level(l, s, null, lens).most >= at).length })).filter(({ n }) => n).sort((a, b) => b.n - a.n).slice(0, 8);
+    const at = { access: 2, control: 3, future: 1, functions: 3 }[lens], what = { functions: 'can call functions with their owner’s rights in', access: 'can change rows in', control: 'owns something in', future: 'can use new tables in' }[lens];
+    const real = model.schemas.filter(({ isOutside }) => !isOutside).length;
+    const wide = [...model.logins.keys()].map(l => ({ l, n: model.all(l) ? real : Object.keys(model.logins[l].reach).filter(s => !model.schemas[s].isOutside && model.level(l, s, null, lens).most >= at).length })).filter(({ n }) => n).sort((a, b) => b.n - a.n).slice(0, 8);
+    // Granted to PUBLIC, which is what PostgreSQL does unless told otherwise.
+    const open = lens === 'functions' ? model.schemas.flatMap(({ places }, s) => places.filter(({ uses, grants }) => uses & BITS.AS_OWNER && grants.some(({ role }) => role == null)).map(({ count, owner }) => ({ s, n: count, owner }))).sort((a, b) => b.n - a.n) : [];
     const lost = lens === 'future' ? model.schemas.map((_, s) => ({ s, n: model.logins.filter((_, l) => !model.all(l) && misses(l, s, null)).length })).filter(({ n }) => n).sort((a, b) => b.n - a.n) : [];
     parts.push(lost.length > 0 && [h('h3', {}, 'New tables that some can’t use'), h('p.small.soft', {}, 'They have access to today’s tables here, but default privileges give them none on the next one.'),
       list(lost.slice(0, 8), ({ s, n }) => h('button', { type: 'button', onclick: () => { Object.assign(view, { schema: s, picked: null }); arrange(); } }, h('b', {}, n), h('span', {}, model.schemas[s].name, h('small', {}, `${plural(n, 'login')} would have to be given access`))))],
-      h('h3', {}, { access: 'Who can change the most', control: 'Who owns the most', future: 'Who gets the most' }[lens]), list(wide, ({ l, n }) => h('button', { type: 'button', onclick: () => { move(view.rows.indexOf(l), -1); pick({ l }); reveal(); } },
-      h('b', {}, n), h('span', {}, model.names[l], h('small', {}, model.logins[l].superuser ? 'superuser' : `${what} ${n} of ${plural(model.schemas.length, 'schema')}`)))),
+      open.length > 0 && [h('h3', {}, 'Run as their owner, for anyone'), h('p.small.soft', {}, 'PUBLIC may call these SECURITY DEFINER functions, so every login that may use the schema can.'),
+        list(open, ({ s, n, owner }) => h('button', { type: 'button', onclick: () => { Object.assign(view, { schema: s, picked: null }); arrange(); } }, h('b', {}, n), h('span', {}, model.schemas[s].name, h('small', {}, `with the rights of ${owner}`))))],
+      h('h3', {}, { functions: 'Who calls the most with owners’ rights', access: 'Who can change the most', control: 'Who owns the most', future: 'Who gets the most' }[lens]), list(wide, ({ l, n }) => h('button', { type: 'button', onclick: () => { move(view.rows.indexOf(l), -1); pick({ l }); reveal(); } },
+      h('b', {}, n), h('span', {}, model.names[l], h('small', {}, model.logins[l].superuser ? 'superuser' : `${what} ${n} of ${plural(real, 'schema')}`)))),
       h('p.soft', {}, 'Click a square to see why. Click a login to list all its access, or a schema to open it.'),
       model.shutOut.length > 0 && h('p.small.soft', {}, `Not shown, because they may not connect to this database: ${few(model.shutOut)}.`));
   }
@@ -540,7 +565,7 @@ const drawMap = () => {
 };
 /** Goes to a schema on the map, when a policy names it. */
 const showSchema = name => {
-  const s = model.schemas.findIndex(schema => schema.name === name);
+  const s = model.schemas.findIndex(schema => schema.name === name && !schema.isOutside);
   if (s < 0) return;
   Object.assign(view, { schema: s, picked: null, role: '', place: '', only: 0 });
   for (const id of ['find-role', 'find-place']) $(id).value = '';

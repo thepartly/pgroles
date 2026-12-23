@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use pgroles_core::access_map::{
-    AccessMap, MapGrant, MapMembership, MapRole, MapSchema, NewTables, TableGroup,
+    AccessMap, GroupKind, MapGrant, MapMembership, MapRole, MapSchema, NewTables, ObjectGroup,
 };
 
 use super::database::Database;
@@ -93,15 +93,29 @@ fn grant(role: &str, privileges: &[&str]) -> MapGrant {
     }
 }
 
-fn tables(owner: &str, names: &[&str], grants: &[(&str, &[&str])]) -> TableGroup {
+fn tables(owner: &str, names: &[&str], grants: &[(&str, &[&str])]) -> ObjectGroup {
     let mut all = vec![grant(owner, ALL)];
     all.extend(grants.iter().map(|(role, what)| grant(role, what)));
-    TableGroup {
-        kind: "tables",
+    ObjectGroup {
+        kind: GroupKind::Tables,
         names: names.iter().map(ToString::to_string).collect(),
         owner: Some(owner.to_string()),
         grants: all,
         row_security: false,
+        as_owner: false,
+    }
+}
+
+/// `PUBLIC` has to be among the grants, though PostgreSQL adds it by itself.
+fn functions(owner: &str, names: &[&str], callers: &[&str]) -> ObjectGroup {
+    ObjectGroup {
+        kind: GroupKind::Functions,
+        grants: callers
+            .iter()
+            .chain([&owner])
+            .map(|role| grant(role, &["EXECUTE"]))
+            .collect(),
+        ..tables(owner, names, &[])
     }
 }
 
@@ -224,7 +238,7 @@ fn small() -> AccessMap {
             &["invoices"],
             &[viewer, ("orders-editor", CHANGE)],
         ),
-        TableGroup {
+        ObjectGroup {
             row_security: true,
             ..tables(
                 "orders-owner",
@@ -236,11 +250,31 @@ fn small() -> AccessMap {
                 ],
             )
         },
-        TableGroup {
-            kind: "views",
+        ObjectGroup {
+            kind: GroupKind::Views,
             ..tables("orders-owner", &["daily_totals"], &[viewer])
         },
     ];
+    orders.groups.extend([
+        functions("orders-owner", &["order_total(bigint)"], &["PUBLIC"]),
+        ObjectGroup {
+            as_owner: true,
+            ..functions(
+                "orders-owner",
+                &["cancel_order(bigint)", "refund_order(bigint, numeric)"],
+                &["orders-editor"],
+            )
+        },
+        ObjectGroup {
+            as_owner: true,
+            ..functions("orders-owner", &["purge_drafts()"], &["PUBLIC"])
+        },
+        ObjectGroup {
+            kind: GroupKind::TriggerFunctions,
+            as_owner: true,
+            ..functions("orders-owner", &["record_change()"], &[])
+        },
+    ]);
     orders.future = vec![new_tables(
         "orders-owner",
         &[viewer, ("orders-editor", WRITE)],
@@ -255,6 +289,10 @@ fn small() -> AccessMap {
     reference.groups = vec![
         tables("postgres", &["countries"], &[("PUBLIC", READ)]),
         rates,
+        ObjectGroup {
+            kind: GroupKind::ForeignTables,
+            ..tables("postgres", &["suppliers"], &[("PUBLIC", READ)])
+        },
     ];
     reference.future = vec![
         new_tables("legacy-importer", &[]),
@@ -267,6 +305,21 @@ fn small() -> AccessMap {
         roles,
         memberships,
         schemas: vec![billing, orders, reference],
+        servers: vec![
+            ObjectGroup {
+                kind: GroupKind::ForeignServers,
+                grants: vec![
+                    grant("postgres", &["USAGE"]),
+                    grant("legacy-importer", &["USAGE"]),
+                ],
+                ..tables("postgres", &["suppliers_db"], &[])
+            },
+            ObjectGroup {
+                kind: GroupKind::ForeignDataWrappers,
+                grants: vec![grant("postgres", &["USAGE"])],
+                ..tables("postgres", &["postgres_fdw"], &[])
+            },
+        ],
         vague: false,
     }
 }
@@ -346,6 +399,15 @@ fn large() -> AccessMap {
             let grants: [(&str, &[&str]); 2] = [(&viewer, READ), (&editor, &["SELECT", "INSERT"])];
             made.groups.push(group(logs, &grants));
         }
+        let common = many(3 + dice.roll(8), "find_");
+        let common: Vec<&str> = common.iter().map(String::as_str).collect();
+        made.groups.push(functions(&owner, &common, &["PUBLIC"]));
+        if i % 5 == 0 {
+            made.groups.push(ObjectGroup {
+                as_owner: true,
+                ..functions(&owner, &["rebuild_totals()"], &[&editor])
+            });
+        }
         // Some schemas were set up without default privileges.
         let defaults = if i % 7 == 3 { &[][..] } else { &usual[..] };
         made.future.push(new_tables(&owner, defaults));
@@ -415,6 +477,7 @@ fn large() -> AccessMap {
         roles,
         memberships,
         schemas,
+        servers: Vec::new(),
         vague: false,
     }
 }

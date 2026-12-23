@@ -634,6 +634,8 @@ pub fn client() -> Client {
              "object": {"type": "schema", "name": "reporting"}},
             {"role": "analyst", "privileges": ["SELECT"],
              "object": {"type": "table", "schema": "reporting", "name": "daily_sales"}},
+            {"role": "analyst", "privileges": ["USAGE"],
+             "object": {"type": "foreign_server", "name": "sales_db"}},
         ],
     });
     let mut candidate = plan(
