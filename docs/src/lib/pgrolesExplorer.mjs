@@ -178,9 +178,8 @@ export function changeParts(change) {
   return [snakeCase(kind), detail && typeof detail === 'object' ? detail : {}]
 }
 
-export function describeChange(change) {
+export function changeLabel(change) {
   const [kind, detail] = changeParts(change)
-  const title = sentence(kind)
   const subject = (() => {
     switch (kind) {
       case 'create_schema': return detail.owner ? `${text(detail.name)} owned by ${text(detail.owner)}` : text(detail.name)
@@ -199,7 +198,77 @@ export function describeChange(change) {
       default: return text(detail.name ?? detail.role ?? detail.owner)
     }
   })()
+  return { kind, title: sentence(kind), subject }
+}
+
+export function describeChange(change) {
+  const { title, subject } = changeLabel(change)
   return subject ? `${title} · ${subject}` : title
+}
+
+function attributeLabel(attribute) {
+  if (attribute.kind === 'set_config') return `set ${attribute.parameter}`
+  if (attribute.kind === 'reset_config') return `reset ${attribute.parameter}`
+  if (attribute.kind === 'valid_until') return `password valid until ${attribute.value ?? 'forever'}`
+  if (attribute.kind === 'connection_limit') return `connection limit ${attribute.value}`
+  return `${attribute.value ? '' : 'NO'}${attribute.kind.toUpperCase()}`
+}
+
+/** The facts of a recorded change that its one-line label leaves out. */
+export function recordedChangeDetail(change) {
+  const options = () => [
+    change.inherit == null ? null : change.inherit ? 'INHERIT' : 'NOINHERIT',
+    change.admin == null ? null : change.admin ? 'ADMIN' : 'no ADMIN',
+  ]
+  const parts = (() => {
+    switch (change.kind) {
+      case 'create_role': {
+        const { state } = change
+        return [
+          ...ROLE_FLAGS.filter((flag) => flag !== 'inherit' && (state[flag] || flag === 'login')).map((kind) => attributeLabel({ kind, value: state[kind] })),
+          state.inherit ? null : 'NOINHERIT',
+          state.connection_limit === -1 ? null : attributeLabel({ kind: 'connection_limit', value: state.connection_limit }),
+          state.password_valid_until == null ? null : attributeLabel({ kind: 'valid_until', value: state.password_valid_until }),
+          ...state.config_parameters.map((parameter) => attributeLabel({ kind: 'set_config', parameter })),
+        ]
+      }
+      case 'alter_role': return change.attributes.map(attributeLabel)
+      case 'set_comment': return [change.comment_present ? 'sets a comment' : 'removes the comment']
+      case 'add_member':
+      case 'update_member_options': return options()
+      default: return [...(change.privileges ?? []), ['revoke', 'remove_member'].includes(change.kind) && change.grantor ? `granted by ${change.grantor}` : null]
+    }
+  })()
+  return parts.filter(Boolean).join(', ')
+}
+
+const CONNECTION_GROUPS = [
+  { kind: 'membership', from: 'source', title: 'Member of' },
+  { kind: 'membership', from: 'target', title: 'Members' },
+  { kind: 'grant', from: 'source', title: 'Direct grants' },
+  { kind: 'grant', from: 'target', title: 'Roles with a direct grant' },
+  { kind: 'default_privilege', from: 'target', title: 'Default privileges received' },
+  { kind: 'default_privilege', from: 'source', title: 'Roles that receive these defaults' },
+]
+
+/**
+ * A node's relationships, grouped by what they mean for that node. Each entry
+ * names the other end, so a membership says which role and a grant says where.
+ */
+export function groupConnections(visual, nodeId) {
+  const nodes = new Map(visual.nodes.map((node) => [node.id, node]))
+  return CONNECTION_GROUPS.map(({ kind, from, title }) => ({
+    title,
+    entries: visual.edges
+      .filter((edge) => edge.kind === kind && edge[from] === nodeId)
+      .map((edge) => {
+        const otherId = edge[from === 'source' ? 'target' : 'source']
+        const other = nodes.get(otherId) ?? null
+        // "member" alone repeats the group title; only its options add anything.
+        const detail = kind === 'membership' ? edge.label.replace(/^member(, )?/, '') : edge.label.replaceAll(',', ', ')
+        return { node: other, label: other?.label ?? otherId, detail }
+      }),
+  })).filter((group) => group.entries.length > 0)
 }
 
 // ---------------------------------------------------------------------------

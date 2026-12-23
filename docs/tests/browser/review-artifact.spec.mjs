@@ -71,7 +71,7 @@ for (const profile of touchProfiles) {
 
       await review.getByRole('heading', { name: 'Role index' }).locator('..').getByRole('button').first().tap()
       const sheet = page.getByRole('dialog')
-      await expect(sheet.getByRole('heading')).toBeInViewport()
+      await expect(sheet.getByRole('heading', { level: 3 })).toBeInViewport()
       await expect(sheet.getByText('Connections', { exact: true })).toBeInViewport()
       await sheet.getByRole('button', { name: 'Close role details' }).tap()
       await expect(sheet).toBeHidden()
@@ -144,4 +144,51 @@ test('routes a CLI review from the snapshot picker and searches beyond the first
   await search.fill('EXAMPLE_49')
   await review.getByRole('button', { name: /example_49/ }).click()
   await expect(page.getByRole('dialog')).toContainText('example_49')
+})
+
+test('role details name both ends of a membership and lead back', async ({ page }) => {
+  await page.goto('docs/explorer/')
+  await uploadReview(page, await readFile(fixturePath))
+  const review = page.getByRole('region', { name: 'Recorded plan review' })
+  await review.getByRole('button', { name: /^review_app login/ }).click()
+  const sheet = page.getByRole('dialog')
+  await sheet.getByRole('list', { name: 'Member of' }).getByRole('button', { name: 'review_app_reader' }).click()
+  await expect(sheet.getByRole('heading', { name: 'review_app_reader' })).toBeFocused()
+  await expect(sheet.getByRole('list', { name: 'Members' })).toContainText('review_app')
+  await sheet.getByRole('button', { name: 'Back to review_app' }).click()
+  await expect(sheet.getByRole('heading', { name: 'review_app', exact: true })).toBeVisible()
+})
+
+test('pages, searches and filters a large plan', async ({ page }) => {
+  const artifact = JSON.parse(await readFile(fixturePath, 'utf8'))
+  const count = 300
+  const changes = Array.from({ length: count }, (_, index) => ({
+    index,
+    priority: index < 290 ? 'Review' : 'High',
+    change: { kind: index < 290 ? 'grant' : 'revoke', role: 'review_app', privileges: ['SELECT'], object_type: 'table', schema: 'orders', name: `table_${index}` },
+  }))
+  const indices = changes.map((entry) => entry.index)
+  artifact.recorded.changes = changes
+  artifact.recorded.findings = []
+  const unchanged = { changed: [], removed: [] }
+  artifact.recorded.phases = [['grant', indices.slice(0, 290)], ['revoke', indices.slice(290)]].map(([phase, change_indices]) => ({ phase, change_indices, executor_usage_delta: unchanged, executor_reachability_delta: unchanged }))
+  for (const { coverage } of artifact.preflight) {
+    coverage.checked_change_indices = coverage.kind === 'complete' ? indices : []
+    coverage.unchecked_change_indices = coverage.kind === 'complete' ? [] : indices
+  }
+  await page.goto('docs/explorer/')
+  await uploadReview(page, artifact)
+  const review = page.getByRole('region', { name: 'Recorded plan review' })
+  await expect(review.getByText('300 changes planned.')).toBeVisible()
+  await expect(review.getByText('10 high priority')).toBeVisible()
+  await expect(review.getByText('Showing 1–25 of 300 changes')).toBeVisible()
+  await review.getByRole('button', { name: 'Next changes' }).click()
+  await expect(review.getByText('Showing 26–50 of 300 changes')).toBeVisible()
+  await review.getByLabel('Change priority').selectOption('High')
+  await expect(review.getByText('Showing 1–10 of 10 matching changes')).toBeVisible()
+  await review.getByRole('searchbox', { name: 'Search changes' }).fill('SELECT table_299')
+  await expect(review.getByText('Showing 1–1 of 1 matching changes')).toBeVisible()
+  await expect(review.getByText('table orders.table_299 → review_app', { exact: true })).toBeVisible()
+  await expect(review.getByText('Show 290 changes')).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeLessThan(6000)
 })
