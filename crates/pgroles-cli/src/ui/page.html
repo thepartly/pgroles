@@ -706,13 +706,15 @@ const readPolicy = async policy => {
   drawn = '';
   draw();
 };
+/** A condition's type in words: `ApprovalUnset` is "Approval unset". */
+const spaced = type => type.replace(/([a-z])([A-Z])(?=[a-z])/g, (_, before, first) => `${before} ${first.toLowerCase()}`);
 const drawPolicyList = () => {
   const { items } = all.policies, rank = { bad: 0, warn: 1, quiet: 2, good: 3 };
   const urgent = policy => policy.notices.length ? 0 : rank[policy.tone];
   $('policy-list').replaceChildren(...[missing(all.policies),
     h('section.group', {}, [...items].sort((a, b) => urgent(a) - urgent(b) || a.name.localeCompare(b.name)).map(policy =>
       h('button.item', { id: 'policy-' + policy.name, 'aria-current': policy.name === chosenPolicy, onclick: () => { showPolicy(policy.name); if ($('policy').getBoundingClientRect().top > innerHeight / 2) $('policy').scrollIntoView(); } },
-        h('b', {}, policy.name), h('span.state.' + (policy.notices.length ? 'warn' : policy.tone), {}, policy.notices.length ? policy.notices[0].type : policy.state))))].filter(Boolean));
+        h('b', {}, policy.name), h('span.state.' + (policy.notices.length ? 'warn' : policy.tone), {}, policy.notices.length ? spaced(policy.notices[0].type) : policy.state))))].filter(Boolean));
 };
 const showPolicy = name => { chosenPolicy = name; store.set('policy', name); drawn = ''; draw(); };
 
@@ -799,7 +801,7 @@ const drawPolicy = () => {
     h('p.say', {}, policy.mode === 'observe' ? `The operator compares the database with this policy${howOften(policy)}, and never changes it.`
       : `The operator compares the database with this policy${howOften(policy)}. ${policy.approval === 'manual' ? 'Changes wait until someone approves the plan.' : 'It makes the changes by itself.'} ${KEEPS[policy.reconciliation] ?? ''}`),
     policy.message && h('p.note.warn', {}, policy.message),
-    policy.notices.map(({ type, message }) => h('div.note.warn', {}, h('b', {}, type), message && h('p', {}, message))),
+    policy.notices.map(({ type, message }) => h('div.note.warn', {}, h('b', {}, spaced(type)), message && h('p', {}, message))),
     policy.warnings.map(text => h('p.note', {}, text)),
     (open.length > 0 || lent.length > 0) && h('div.actions', {},
       open.slice(0, 3).map(plan => h('button', { type: 'button', onclick: () => { chosen = plan.name; store.set('plan', chosen); openTab('plans'); } }, plan.candidate ? `Proposal ${plan.candidate}` : STATES[plan.state] === STATES.waiting ? 'Plan waiting for approval' : 'Latest plan', ' ', tally(plan))),

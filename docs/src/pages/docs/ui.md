@@ -78,7 +78,9 @@ creator, and of roles like `pg_read_all_data`, may still have access.
 {% callout title="What the map leaves out" %}
 It covers tables, views, materialized views and foreign tables. It doesn't cover
 sequences, functions, other databases, or what a function or view does with its
-owner's rights. Logins that may not connect to the database are named but not
+owner's rights. Members of `pg_read_server_files`, `pg_write_server_files` and
+`pg_execute_server_program` can get around every grant, and the map doesn't mark
+them. Logins that may not connect to the database are named but not
 drawn. Row security can hide rows from someone who may read a table, and the
 page says where it is on.
 {% /callout %}
