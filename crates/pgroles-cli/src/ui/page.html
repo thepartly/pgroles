@@ -528,10 +528,12 @@ const drawBundle = ({ database, databaseUid, fingerprint, existingLogin, subject
   h('ul.edges', {}, memberships.map(({ role, member, inherit }) =>
     h('li', {}, h('b.name', {}, quoted(member)), ' becomes a member of ', h('b.name', {}, quoted(role)), ` ${HOW[!!inherit]}.`))),
   h('dl.facts', {},
-    h('dt', {}, 'Database'), h('dd', {}, database ? `Managed by the policy ${database}` : `Managed by a policy that this page can’t find, with UID ${databaseUid ?? 'not recorded'}`),
+    h('dt', {}, 'Database'), h('dd', {}, database ? `Managed by the policy ${database}` : `Managed by ${unnamed()}, with UID ${databaseUid ?? 'not recorded'}`),
     fingerprint && [h('dt', {}, 'Database identity'), h('dd.mono', {}, fingerprint)],
     existingLogin && [h('dt', {}, 'Login'), h('dd', {}, `Must be the existing login with OID ${subjectOid ?? 'not recorded'}`)],
     hash && [h('dt', {}, 'Bundle'), h('dd.mono', {}, hash)])];
+/** The policy of a database, when its name isn't known. */
+const unnamed = () => all.policies.missing ? 'a policy that you may not read' : 'a policy that is no longer here';
 /** Which memberships give nothing until SET ROLE, for one line. */
 const onlySwitched = ({ memberships }) => {
   const switched = memberships.filter(({ inherit }) => !inherit);
@@ -573,7 +575,7 @@ const drawRequest = request => {
       h('p', {}, h('b', {}, roles(request)), ' for ', h('b', {}, named(request.subject)), request.duration && !isActive && `, ${length(request)}`),
       isActive && until && h('span.left', { data: { until: Date.parse(until) }, title: 'Ends ' + clock(until) })),
     isActive && until && h('div.meter', { 'aria-hidden': true }, h('i', { data: { start: Date.parse(request.activatedAt), end: Date.parse(until) } })),
-    request.bundle && h('p.small.soft', {}, `On the database of ${request.bundle.database ?? 'a policy that this page can’t find'}`,
+    request.bundle && h('p.small.soft', {}, `On the database of ${request.bundle.database ?? unnamed()}`,
       onlySwitched(request.bundle)),
     request.justification && h('p', {}, request.justification),
     h('p.small.soft', {}, 'Asked by ', request.requestedBy, ' ', ago(request.created), isWaiting && until && [', lapses in ', h('span', { data: { until: Date.parse(until) } })]),
@@ -582,7 +584,7 @@ const drawRequest = request => {
     request.error && h('p.note.warn', {}, request.error),
     drawKept(request),
     request.deleting ? h('p.soft', {}, 'The operator is taking it back')
-      : state === 'starting' ? h('p.soft', {}, request.phase === 'Pending' ? 'The operator is working out the access' : 'The operator is granting it')
+      : state === 'starting' ? h('p.soft', {}, request.error ? 'The operator has not granted it' : request.phase === 'Pending' ? 'The operator is working out the access' : 'The operator is granting it')
       : state === 'ending' ? h('p.soft', {}, 'The time is over. The operator is taking it back') : null,
     !request.deleting && h('div.actions', {},
       isWaiting && !request.refused && h('button.go', { id: 'approve-' + name, onclick: () => decideRequest(request, true) }, 'Approve…'),
@@ -601,14 +603,15 @@ const drawPast = request => h('div.past', {},
 const drawRequests = () => {
   const list = all.requests.items;
   const of = (...states) => list.filter(({ state }) => states.includes(state)).sort(newest('created'));
-  const waiting = of('waiting'), going = of('active', 'starting', 'ending'), past = of('past').sort(newest('endedAt', 'created'));
+  const waiting = of('waiting'), coming = of('starting'), going = of('active', 'ending'), past = of('past').sort(newest('endedAt', 'created'));
   const group = (title, some, one) => some.length > 0 && h('section.group', {}, h('h3', {}, title), some.map(one));
   $('requests').replaceChildren(...[missing(all.requests),
     group('Waiting for approval', waiting, drawRequest),
+    group('Not granted yet', coming, drawRequest),
     group('Access right now', going, drawRequest),
-    !all.requests.missing && !waiting.length && !going.length && h('div.panel.empty', {}, h('h2', {}, 'Nobody has temporary access'), h('p.soft', {}, `Nothing is waiting for approval in ${space} either.`)),
+    !all.requests.missing && !waiting.length && !coming.length && !going.length && h('div.panel.empty', {}, h('h2', {}, 'Nobody has temporary access'), h('p.soft', {}, `Nothing is waiting for approval in ${space} either.`)),
     group('Earlier', past.slice(0, 20), drawPast)].filter(Boolean));
-  if (!waiting.length && !going.length && past.length) $('requests').firstElementChild.style.marginBottom = '22px';
+  if (!waiting.length && !coming.length && !going.length && past.length) $('requests').firstElementChild.style.marginBottom = '22px';
 };
 
 /** `uid` and `generation` are of the policy as it was when it was chosen. */
@@ -784,7 +787,7 @@ const drawPolicy = () => {
   const { items } = all.policies;
   const policy = items.find(({ name }) => name === chosenPolicy) ?? items[0];
   if (!policy) {
-    $('policy').replaceChildren(h('div.empty', {}, h('h2', {}, `No policies in ${space}`), h('p.soft', {}, 'A PostgresPolicy says who has access to a database.')));
+    $('policy').replaceChildren(h('div.empty', {}, h('h2', {}, all.policies.missing ? 'Policies can’t be shown' : `No policies in ${space}`), h('p.soft', {}, 'A PostgresPolicy says who has access to a database.')));
     return;
   }
   chosenPolicy = policy.name;
