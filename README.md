@@ -168,6 +168,7 @@ docker run --rm ghcr.io/thepartly/pgroles --help
   approve, audit, and revoke bounded PostgreSQL access through Kubernetes-native
   resources. The supplied, CI-tested Kyverno reference policy demonstrates the
   required secure approval controls.
+- **Review in a browser** — `pgroles ui` serves a local page for approving plans and temporary access with your own kubeconfig. Try it with `pgroles ui --demo`.
 
 ## Documentation
 

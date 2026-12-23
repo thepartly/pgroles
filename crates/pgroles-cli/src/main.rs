@@ -18,7 +18,7 @@ use pgroles_cli::{
     PlanSummary, candidate, format_bundle_plan_json, format_bundle_validation_result,
     format_managed_scope_summary, format_plan_json, format_plan_sql_with_context,
     format_rendered_bundle, format_role_graph_summary, format_validation_result,
-    inject_password_changes, read_manifest_file, resolve_passwords, validate_bundle_file,
+    inject_password_changes, read_manifest_file, resolve_passwords, ui, validate_bundle_file,
     validate_manifest,
 };
 use pgroles_core::diff::{ReconciliationMode, additive_ignores_absence_assertions, plan_changes};
@@ -242,11 +242,19 @@ enum Commands {
     /// Deciding a plan is deliberately not here: a decision is a status write
     /// gated by admission so `decidedBy` records an authenticated identity, and
     /// a CLI verb would blur who authenticated it. Approve and reject with
-    /// `kubectl` — see the plan-approval docs.
+    /// `kubectl` or `pgroles ui` — see the plan-approval docs.
     Candidate {
         #[command(subcommand)]
         command: CandidateCommands,
     },
+
+    /// Serve a page on this machine to review plans and handle temporary
+    /// access.
+    ///
+    /// It acts on the cluster as you, with your kubeconfig, and adds nothing
+    /// to it. RBAC and the admission policies decide what you may do, as they
+    /// do for `kubectl`.
+    Ui(ui::Options),
 
     /// Visualize the role graph structure.
     ///
@@ -579,6 +587,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     candidate::cmd_diff(&name, &namespace).await?
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Ui(options) => {
+            ui::cmd_ui(&options).await?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Graph { source } => match source {

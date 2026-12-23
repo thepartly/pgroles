@@ -141,7 +141,7 @@ The 4-crate split remains correct:
 
 ## Non-goals
 
-- GUI / web dashboard — pgroles is a CLI/operator tool
+- Hosted web dashboard — `pgroles ui` runs on the user's machine with their own Kubernetes credentials; nothing in the cluster serves a UI or holds decision rights for others
 - Schema DDL management — pgroles manages authorization, not schema
 - Multi-database orchestration in a single manifest — one manifest = one database connection
 - Full password lifecycle management (rotation, distribution, external secret orchestration)
