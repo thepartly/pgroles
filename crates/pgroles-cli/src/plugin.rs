@@ -97,11 +97,22 @@ struct DecisionArgs {
 pub async fn main() -> ExitCode {
     match run(Cli::parse().command).await {
         Ok(()) => ExitCode::SUCCESS,
+        // Whoever reads the output, such as `head`, has seen enough. A decision
+        // is made only after everything about it was written.
+        Err(error) if is_closed_pipe(&error) => ExitCode::from(CLOSED_PIPE),
         Err(error) => {
             eprintln!("Error: {}", printable(&format!("{error:#}")));
             ExitCode::FAILURE
         }
     }
+}
+
+/// The exit code of a program that SIGPIPE ended.
+const CLOSED_PIPE: u8 = 141;
+
+fn is_closed_pipe(error: &anyhow::Error) -> bool {
+    let error = error.downcast_ref::<io::Error>();
+    error.is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
 }
 
 async fn run(command: Command) -> Result<()> {
@@ -135,20 +146,39 @@ async fn run(command: Command) -> Result<()> {
 // Printing
 // ---------------------------------------------------------------------------
 
+/// Characters that take no room, so that two names can look the same, or that
+/// show the text around them in another order or on another line.
+fn is_invisible(character: char) -> bool {
+    matches!(
+        character,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
 /// Text from the cluster with the characters escaped that a terminal would act
-/// on, or that would show it in another order. Names in the SQL can hold any of
-/// them. Line breaks and tabs are kept.
+/// on or not show as they are. Names in the SQL can hold any of them. Line
+/// breaks and tabs are kept.
 fn printable(text: &str) -> String {
     let mut safe = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
             '\n' | '\t' => safe.push(character),
-            '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}' => safe.extend(character.escape_unicode()),
-            _ if character.is_control() => safe.extend(character.escape_unicode()),
+            _ if character.is_control() || is_invisible(character) => {
+                safe.extend(character.escape_unicode());
+            }
             _ => safe.push(character),
         }
     }
@@ -431,7 +461,8 @@ async fn decide(
         .map_err(|refused| anyhow!(refused.message))?;
     let verb = if is_approval { "Approved" } else { "Denied" };
     let by = by.unwrap_or_else(|| "someone who is not recorded".to_string());
-    writeln!(output, "{verb} {name}, recorded as {}.", printable(&by))?;
+    // The decision is made, so output that nobody reads is no failure.
+    let _ = writeln!(output, "{verb} {name}, recorded as {}.", printable(&by));
     Ok(())
 }
 
@@ -795,6 +826,44 @@ mod tests {
         assert!(!output.lines().any(|line| line.starts_with("Approve")));
         let digests = output.lines().filter(|line| line.starts_with("Digest"));
         assert_eq!(digests.count(), 1);
+    }
+
+    #[test]
+    fn names_that_look_the_same_are_told_apart() {
+        for hidden in ["\u{200b}", "\u{ad}", "\u{2060}", "\u{feff}", "\u{e0061}"] {
+            let name = printable(&format!("ad{hidden}min"));
+            assert!(
+                name.starts_with(r"ad\u{") && name.ends_with("}min"),
+                "{name}"
+            );
+        }
+        assert_eq!(printable("naïve 管理者 a\tb"), "naïve 管理者 a\tb");
+    }
+
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn output_that_nobody_reads_does_not_hide_a_decision() {
+        let cluster = cluster();
+        let args = reviewed(digest(&cluster));
+        let (client, _) = cluster.client();
+        let caller = Caller::new(client, "test".into(), "shop".into())
+            .await
+            .expect("the fake cluster answers");
+        let error = show(&caller, PLAN, &mut Closed).await.expect_err("closed");
+        assert!(is_closed_pipe(&error));
+        let result = decide(&caller, PLAN, APPROVE, args, None, &mut Closed).await;
+        assert!(result.is_ok());
     }
 
     #[tokio::test]

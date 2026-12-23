@@ -77,8 +77,9 @@ rules and your admission policies check it as usual. It also refuses to:
 - approve a plan whose SQL is truncated, that you may not read, or that has no
   recorded hash to check it against, unless you pass `--without-sql`
 
-Control characters in names and SQL are shown as escapes such as `\u{1b}`, so
-they can't change what your terminal displays.
+Control characters and invisible characters in names and SQL are shown as escapes
+such as `\u{1b}`. They can't change what your terminal displays or hide in a
+name.
 
 {% callout type="warning" title="Names need the admission policies" %}
 Without the reference admission policies, anyone who can patch plan status can
