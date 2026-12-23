@@ -4,7 +4,9 @@
 use serde_json::json;
 
 use super::*;
-use crate::access_map::{GroupKind, MapRole, MapSchema, ObjectGroup, from_review};
+use crate::access_map::{
+    GroupKind, MapRole, MapSchema, NewTables, ObjectGroup, RecordedState, from_review,
+};
 
 fn role(name: &str, login: bool) -> MapRole {
     MapRole {
@@ -62,6 +64,7 @@ fn map(memberships: Vec<MapMembership>) -> AccessMap {
         }],
         servers: Vec::new(),
         vague: false,
+        recorded: None,
     }
 }
 
@@ -245,4 +248,185 @@ fn a_review_file_says_which_role_holds_what() {
     assert_eq!(kinds, [GroupKind::Tables, GroupKind::ForeignTables]);
     assert_eq!(cell(map).now, bits::SELECT | bits::INSERT);
     assert!(from_review(json!({"nodes": 1})).is_err());
+}
+
+fn control(map: AccessMap) -> Control {
+    let why = Access::new(map).explain(0, 0, None, Lens::Control);
+    why.expect("a report").control
+}
+
+#[test]
+fn a_grant_option_only_counts_where_it_is_held() {
+    let mut map = map(vec![member("ana", "visitor", true, true, false)]);
+    let group = map.schemas[0].groups[0].clone();
+    let with = |name: &str, role: &str, privilege: &str, columns| ObjectGroup {
+        names: vec![name.to_string()],
+        grants: vec![MapGrant {
+            role: Some(role.to_string()),
+            privileges: [privilege.to_string()].into(),
+            grantable: [privilege.to_string()].into(),
+            columns,
+        }],
+        ..group.clone()
+    };
+    map.schemas[0].groups = vec![
+        with("t1", "ana", "SELECT", false),
+        with("t2", "ana", "UPDATE", false),
+        with("t3", "ana", "SELECT", true),
+        with("t4", "ana", "SELECT", false),
+    ];
+    let grants = control(map).grants.into_iter();
+    let found: Vec<_> = grants
+        .map(|grant| (grant.mask, grant.columns, grant.places))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (bits::SELECT, false, vec![0, 3]),
+            (bits::UPDATE, false, vec![1]),
+            (bits::SELECT, true, vec![2]),
+        ]
+    );
+}
+
+#[test]
+fn a_second_way_to_a_grant_option_adds_what_the_first_lacks() {
+    let mut map = map(vec![
+        member("ana", "visitor", true, true, false),
+        member("ana", "reader", true, true, false),
+    ]);
+    let grant = |role: &str, privilege: &str| MapGrant {
+        role: Some(role.to_string()),
+        privileges: [privilege.to_string()].into(),
+        grantable: [privilege.to_string()].into(),
+        columns: false,
+    };
+    map.schemas[0].groups[0].grants = vec![grant("ana", "SELECT"), grant("reader", "UPDATE")];
+    let masks: Vec<u16> = control(map).grants.iter().map(|grant| grant.mask).collect();
+    assert_eq!(masks, [bits::SELECT, bits::UPDATE]);
+}
+
+#[test]
+fn grant_options_on_functions_and_servers_keep_to_their_object() {
+    let with = |kind: GroupKind, name: &str, privilege: &str, grantable: bool| {
+        let privileges = std::collections::BTreeSet::from([privilege.to_string()]);
+        ObjectGroup {
+            kind,
+            names: vec![name.to_string()],
+            owner: Some("owner".to_string()),
+            row_security: false,
+            as_owner: false,
+            grants: vec![MapGrant {
+                role: Some("ana".to_string()),
+                grantable: if grantable {
+                    privileges.clone()
+                } else {
+                    Default::default()
+                },
+                privileges,
+                columns: false,
+            }],
+        }
+    };
+    let mut map = map(vec![member("ana", "visitor", true, true, false)]);
+    map.schemas[0].groups = vec![
+        with(GroupKind::Tables, "t", "SELECT", true),
+        with(GroupKind::Functions, "f()", "EXECUTE", false),
+        with(GroupKind::Functions, "g()", "EXECUTE", true),
+    ];
+    map.servers = vec![
+        with(GroupKind::ForeignServers, "one", "USAGE", true),
+        with(GroupKind::ForeignServers, "two", "USAGE", false),
+    ];
+    let access = Access::new(map);
+    let grants = |schema| {
+        let why = access.explain(0, schema, None, Lens::Control);
+        let grants = why.expect("a report").control.grants.into_iter();
+        grants
+            .map(|grant| (grant.mask, grant.places))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        grants(0),
+        [(bits::SELECT, vec![0]), (bits::EXECUTE, vec![2])]
+    );
+    assert_eq!(grants(1), [(bits::USAGE, vec![0])]);
+}
+
+#[test]
+fn whoever_is_given_a_role_may_bring_the_rest() {
+    let needs = |map: AccessMap| {
+        let hands = control(map).hands;
+        hands.first().map(|hand| (hand.role.clone(), hand.needs))
+    };
+    // `reader` has no USAGE, but `visitor` does and can be made a member.
+    let hands_out_reader = map(vec![member("ana", "reader", false, false, true)]);
+    assert_eq!(
+        cell(hands_out_reader.clone()).control,
+        bits::HANDS_OUT,
+        "the square has to say so too"
+    );
+    assert_eq!(
+        needs(hands_out_reader.clone()),
+        Some(("reader".to_string(), Some(Needs::Usage)))
+    );
+    // Without anyone to bring it, the role gives nothing.
+    let mut nobody = hands_out_reader;
+    nobody.schemas[0].usage.clear();
+    assert_eq!(needs(nobody), None);
+
+    // The other way around, `visitor` gives `reader` the USAGE it lacks.
+    let hands_out_visitor = map(vec![member("ana", "visitor", false, false, true)]);
+    assert_eq!(
+        needs(hands_out_visitor),
+        Some(("visitor".to_string(), Some(Needs::Privileges)))
+    );
+    let hands_out_owner = map(vec![member("ana", "owner", false, false, true)]);
+    assert_eq!(
+        needs(hands_out_owner),
+        Some(("owner".to_string(), Some(Needs::Nothing)))
+    );
+}
+
+#[test]
+fn creators_without_default_privileges_are_named() {
+    let mut map = map(vec![member("ana", "visitor", true, true, false)]);
+    map.schemas[0].create.insert(Some("visitor".to_string()));
+    map.schemas[0].future = vec![NewTables {
+        creator: "owner".to_string(),
+        grants: Vec::new(),
+    }];
+    let others = |map| Access::new(map).view().schemas.remove(0).other_creators;
+    assert_eq!(others(map.clone()).names, ["ana", "visitor"]);
+    map.schemas[0].create.insert(None);
+    assert_eq!(others(map).count, 3);
+}
+
+#[test]
+fn a_review_file_says_which_access_it_is_about() {
+    let state = |mut file: serde_json::Value, source: &str| {
+        let graph = json!({"meta": {"source": source}, "nodes": [], "edges": []});
+        if file.is_null() {
+            file = graph;
+        } else {
+            file["recorded"] = json!({"visual": graph});
+        }
+        from_review(file)
+            .expect("a graph")
+            .recorded
+            .expect("a source")
+    };
+    let review = json!({
+        "provenance": {"target_label": "orders", "captured_at": "2026-12-16T02:06:23Z"},
+        "context": {"mode": "additive"},
+    });
+    let after = state(review.clone(), "desired");
+    assert_eq!(after.state, RecordedState::AfterPlan);
+    assert_eq!(after.target.as_deref(), Some("orders"));
+    assert_eq!(after.mode.as_deref(), Some("additive"));
+    assert_eq!(state(review, "current").state, RecordedState::Current);
+    // What `pgroles graph` writes.
+    assert_eq!(state(json!(null), "desired").state, RecordedState::Declared);
+    assert_eq!(state(json!(null), "current").state, RecordedState::Current);
+    assert_eq!(state(json!(null), "else").state, RecordedState::Unknown);
 }

@@ -321,6 +321,7 @@ fn small() -> AccessMap {
             },
         ],
         vague: false,
+        recorded: None,
     }
 }
 
@@ -479,5 +480,6 @@ fn large() -> AccessMap {
         schemas,
         servers: Vec::new(),
         vague: false,
+        recorded: None,
     }
 }

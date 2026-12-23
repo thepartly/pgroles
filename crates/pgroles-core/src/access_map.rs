@@ -19,8 +19,9 @@ use serde::{Deserialize, Serialize};
 use crate::visual::EdgeKind;
 
 pub use evaluate::{
-    Access, AccessView, Cell, Control, Grantable, HandsOut, Lens, LoginReport, LoginView, Owned,
-    PlaceReport, PlaceView, Reach, Reason, ReasonKind, Route, SchemaView, bits,
+    Access, AccessView, Cell, Control, Grantable, HandsOut, Lens, LoginReport, LoginView, Needs,
+    OtherCreators, Owned, PlaceReport, PlaceView, Reach, Reason, ReasonKind, Route, SchemaView,
+    bits,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +38,32 @@ pub struct AccessMap {
     /// Whether this comes from a review file, which names no tables or owners. A
     /// grant on one table then looks the same as a grant on all of them.
     pub vague: bool,
+    /// What a file says it recorded. `None` when this was read from a database.
+    pub recorded: Option<Recorded>,
+}
+
+/// Which access a file describes. Only `Current` is about what a database allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordedState {
+    /// What a database would allow once a plan has run.
+    AfterPlan,
+    /// What a manifest declares, whatever the database has.
+    Declared,
+    Current,
+    /// The file doesn't say.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Recorded {
+    pub state: RecordedState,
+    /// What the review calls its database.
+    pub target: Option<String>,
+    pub captured_at: Option<String>,
+    /// The mode of the plan. Not every mode takes access away.
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,8 +189,10 @@ fn is_public(name: &str) -> bool {
 
 /// Reads the graph in a review file.
 ///
-/// It doesn't say who may use a schema, so everyone is taken to.
+/// It doesn't say who may use a schema or whether a member may `SET ROLE`, so
+/// everyone is taken to. Whoever shows the map has to say so.
 pub fn from_review(file: serde_json::Value) -> Result<AccessMap, NotAReview> {
+    let recorded = recorded(&file);
     let graph = file.pointer("/recorded/visual").cloned().unwrap_or(file);
     let Graph { nodes, edges } = serde_json::from_value(graph).map_err(|_| NotAReview)?;
     let grantee = |id: &str| {
@@ -258,5 +287,34 @@ pub fn from_review(file: serde_json::Value) -> Result<AccessMap, NotAReview> {
             .collect(),
         servers: Vec::new(),
         vague: true,
+        recorded: Some(recorded),
     })
+}
+
+fn recorded(file: &serde_json::Value) -> Recorded {
+    let text = |pointer: &str| {
+        let found = file.pointer(pointer).and_then(serde_json::Value::as_str);
+        found.map(str::to_string)
+    };
+    // The graph in a review calls itself desired, but it is the database as the
+    // plan leaves it. The two differ where the mode keeps what isn't declared.
+    let state = if let Some(source) = text("/recorded/visual/meta/source") {
+        match source.as_str() {
+            "desired" => RecordedState::AfterPlan,
+            "current" => RecordedState::Current,
+            _ => RecordedState::Unknown,
+        }
+    } else {
+        match text("/meta/source").as_deref() {
+            Some("desired") => RecordedState::Declared,
+            Some("current") => RecordedState::Current,
+            _ => RecordedState::Unknown,
+        }
+    };
+    Recorded {
+        state,
+        target: text("/provenance/target_label"),
+        captured_at: text("/provenance/captured_at"),
+        mode: text("/context/mode"),
+    }
 }

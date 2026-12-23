@@ -526,7 +526,7 @@ impl Ui {
             return Ok(PlanSql {
                 sql: string_at(plan, "status.sqlInline").unwrap_or_default(),
                 complete: false,
-                altered: false,
+                check: SqlCheck::Unknown,
             });
         }
         let sql = match select_plan_sql(plan).map_err(Refused::unreadable)? {
@@ -539,11 +539,15 @@ impl Ui {
         };
         // The preview can be in a ConfigMap, which others may be able to edit.
         let recorded = string_at(plan, "status.redactedSqlHash");
-        let altered = recorded.is_some_and(|recorded| recorded != sha256_hex(&sql));
+        let check = match recorded {
+            None => SqlCheck::Unknown,
+            Some(recorded) if recorded == sha256_hex(&sql) => SqlCheck::Matches,
+            Some(_) => SqlCheck::Altered,
+        };
         Ok(PlanSql {
             sql,
             complete: true,
-            altered,
+            check,
         })
     }
 }
@@ -560,8 +564,16 @@ struct PlanSql {
     sql: String,
     /// False when the operator could only store the start of it.
     complete: bool,
-    /// True when it is not what the operator recorded.
-    altered: bool,
+    check: SqlCheck,
+}
+
+/// How a preview compares with the hash that the operator recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SqlCheck {
+    Matches,
+    Altered,
+    /// There is no hash of this text to compare with.
+    Unknown,
 }
 
 // ---------------------------------------------------------------------------
@@ -778,7 +790,14 @@ async fn overview(State(ui): State<Arc<Ui>>, Path(namespace): Path<String>) -> A
             name: None,
         });
         let (may_decide, may_delete) = futures::join!(may_decide, may_delete);
-        view::request(request, &ui.user, may_decide, may_delete)
+        view::request(
+            request,
+            policies.as_deref().unwrap_or_default(),
+            requests.as_deref().unwrap_or_default(),
+            &ui.user,
+            may_decide,
+            may_delete,
+        )
     });
     let may_create = ui.may(Right {
         namespace: namespace.clone(),
@@ -812,7 +831,11 @@ async fn plan_sql(
         "uid": string_at(&plan, "metadata.uid"),
         "sql": found.sql,
         "complete": found.complete,
-        "altered": found.altered,
+        "altered": found.check == SqlCheck::Altered,
+        "verified": found.check == SqlCheck::Matches,
+        // Of the text above. An approval has to name it.
+        "hash": sha256_hex(&found.sql),
+        "recordedHash": string_at(&plan, "status.redactedSqlHash"),
     })))
 }
 
@@ -829,8 +852,11 @@ struct PlanDecision {
     /// The plan and the effects that were on the page.
     uid: String,
     change_digest: String,
-    /// The caller was told that the page could not show all of the SQL, and
-    /// decides all the same.
+    /// The hash of the SQL that was on the page, if there was any.
+    #[serde(default)]
+    sql_hash: Option<String>,
+    /// The caller was told that the page could not show all of the SQL, or not
+    /// check it, and decides all the same.
     #[serde(default)]
     without_sql: bool,
 }
@@ -927,7 +953,7 @@ impl Shown<'_> {
             } => {
                 check_plan(object, decision)?;
                 if decision.approved {
-                    check_sql_was_seen(ui, namespace, object, decision.without_sql).await?;
+                    check_sql_was_seen(ui, namespace, object, decision).await?;
                 }
                 Ok(decision_condition(
                     decision.approved,
@@ -999,23 +1025,42 @@ async fn decide_plan(
 }
 
 /// An approval is of what the caller read. An altered preview is never that.
-/// Without a full preview, they must have said that they know.
+/// Without a full preview that can be checked, they must have said that they know.
 async fn check_sql_was_seen(
     ui: &Ui,
     namespace: &str,
     plan: &Value,
-    without_sql: bool,
+    decision: &PlanDecision,
 ) -> Result<(), Refused> {
     match ui.sql(namespace, plan).await {
-        Ok(found) if found.altered => Err(Refused::changed(
+        Ok(found) if found.check == SqlCheck::Altered => Err(Refused::changed(
             "The stored SQL is not what the operator recorded for this plan, so it can't be \
              approved here.",
         )),
-        Ok(found) if found.complete => Ok(()),
-        _ if without_sql => Ok(()),
-        Ok(_) => Err(Refused::changed(
+        // The preview and its recorded hash can both change under one digest,
+        // so matching each other does not make them what the caller read.
+        Ok(found)
+            if decision
+                .sql_hash
+                .as_ref()
+                .is_some_and(|shown| *shown != sha256_hex(&found.sql)) =>
+        {
+            Err(Refused::changed(
+                "The SQL of this plan is not what you looked at. Nothing was decided.",
+            ))
+        }
+        _ if decision.without_sql => Ok(()),
+        Ok(_) if decision.sql_hash.is_none() => Err(Refused::changed(
+            "The SQL of this plan was not on the page. Nothing was decided.",
+        )),
+        Ok(found) if !found.complete => Err(Refused::changed(
             "Only the start of this plan's SQL could be shown. Nothing was decided.",
         )),
+        Ok(found) if found.check == SqlCheck::Unknown => Err(Refused::changed(
+            "The operator recorded no hash for this plan's SQL, so it could not be checked. \
+             Nothing was decided.",
+        )),
+        Ok(_) => Ok(()),
         Err(refused) => Err(Refused::changed(format!(
             "The SQL of this plan could not be read: {}",
             refused.message

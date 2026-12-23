@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::Serialize;
 
-use super::{AccessMap, GroupKind, MapGrant, MapMembership, MapSchema, ObjectGroup};
+use super::{AccessMap, GroupKind, MapGrant, MapMembership, MapSchema, ObjectGroup, Recorded};
 
 /// The bits of a mask, for privileges and for control.
 pub mod bits {
@@ -280,13 +280,27 @@ pub struct SchemaView {
     /// Who can create tables in it. `None` is `PUBLIC`.
     pub create: BTreeSet<Option<String>>,
     pub places: Vec<PlaceView>,
+    #[serde(rename = "otherCreators")]
+    pub other_creators: OtherCreators,
 }
+
+/// Roles that can create tables in a schema but have no place for their next
+/// one. No default privileges apply to them, so only the creator gets access.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct OtherCreators {
+    pub count: usize,
+    /// The first of them. Where `PUBLIC` can create there may be hundreds.
+    pub names: Vec<String>,
+}
+
+const NAMED_CREATORS: usize = 20;
 
 /// Everything that a map of all logins and schemas shows.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccessView {
     pub vague: bool,
+    pub recorded: Option<Recorded>,
     pub logins: Vec<LoginView>,
     /// Logins that may not connect to this database.
     pub shut_out: Vec<String>,
@@ -324,7 +338,21 @@ pub struct Grantable {
     #[serde(flatten)]
     pub route: Route,
     pub mask: u16,
+    /// Whether this covers only some columns.
+    pub columns: bool,
+    /// Where it can give all of `mask`.
     pub places: Vec<usize>,
+}
+
+/// What whoever is given a role must have already for it to give access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Needs {
+    Nothing,
+    /// The role has privileges on what is there, but no `USAGE` on the schema.
+    Usage,
+    /// The role has `USAGE` on the schema, but no privileges on what is there.
+    Privileges,
 }
 
 /// A role that a login can give to others, and to itself unless `others`.
@@ -339,6 +367,8 @@ pub struct HandsOut {
     /// The role it would have to give itself first.
     pub via: Option<String>,
     pub others: bool,
+    /// In the schema that was asked about. `None` when none was.
+    pub needs: Option<Needs>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -397,6 +427,10 @@ pub struct Access {
     /// What each role can do as itself, and without what everyone can.
     own: Vec<Holdings>,
     given: Vec<Holdings>,
+    /// Who could be given a role to complete their access, by schema: those
+    /// with `USAGE` as themselves, and by place those with only privileges.
+    users: Vec<Vec<RoleId>>,
+    shut_out: Vec<Vec<Vec<RoleId>>>,
     login_ids: Vec<RoleId>,
     logins: Vec<LoginView>,
 }
@@ -581,6 +615,8 @@ impl Access {
             above: Vec::new(),
             own: Vec::new(),
             given: Vec::new(),
+            users: Vec::new(),
+            shut_out: Vec::new(),
             login_ids,
             logins: Vec::new(),
             map,
@@ -602,6 +638,7 @@ impl Access {
                 .above
                 .push(above.into_iter().map(|(role, _)| role).collect());
         }
+        access.find_recipients();
         access.logins = access
             .login_ids
             .iter()
@@ -659,17 +696,73 @@ impl Access {
         })
     }
 
-    /// Whether handing out a role gives access to a place, or with no place to
-    /// the schema itself, beyond what everyone has.
-    fn gives_access(&self, role: RoleId, schema: usize, place: Option<usize>) -> bool {
-        let Some(given) = self.given[role].get(&schema) else {
-            return false;
-        };
-        given.owns
-            || place.is_some_and(|place| {
-                let held = given.places[place];
-                self.uses(role, schema) && (held.mask | held.columns != 0 || held.owns)
-            })
+    fn find_recipients(&mut self) {
+        self.users = vec![Vec::new(); self.kinds.len()];
+        self.shut_out = self
+            .kinds
+            .iter()
+            .map(|places| vec![Vec::new(); places.len()])
+            .collect();
+        // PostgreSQL's own roles have something in every schema. Those that are
+        // in them count, and the roles themselves are nobody.
+        for role in (PUBLIC + 1..self.names.len())
+            .filter(|&role| !self.superuser[role] && !self.names[role].starts_with("pg_"))
+        {
+            for (&schema, held) in &self.own[role] {
+                if held.usage {
+                    self.users[schema].push(role);
+                    continue;
+                }
+                for (place, held) in held.places.iter().enumerate() {
+                    if held.mask | held.columns != 0 || held.owns {
+                        self.shut_out[schema][place].push(role);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same for a role and for those that whoever is given it can switch to.
+    /// `SET ROLE` leaves behind what they had, so those have to give all of it.
+    fn gives_access_in_all(
+        &self,
+        role: RoleId,
+        schema: usize,
+        place: Option<usize>,
+    ) -> Option<Needs> {
+        let switched = self.switchable[role]
+            .iter()
+            .filter_map(|&(other, _)| self.gives_access(other, schema, place))
+            .filter(|needs| *needs == Needs::Nothing);
+        self.gives_access(role, schema, place)
+            .into_iter()
+            .chain(switched)
+            .min()
+    }
+
+    /// Whether handing out a role can give someone access to a place, or with no
+    /// place to the schema itself, beyond what everyone has.
+    fn gives_access(&self, role: RoleId, schema: usize, place: Option<usize>) -> Option<Needs> {
+        let given = self.given[role].get(&schema)?;
+        if given.owns {
+            return Some(Needs::Nothing);
+        }
+        let held = given.places[place?];
+        // PostgreSQL refuses memberships in a circle.
+        let is_open = |other: &RoleId| !self.above[role].contains(other);
+        if held.mask | held.columns != 0 || held.owns {
+            if self.uses(role, schema) {
+                Some(Needs::Nothing)
+            } else {
+                self.users[schema]
+                    .iter()
+                    .any(is_open)
+                    .then_some(Needs::Usage)
+            }
+        } else {
+            let mut waiting = self.shut_out[schema][place?].iter();
+            (given.usage && waiting.any(is_open)).then_some(Needs::Privileges)
+        }
     }
 
     fn uses(&self, role: RoleId, schema: usize) -> bool {
@@ -848,23 +941,29 @@ impl Access {
                 held.extend(self.inherited[handing.role].iter().map(|&(role, _)| role));
             }
             let switchable = self.switchable[handing.role].iter().map(|&(role, _)| role);
-            for role in [handing.role].into_iter().chain(switchable) {
-                if !handing.others {
-                    others.insert(role);
-                }
-                for &schema in self.given[role].keys() {
-                    let reach = at(self, &mut view.reach, schema);
-                    let cells = reach.places.iter_mut().enumerate();
-                    let cells = cells.map(|(place, cell)| (Some(place), cell));
-                    for (place, cell) in [(None, &mut reach.schema)].into_iter().chain(cells) {
-                        if !self.gives_access(role, schema, place) {
-                            continue;
-                        }
-                        if handing.set.is_some() {
-                            cell.control_set |= bits::HANDS_OUT;
-                        } else {
-                            cell.control |= bits::HANDS_OUT;
-                        }
+            let roles: Vec<RoleId> = [handing.role].into_iter().chain(switchable).collect();
+            if !handing.others {
+                others.extend(&roles);
+            }
+            let schemas: BTreeSet<usize> = roles
+                .iter()
+                .flat_map(|&role| self.given[role].keys().copied())
+                .collect();
+            for schema in schemas {
+                let reach = at(self, &mut view.reach, schema);
+                let cells = reach.places.iter_mut().enumerate();
+                let cells = cells.map(|(place, cell)| (Some(place), cell));
+                for (place, cell) in [(None, &mut reach.schema)].into_iter().chain(cells) {
+                    if self
+                        .gives_access_in_all(handing.role, schema, place)
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    if handing.set.is_some() {
+                        cell.control_set |= bits::HANDS_OUT;
+                    } else {
+                        cell.control |= bits::HANDS_OUT;
                     }
                 }
             }
@@ -953,6 +1052,7 @@ impl Access {
             createrole: handing.holder.is_none(),
             via: self.name(handing.via),
             others: handing.others,
+            needs: None,
         }
     }
 
@@ -1025,7 +1125,9 @@ impl Access {
             lens => lens,
         };
         let wanted = self.places(schema, place, lens);
-        let (mut owned, mut passed_on) = (BTreeSet::new(), BTreeSet::new());
+        let mut owned = BTreeSet::new();
+        // Per place, as an option on one table says nothing about another.
+        let mut passed_on: BTreeMap<usize, u16> = BTreeMap::new();
         let mut found = Control::default();
         for way in ways {
             for hold in &self.schema_holds[way.role] {
@@ -1042,7 +1144,7 @@ impl Access {
             if !self.uses(way.acts_as, schema) {
                 continue;
             }
-            let (mut owns, mut passes_on, mut mask) = (Vec::new(), Vec::new(), 0);
+            let (mut owns, first) = (Vec::new(), found.grants.len());
             for hold in &self.holds[way.role] {
                 if hold.schema != schema || !wanted.contains(&hold.place) {
                     continue;
@@ -1050,9 +1152,25 @@ impl Access {
                 if hold.owns && owned.insert(hold.place) {
                     owns.push(hold.place);
                 }
-                if hold.grantable != 0 && passed_on.insert(hold.place) {
-                    passes_on.push(hold.place);
-                    mask |= hold.grantable;
+                let passed_on = passed_on.entry(hold.place).or_default();
+                let mask = hold.grantable & !*passed_on;
+                if mask == 0 {
+                    continue;
+                }
+                let columns = hold.kind == ReasonKind::Columns;
+                // The whole table may still come from elsewhere.
+                if !columns {
+                    *passed_on |= mask;
+                }
+                let mut same = found.grants[first..].iter_mut();
+                match same.find(|grant| grant.mask == mask && grant.columns == columns) {
+                    Some(grant) => grant.places.push(hold.place),
+                    None => found.grants.push(Grantable {
+                        route: self.route(way),
+                        mask,
+                        columns,
+                        places: vec![hold.place],
+                    }),
                 }
             }
             if !owns.is_empty() {
@@ -1061,27 +1179,20 @@ impl Access {
                     places: owns,
                 });
             }
-            if !passes_on.is_empty() {
-                found.grants.push(Grantable {
-                    route: self.route(way),
-                    mask,
-                    places: passes_on,
-                });
-            }
         }
         found.hands = self
             .hands_out(login)
             .into_iter()
-            .filter(|handing| {
-                let switchable = self.switchable[handing.role].iter().map(|&(role, _)| role);
-                [handing.role].into_iter().chain(switchable).any(|role| {
-                    self.gives_access(role, schema, None)
-                        || wanted
-                            .iter()
-                            .any(|&place| self.gives_access(role, schema, Some(place)))
+            .filter_map(|handing| {
+                let places = [None].into_iter().chain(wanted.iter().copied().map(Some));
+                let needs = places
+                    .filter_map(|place| self.gives_access_in_all(handing.role, schema, place))
+                    .min()?;
+                Some(HandsOut {
+                    needs: Some(needs),
+                    ..self.handing(handing)
                 })
             })
-            .map(|handing| self.handing(handing))
             .collect();
         found
     }
@@ -1153,10 +1264,34 @@ impl Access {
         })
     }
 
+    fn other_creators(&self, schema: usize) -> OtherCreators {
+        let listed: BTreeSet<&str> = self.map.schemas[schema]
+            .future
+            .iter()
+            .map(|new| new.creator.as_str())
+            .collect();
+        // The ids of the roles of the map come first, in their order.
+        let others = (PUBLIC + 1..).zip(&self.map.roles).filter(|(id, role)| {
+            !role.superuser
+                && !role.name.starts_with("pg_")
+                && !listed.contains(role.name.as_str())
+                && self.own[*id].get(&schema).is_some_and(|held| held.create)
+        });
+        let mut found = OtherCreators::default();
+        for (_, role) in others {
+            found.count += 1;
+            if found.names.len() < NAMED_CREATORS {
+                found.names.push(role.name.clone());
+            }
+        }
+        found
+    }
+
     pub fn view(&self) -> AccessView {
         let roles = &self.map.roles;
         AccessView {
             vague: self.map.vague,
+            recorded: self.map.recorded.clone(),
             logins: self.logins.clone(),
             shut_out: roles
                 .iter()
@@ -1168,8 +1303,9 @@ impl Access {
                 .schemas
                 .iter()
                 .enumerate()
-                .map(|(s, schema)| SchemaView {
-                    name: (s < self.named_schemas).then(|| schema.name.clone()),
+                .map(|(number, schema)| SchemaView {
+                    other_creators: self.other_creators(number),
+                    name: (number < self.named_schemas).then(|| schema.name.clone()),
                     owner: schema.owner.clone(),
                     create: schema.create.clone(),
                     places: schema
