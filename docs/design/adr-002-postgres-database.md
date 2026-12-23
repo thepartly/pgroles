@@ -152,8 +152,19 @@ We will:
      attribute in `roleAttributes`.
    - Membership in a role needs the role's lifecycle to be claimed by the same
      policy.
+   - A role named as the owner of a schema or of default privileges must be
+     claimed by the same policy, or listed for that schema in the delegation.
+     Decision 5 gives the executor membership in owner roles, so an unchecked
+     name would hand it another team's authority.
    - Database-level grants need the grantee's lifecycle to be claimed by the
-     same policy. `PUBLIC` stays with the database owner.
+     same policy. `PUBLIC`, `CREATE` on the database, default privileges that
+     name no schema, and privileges on objects outside any schema, such as
+     foreign servers and wrappers, stay with the database owner, who may
+     delegate them by exact object.
+   - Claiming a role that already exists checks what it already has. If it
+     holds attributes or memberships the delegation would not allow, directly
+     or inherited, the policy is rejected until the database owner adopts the
+     role.
    - A policy may grant on what it was delegated to any role. Billing can
      grant `SELECT` to the platform's `team_payments` and `REFERENCES` to
      `shipping_migrator`, and several policies may grant to one `app_runtime`.
@@ -185,7 +196,7 @@ We will:
 3. **Resolve conflicts by precedence, and keep serving a policy's last
    accepted content when a newer edit is rejected.** Policies are admitted
    oldest first by `creationTimestamp`, then namespace and name. A policy that
-   collides with an older one is rejected alone (`Accepted=False`, reason
+   collides with one already admitted is rejected alone (`Accepted=False`, reason
    `Conflicted`). A rejected edit leaves the policy's previously accepted
    generation composed (`Retained`), the way a Deployment keeps its old
    ReplicaSet when a rollout fails.
@@ -196,12 +207,12 @@ We will:
    recorded before the composed policy is patched, so a failed write cannot
    lose it.
 
-   Precedence is by age, not by who claimed first. An older policy that newly
-   claims a role a younger one serves takes it, and the younger one is
-   rejected whole, with nothing retained. Deleting an older policy can let a
-   policy it blocked outrank one accepted after it. Policies created in the
-   same second of `creationTimestamp` are ordered by namespace and name.
-   Delegations limit all three to policies delegated the same names.
+   Age decides only between policies claiming something nobody holds. An
+   accepted claim is kept until it is released (decision 7): an older policy
+   that newly claims a role a younger one serves is the one rejected, and
+   deleting a policy does not hand its claims, or anyone else's, to a policy
+   it blocked. Policies created in the same second of `creationTimestamp` are
+   ordered by namespace and name.
 
    Rationale: blocking both policies fails D2. Precedence alone is not enough:
    in the prototype, a rejected squatter that redefined `billing_api` with
@@ -210,8 +221,9 @@ We will:
    `ALTER ROLE "billing_api" SUPERUSER`. Retaining the last accepted content
    keeps the owner's claims in place while its edit is broken. Model checking
    (see More information) found three paths where the prototype loses retained
-   content, which the second paragraph closes, and the consequences of
-   ordering by age, which the third states.
+   content, which the second paragraph closes. It also showed that ordering
+   by age alone lets an older policy displace an unchanged younger one, which
+   the third closes. The prototype and the model still order by age alone.
 
 4. **Compose every accepted policy into one operator-owned `PostgresPolicy`
    per database**, named `<database>-composed` and labelled
@@ -228,7 +240,8 @@ We will:
 
 5. **Let the database owner name the executor role (`executorRole`).** The
    composed policy declares that role's inherited membership in every role
-   that owns a schema or default privileges. Each attached policy's status
+   that owns a schema or default privileges, once decision 2 has authorized
+   that owner. Each attached policy's status
    names the role that executed its changes (`executedBy`).
 
    Rationale: in `authoritative` mode undeclared memberships are revoked, and
@@ -248,28 +261,50 @@ We will:
    its content was applied. Per-policy readiness also keeps the door open for
    execution that is not all-or-nothing (ADR-003).
 
-7. **Losing a policy or a delegation stops management; it does not revoke.**
-   When an attached policy is deleted, or its delegation is withdrawn or
-   narrowed so that nothing it asked for is admitted, its content leaves the
-   composition. Its roles, grants and memberships stay in PostgreSQL.
+7. **Releasing a claim neither revokes nor transfers access; it freezes it
+   until someone decides.** Removing a grant from a policy that still holds
+   its delegation, or retiring a role there, is an ordinary, intended change.
+   A claim is **released** when the policy stops holding it any other way: the
+   policy is deleted, renamed or detached, it stops defining a role, or its
+   delegation is withdrawn or narrowed. Suspending a policy releases nothing.
 
-   - `PostgresDatabase` reports the roles left behind in an `OrphanedAccess`
-     condition until another policy claims or retires them. Withdrawing a
-     delegation is therefore visibly not a revocation.
-   - To remove access, a policy that holds the delegation lists the roles
-     under `retirements` before it is deleted. After that, the database owner
-     delegates the names to its own namespace and retires them there.
-   - Retained content is admitted against the current delegations, never the
-     ones it was first accepted under, so it cannot outlive a withdrawal.
+   - **Frozen.** The composed plan neither changes nor revokes what a released
+     claim covers, even when another policy still references the role.
+   - **Recorded first.** Before the claim leaves the composition, the
+     controller records it in the owner's namespace, outside the team's
+     resource. The record covers roles, attributes, memberships, grants,
+     default privileges and ownership, not only role names, and says who
+     released them. If it cannot be written, the claim is not released.
+   - **Reported.** `PostgresDatabase` reports unresolved releases in a
+     `ReleasedAccess` condition, with the principals that still have access.
+     Deleting the `PostgresDatabase` waits until they are resolved, or until
+     the owner explicitly abandons them.
+   - **Resolved explicitly by the database owner**, per claim: *transfer* it
+     to a named policy, *retain* it with a custodian and a review date, or
+     *retire* it. Retiring one grant does not need its recipient role retired.
+     A new policy, including one re-created under the same name, does not
+     inherit a released claim by asserting it.
+   - **Withdrawal stops new work.** Retained content is admitted against the
+     current delegations, never the ones it was accepted under. Before a
+     withdrawal is reported complete, plans computed under the old delegation
+     must have finished or been refused: publishing a composition checks the
+     revisions it was built from, and applying one checks them again under
+     the database lock.
    - When no policy is accepted, the controller deletes the composed policy.
-     Leaving it would keep applying content nobody is still authorized to ask
-     for.
+     Leaving it would keep applying content nobody may still ask for.
 
-   Rationale: this is what deleting a `PostgresPolicy` does today, and pgroles
-   drops roles only through `retirements`. Revoking automatically would turn
-   an accidental `kubectl delete`, or a typo in a delegation, into an outage
-   for that team. The cost is that access outlives authorization until someone
-   acts, which is why it has to be reported.
+   Rationale: revoking automatically would turn an accidental
+   `kubectl delete`, or a typo in a delegation, into an outage. Simply
+   dropping the content from the composition is no safer, because it does both
+   wrong things at once. On PostgreSQL 16 with `main` on 2026-12-23, after
+   shipping's content was removed while billing still granted to
+   `shipping_migrator`, `authoritative` and `adopt` both planned
+   `REVOKE CONNECT` from that role, because it was still inspected as an
+   external reference. An unreferenced shipping group kept its member and its
+   default privileges, so its login could read tables created afterwards while
+   `diff` reported no changes. The cost of freezing is that access outlives
+   authorization until the owner acts, and drift on it is reported but not
+   corrected.
 
 ### Reserved for ADR-003
 
@@ -302,7 +337,7 @@ outside its namespace's patterns, manages a schema facet it was not delegated,
 adds a member to another team's role, grants database privileges to a role it
 does not create, gives a role an attribute that was not delegated, or writes
 `PUBLIC` is rejected before it reaches the composed
-plan. A policy that collides with an older one is rejected alone, and a
+plan. A policy that collides with an admitted one is rejected alone, and a
 rejected edit leaves the previously accepted content in place. Teams hold no
 database credential, so they cannot bypass these checks by connecting
 directly.
@@ -358,10 +393,11 @@ delegation.
   composition or in rendering is not bounded by PostgreSQL privileges. See
   Trust model.
 - Bad, because access left by a deleted policy or a withdrawn delegation stays
-  until someone retires it (decision 7).
+  until the database owner resolves it, and needs a durable record and a way to
+  resolve it that pgroles does not have today (decision 7).
 - Bad, because users see a generated `PostgresPolicy` in listings.
-- Neutral, because precedence by creation time makes delete-and-recreate lose
-  priority, which is usually what an owner wants but can surprise.
+- Neutral, because a policy that is deleted and re-created needs the database
+  owner to transfer its claims back, which is safe but can surprise.
 - Neutral, because policies with `connection` remain, so the operator carries
   two models.
 - Neutral, because until open question 8 is decided, attached policies and CLI
@@ -377,6 +413,14 @@ delegation.
   real deployment that wants central credentials and self-service.
 - **Passwords.** An attached policy's `password` must work, or be refused, and
   never be dropped silently (open question 2).
+- **Releasing claims.** Decision 7 sets the behaviour, not the API. The record
+  of released claims, how often it is rescanned, and how an owner resolves one
+  need designing, along with a way to exclude a frozen claim from a plan.
+  `preserve_undeclared_grants` on an external role already stops the grant
+  revokes, but not membership removal.
+- **Withdrawal under concurrency.** The model must cover a delegation changing
+  while a stale composition is being published or applied (decision 7), and
+  claims that stay with their holder (decision 3).
 
 ### Confirmation
 
@@ -470,9 +514,9 @@ These tests and scripts are on the prototype branch, not on `main`, except
 Branch:
 [`prototype/postgres-database`](https://github.com/thepartly/pgroles/tree/prototype/postgres-database),
 based on `main` as of #265. Draft #267 ran it in CI and is closed; the branch
-is kept. It implements decisions 1, 2, 3 and 6, including decision 2's references and
-implicit external roles, decision 3's retention on every rejection path, and
-named delegations; of decisions 4 and 5, the composed policy and
+is kept. It implements decision 1, decision 2's delegations, references and
+implicit external roles, decision 3's retention on every rejection path with
+precedence by age alone, and decision 6; of decisions 4 and 5, the composed policy and
 `executorRole`. It is evidence for this record, not code to merge as is:
 change provenance, `executedBy`, `DanglingReference`, password Secrets in
 the attached policy's namespace and the open questions are not implemented.
@@ -486,8 +530,10 @@ Reviewing it again on 2026-12-23 found:
   declared.
 - **It does not implement the attribute rule** in decision 2: a policy
   delegated `billing_*` may set `createrole: true`.
-- **It does not implement decision 7:** the composed policy stays, and keeps
-  applying, when no attached policy is accepted.
+- **It does not implement decision 7:** released claims are not recorded or
+  frozen, and the composed policy stays, and keeps applying, when no attached
+  policy is accepted.
+- **It does not check owner roles or existing roles** as decision 2 requires.
 - **It drops passwords.** An attached policy's `password` never reaches the
   composed policy, and nothing reports it.
 - **A grant naming no schema escaped the delegation** and applied to `public`.
@@ -555,17 +601,22 @@ Attached policies (`AttachmentPrecedence.tla`):
   failed status write lost it (`AP_StatusLoss`). Decision 3 now closes all
   three, the fixed variants hold, and the prototype implements the fixes,
   each with a unit test of `plan_database` or `compose_attached`.
-- **Ordering by age** has the consequences decision 3 states: an older policy
-  can take a younger one's role by editing (`AP_StrictTakeover`,
+- **Ordering by age alone** is not enough, which is why decision 3 keeps
+  accepted claims with their holder: an older policy can take a younger one's
+  role by editing (`AP_StrictTakeover`,
   `AP_ElderKnockout`), deleting an older policy can displace an unchanged
   younger one (`AP_StableDeletion`), and same-second creation orders by name
   (`AP_Ties`).
+- **Not covered:** delegations never change in the model, and one reconcile is
+  a single atomic step. It says nothing about a stale composition published or
+  applied after a withdrawal.
 
 Independent policies (`PolicyConflictDetection.tla`, the operator on `main`):
 
 - **Holds:** a conflicting pair that starts together never both applies; after
-  an upgrade at most one applies again, and only until its peer records a
-  target; pairs sharing a Secret never apply.
+  an upgrade at most one applies again, and at most once after its peer
+  records a target, provided each policy has one reconcile in flight; pairs
+  sharing a Secret never apply.
 - **Limits, now documented in the operator architecture guide:** editing
   `spec.connection` reopens the window until the policy records again
   (`PCD_ConnEditClobber`); a Secret re-pointed at another database leaves a
@@ -581,7 +632,8 @@ Independent policies (`PolicyConflictDetection.tla`, the operator on `main`):
 2. **Passwords.** Secrets, referenced or generated, belong in the attached
    policy's namespace, but the composed policy lives in the owner's. Resolving
    a reference there would let a team name one of the owner's Secrets.
-3. **Leaving.** Decided: see decision 7.
+3. **Leaving.** Behaviour decided in decision 7; its API is open (see Before
+   this is accepted).
 4. **Consent for references.** Whether a referenced team must consent before
    others grant to its roles (as Gateway API's `ReferenceGrant` does).
 5. **Delegation selectors.** Namespace names only, or label selectors?
@@ -600,9 +652,8 @@ Independent policies (`PolicyConflictDetection.tla`, the operator on `main`):
     privilege, on one object for one role.
 11. **Executor per delegation.** ADR-003: routing, steps, partial failure,
     approval of multi-step plans, and moving existing grants to a new grantor.
-12. **Sticky claims.** Should an accepted claim survive an older policy
-    claiming it later, and an older policy's deletion? Both need acceptance
-    state recorded per claim, which retention already keeps per policy.
+12. **Sticky claims.** Decided: see decisions 3 and 7. Acceptance has to be
+    recorded per claim, where retention keeps it per policy.
 
 Questions 1 and 4 are each large enough for their own record.
 
@@ -615,7 +666,7 @@ Kubernetes Gateway API replaced `Ingress` with the same moves:
 | `Gateway`, owned by the platform team | `PostgresDatabase` |
 | `HTTPRoute` with `parentRefs` | `PostgresPolicy` with `databaseRef` |
 | `allowedRoutes` on a listener | `delegations` |
-| Oldest route wins a conflict; the loser is `Accepted=False` | Same, plus retention of the last accepted generation |
+| Oldest route wins a conflict; the loser is `Accepted=False` | Same for claims nobody holds, plus retention of the last accepted generation |
 | Status per parent | `Accepted` and `Ready` per attached policy, `status.attached` on the database |
 
 ### Steady state and migration

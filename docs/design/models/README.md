@@ -45,7 +45,7 @@ Base constants: 2 policies, 2 or 3 connection identities, 2 databases, 2 content
 | `NoStaleClobber` | The same for an apply made from a snapshot the spec has since moved past. |
 | `NoAbaClobber` | The same when a spec was edited and reverted during a reconcile. |
 | `NoMutualClobber` | (b) Upgrade start state: at most one member of a conflicting pair applies again. |
-| `LateApplyBound` | (b) Once a conflicting peer holds a trusted record for the database, a policy commits at most one more apply. |
+| `LateApplyBound` | (b) Once a conflicting peer holds a trusted record for the database, a policy commits at most one more apply, given one reconcile in flight per policy. |
 | `SameIdentityNeverApplies` | (b) A conflicting pair using the same Secret and key never applies at all. |
 | `TrustedRecordAccurate` | (c) A record that peers trust (`connection_identity` equals the spec's identity) names the database the spec points at. |
 | `NoPhantomConflict` | (c) No policy reports a conflict with a peer that does not target its database. |
@@ -71,7 +71,7 @@ Fairness: weak fairness on every reconcile step, strong fairness on taking the l
 | `PCD_CrdPrunedRemaining` | CRD not upgraded, outages | `SameIdentityNeverApplies`, `NoPhantomConflict` hold | 854,400 | 11 s |
 | `PCD_CrdPrunedRemainingLive` | CRD not upgraded, outages | `NonConflictingApplies`, `SameIdentityPairBlocks` hold | 47,232 | 10 s |
 | `PCD_ConnEdit` | `spec.connection` edits | `TrustedRecordAccurate`, `NoPhantomConflict` hold | 822,384 | 16 s |
-| `PCD_ConnEditLive` | `spec.connection` edits | `NonConflictingApplies` holds | 822,384 | 187 s |
+| `PCD_ConnEditLive` | `spec.connection` edits | `NonConflictingApplies` holds | 822,384 | 271 s |
 | `PCD_ConnEditClobber` | `spec.connection` edits | `NoClobber` **violated** | 349,576 | 7 s |
 | `PCD_Retarget` | Secret re-pointed | `TrustedRecordAccurate` **violated** | 2,061 | 1 s |
 | `PCD_RetargetPhantom` | Secret re-pointed | `NoPhantomConflict` **violated** | 23,480 | 2 s |
@@ -93,7 +93,7 @@ The liveness configurations and `PCD_ConnEdit` use `VIEW RealState`, which drops
 - Same Secret and key: neither policy ever applies (`SameIdentityNeverApplies`). The comparison needs no recorded target.
 - Different Secrets, one database: at most one of the pair applies (`NeverBothApplied`, `NoMutualClobber`). The one that applies is the one whose `List` ran before the other's `Record`.
 - Upgrade (`PCD_UpgradeWindow`, 6 states): `Start(p1)`, `Record(p1)`, `List(p1)` sees no record for `p2`, `TryLockOk(p1)`, `Commit(p1)`. `p1` applies over `p2`'s existing work once more. `p2` never applies again.
-- "Once" is exact only after the peer records: from then on the winner commits at most one more apply, the reconcile that had already listed (`LateApplyBound`). Before the peer records there is no bound. A peer that cannot connect never records, so the winner keeps applying, and the peer applies nothing. When the peer later connects, both end in `ConflictingPolicy` (`ConflictingPairBlocks`).
+- "Once" is exact only after the peer records: from then on the winner commits at most one more apply, the reconcile that had already listed (`LateApplyBound`). The model gives each policy one reconcile at a time; two operator replicas could each have listed already, and would then commit one late apply each. Before the peer records there is no bound. A peer that cannot connect never records, so the winner keeps applying, and the peer applies nothing. When the peer later connects, both end in `ConflictingPolicy` (`ConflictingPairBlocks`).
 - Both members of a pair can each apply in these cases only: CRD not upgraded, `spec.connection` re-pointed (below), or a reconcile working from a superseded snapshot (below).
 
 **(c) Stale targets.**
@@ -103,7 +103,7 @@ The liveness configurations and `PCD_ConnEdit` use `VIEW RealState`, which drops
 - The guard does not cover a Secret whose contents change (`PCD_RetargetPhantom`, 7 states). The identity is namespace/Secret/key, so the record stays trusted while it names the old database. `p1` and `p2` record `d1`; `p1`'s Secret is re-pointed to `d2`; `p2` lists and reports a conflict with `p1`, which no longer targets `d1`. `PCD_RetargetLive` shows the block lasts for as long as `p1` cannot reconnect: nothing clears `resolved_database_target` on a failed reconcile (`mark_reconcile_failure_status` does not touch it).
 - A stale-but-trusted record does not let anyone clobber live work (`PCD_RetargetClobber` holds): the re-pointed policy re-records before it lists.
 
-**(d) Liveness.** Both properties hold for fresh and upgraded policies, with outages. `NonConflictingApplies` needs `LockFair`: without it TLC finds a schedule where one policy reaches the try-lock only while a non-conflicting peer on the same database holds it (`PCD_Starvation`). The operator's jittered requeue makes that schedule unlikely, not impossible.
+**(d) Liveness.** Both properties hold for fresh and upgraded policies, with outages. `NonConflictingApplies` asks for repeated applies, not a lasting `Ready`, which one apply is enough to leave behind. `NonConflictingApplies` needs `LockFair`: without it TLC finds a schedule where one policy reaches the try-lock only while a non-conflicting peer on the same database holds it (`PCD_Starvation`). The operator's jittered requeue makes that schedule unlikely, not impossible.
 
 **CRD not upgraded.** The API server prunes the status field, so no peer ever has a record. Policies through different Secrets both apply forever (`PCD_CrdPruned`, 11 states) and never report the conflict. What remains is the pre-PR guarantee: same-Secret pairs are detected and never apply, nobody sees a phantom conflict, non-conflicting policies apply.
 
@@ -197,7 +197,7 @@ Switches: `Retention`, `ProfilesBypass` (the `profiles` pre-check in `database.r
 
 Model 1:
 
-- Several operator replicas reconciling one policy at once. Records are idempotent, so this should add no behaviours; not checked.
+- Several operator replicas reconciling one policy at once. This weakens `LateApplyBound` to one late apply per replica, by reasoning rather than by checking.
 - `WATCH_NAMESPACE`-scoped installs, suspend, observe mode, plan approval, policy deletion.
 - A server that reports neither `system_identifier` nor an address (`from_server` returns `None`). It behaves like the CRD-not-upgraded case for that policy.
 - By code reading only: `resolved_database_target` is `skip_serializing_if = "Option::is_none"` and `update_status` sends a JSON merge patch, so a `None` result cannot clear a previously stored target.
@@ -205,7 +205,9 @@ Model 1:
 
 Model 2:
 
-- Delegation changes. Scope is a fixed property of the content.
+- Delegation changes. Scope is a fixed property of the content, so nothing here covers withdrawing a delegation.
+- Interleaving inside a reconcile. Listing, composing and publishing are one atomic step, so a stale writer publishing after a withdrawal, or the composed policy committing an old plan, is not covered.
+- ADR-002's current decisions 3 and 7. The model orders by age alone; it has no claims that stay with their holder and no released claims.
 - Schema facets, grants and revoke reach. Roles stand for anything claimed exclusively.
 - A reconcile that reads a stale cached `PostgresDatabase` status. `reconcile_database` takes `previous` from the reflector's copy; `AllowStatusLoss` covers only the lost write.
 - The composed policy's own reconcile and the `Ready` mirroring.

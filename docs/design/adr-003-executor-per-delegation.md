@@ -1,7 +1,7 @@
 # ADR-003: Run each delegation as its own PostgreSQL role
 
 - **Status:** Proposed
-- **Date:** 2026-11-12
+- **Date:** 2026-11-12, revised 2026-12-23
 - **Decision-makers:** pgroles maintainers
 - **Consulted:** operators running shared databases (see the discussion on
   #264)
@@ -63,8 +63,9 @@ precedence and status?
 ## Decision outcome
 
 Chosen option: **2, one generated policy per executor**, routed by
-provenance, because it meets E1 to E6 and reuses the reconciler (E7), so the
-PostgreSQL boundary can be tested before any reconciler change. Option 1
+provenance, because it meets E1 to E6 and reuses most of the reconciler (E7).
+It does need scope in conflict detection and a new approval encoding first
+(items 6 and 8). Option 1
 remains the candidate if option 2's eventual ordering proves unworkable (see
 Confirmation). Option 3 is rejected because it fails E1 and E2 by design.
 
@@ -142,7 +143,8 @@ We will:
    composed policy declare the owner executor's inherited membership in owner
    roles. Here, for each delegation with an executor, the owner's policy also
    declares that executor's inherited membership in the owner roles of the
-   delegation's own schemas, and `ADMIN OPTION` on its roles if it manages
+   delegation's own schemas, as authorized by ADR-002 decision 2, and
+   `ADMIN OPTION` on its roles if it manages
    `memberships`. These edges are the full statement of what a team executor
    can do: whatever the owner roles of its own schemas can do, and nothing
    else.
@@ -150,11 +152,18 @@ We will:
 6. **Execute through one generated `PostgresPolicy` per identity.** The
    controller emits `<database>-composed` for the owner's connection and
    `<database>-composed-<delegation>` for each delegation with an executor.
-   Each is an ordinary policy with its own connection, restricted to the
-   changes attributed to its identity, using the managed-scope inspection and
-   change-surface checks that bundles already have. The existing reconciler
-   runs each one unchanged: its own inspect, plan, approval, transaction and
-   status. A team policy whose roles do not exist yet fails and retries until
+   Each has its own connection and is restricted to the changes attributed to
+   its identity. That scope is part of the generated policy, and conflict
+   detection, inspection and execution all have to honour it.
+
+   Today they would not. The operator compares policies on one database by
+   what each could revoke or remove. When the owner's policy defines
+   `billing_reader` and the billing schema, and a second policy holds only a
+   grant to that role, or only a membership in it, `conflicts()` reports a
+   conflict and blocks both. The exemption must rest on the scope the
+   controller set, never on a label a user could copy. With scope in place the
+   reconciler keeps its inspect, plan, approval, transaction and status cycle
+   for each policy. A team policy whose roles do not exist yet fails and retries until
    the owner's policy has created them.
 
 7. **Check authority per identity, without fallback.** Each generated policy
@@ -172,8 +181,11 @@ We will:
    - The next reconcile inspects again and plans again, so a retry holds only
      what is still needed. There is no stored cursor; the database is the
      record of what was applied (E5).
-   - Each plan's digest binds its changes, its executor role and its resolved
-     target, so changing which identity runs something needs a new approval.
+   - Each plan's digest binds its changes, its delegation, its executor role
+     and its resolved target, so changing which identity runs something needs a
+     new approval. Today's digest binds the target but not the executor or the
+     delegation, so this is a new version of its encoding. The executor is
+     checked on the connection that applies the plan, not only when planning.
      A recomputed plan identical to an approved one stays approved, as plans
      do today. Per-team approval of a team's own plan follows for free.
    - An attached policy is `Ready` when every generated policy carrying its
@@ -229,9 +241,11 @@ We will:
 
 ### 2. One generated policy per executor
 
-- Good, because the existing reconciler runs each identity unchanged (E7).
+- Good, because each identity keeps the reconciler's existing cycle (E7).
+- Bad, because generated policies conflict with each other until conflict
+  detection understands their scope.
 - Good, because identity-relative inspection is right by construction.
-- Good, because per-team approval needs no new mechanism.
+- Good, because per-team approval needs only a wider digest.
 - Bad, because ordering is eventual and retirement is unguarded.
 - Bad, because review is spread across several plans.
 

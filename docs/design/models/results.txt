@@ -5,7 +5,7 @@ PCD_UpgradeLive              holds                                              
 PCD_CrdPrunedRemaining       holds                                                      854400 distinct / 4274304 generated      11s
 PCD_CrdPrunedRemainingLive   holds                                                      47232 distinct / 189184 generated        10s
 PCD_ConnEdit                 holds                                                      822384 distinct / 4934592 generated      16s
-PCD_ConnEditLive             holds                                                      822384 distinct / 4934592 generated      187s
+PCD_ConnEditLive             holds                                                      822384 distinct / 4934592 generated      271s
 PCD_RetargetClobber          holds                                                      4481680 distinct / 17926784 generated    59s
 PCD_ContentEdit              holds                                                      5709296 distinct / 22837248 generated    64s
 PCD_UpgradeWindow            VIOLATED: Invariant NoClobber                              1033 distinct / 1465 generated           1s

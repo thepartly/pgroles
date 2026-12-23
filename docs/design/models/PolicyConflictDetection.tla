@@ -421,9 +421,10 @@ LockFair == \A p \in Policies :
                []<>(pc[p] = "lock") => []<>(pc[p] = "applying")
 
 (* (d1) A policy that, from some point on, is reachable and conflicts with *)
-(* nobody on its database is applied again and again.                      *)
+(* nobody on its database is applied again and again.  Stated on the apply *)
+(* step: cond stays "Ready" after one apply, however the lock starves.     *)
 NonConflictingAppliesNoLockAssumption ==
-    \A p \in Policies : <>[]Isolated(p) => []<>(cond[p] = "Ready")
+    \A p \in Policies : <>[]Isolated(p) => []<>(pc[p] = "applying")
 NonConflictingApplies == LockFair => NonConflictingAppliesNoLockAssumption
 
 (* (d2) A pair that, from some point on, is reachable and in conflict ends *)
