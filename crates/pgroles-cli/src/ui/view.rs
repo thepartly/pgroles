@@ -660,6 +660,9 @@ pub fn request(
             .cloned()
             .unwrap_or(json!([])),
         "alsoGivenBy": also_given_by(request, requests),
+        // The operator changes the database before it records that here, and
+        // may stop in between.
+        "mayBeInEffect": phase == "Applying",
         "phase": phase,
         "state": state,
         "escalated": escalated,
@@ -857,6 +860,18 @@ mod tests {
                 "memberships": [{"role": "editor", "member": "ben", "inherit": inherit}],
             }},
         })
+    }
+
+    #[test]
+    fn access_may_work_before_the_request_is_active() {
+        let shown = |phase| {
+            let object = resolved("r", phase, "b", true);
+            let shown = request(&object, &[], &[], &[], "ana", None, None);
+            (shown["state"].clone(), shown["mayBeInEffect"].clone())
+        };
+        assert_eq!(shown("Pending"), (json!("starting"), json!(false)));
+        assert_eq!(shown("Applying"), (json!("starting"), json!(true)));
+        assert_eq!(shown("Active"), (json!("active"), json!(false)));
     }
 
     #[test]

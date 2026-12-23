@@ -557,7 +557,7 @@ const endRequest = request => {
   const isActive = request.state === 'active';
   confirm({
     title: isActive ? ['End ', ...roles(request), ' for ', named(request.subject), ' now?'] : ['Withdraw the request for ', ...roles(request), '?'],
-    body: [h('p', {}, isActive ? 'The operator takes back what only this request gives. What the policy or another active request also gives stays. A session that already switched to the role keeps it until it disconnects.' : 'Nobody can approve it any more.'),
+    body: [h('p', {}, isActive ? 'The operator takes back what only this request gives. What the policy or another active request also gives stays. A session that already switched to the role keeps it until it disconnects.' : request.mayBeInEffect ? 'The access may already be in effect. The operator takes back what only this request gave.' : 'Nobody can approve it any more.'),
       isActive && request.alsoGivenBy.length > 0 && h('p.note.warn', {}, `At least part of it stays, as ${request.alsoGivenBy.join(', ')} gives it too.`),
       drawKept(request),
       h('p.soft', {}, 'The request is deleted, so it won’t be listed under Earlier.')],
@@ -584,7 +584,7 @@ const drawRequest = request => {
     request.error && h('p.note.warn', {}, request.error),
     drawKept(request),
     request.deleting ? h('p.soft', {}, 'The operator is taking it back')
-      : state === 'starting' ? h('p.soft', {}, request.error ? 'The operator has not granted it' : request.phase === 'Pending' ? 'The operator is working out the access' : 'The operator is granting it')
+      : state === 'starting' ? h('p.soft', {}, request.mayBeInEffect ? `${request.error ? 'The operator has not finished granting it' : 'The operator is granting it'}. The access may already be in effect` : request.phase === 'Pending' ? 'Not granted yet. The operator is working out the access' : 'Approved, but not granted yet')
       : state === 'ending' ? h('p.soft', {}, 'The time is over. The operator is taking it back') : null,
     !request.deleting && h('div.actions', {},
       isWaiting && !request.refused && h('button.go', { id: 'approve-' + name, onclick: () => decideRequest(request, true) }, 'Approve…'),
@@ -607,7 +607,7 @@ const drawRequests = () => {
   const group = (title, some, one) => some.length > 0 && h('section.group', {}, h('h3', {}, title), some.map(one));
   $('requests').replaceChildren(...[missing(all.requests),
     group('Waiting for approval', waiting, drawRequest),
-    group('Not granted yet', coming, drawRequest),
+    group('Activation pending', coming, drawRequest),
     group('Access right now', going, drawRequest),
     !all.requests.missing && !waiting.length && !coming.length && !going.length && h('div.panel.empty', {}, h('h2', {}, 'Nobody has temporary access'), h('p.soft', {}, `Nothing is waiting for approval in ${space} either.`)),
     group('Earlier', past.slice(0, 20), drawPast)].filter(Boolean));
