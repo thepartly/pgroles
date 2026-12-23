@@ -53,15 +53,20 @@ struct Page {
 impl Page {
     async fn new(cluster: Cluster) -> Self {
         let (client, cluster) = cluster.client();
-        let ui = Ui::new(client, "test".into(), "shop".into(), false)
+        let ui = Ui::new(client, "test".into(), "shop".into())
             .await
             .expect("the fake cluster answers");
-        let token = ui.token.clone();
-        let app = app(Arc::new(ui));
         Self {
-            app,
-            token,
             cluster,
+            ..Self::over(ui)
+        }
+    }
+
+    fn over(ui: Ui) -> Self {
+        Self {
+            token: ui.token.clone(),
+            app: app(Arc::new(ui)),
+            cluster: Arc::default(),
         }
     }
 
@@ -488,4 +493,166 @@ async fn only_the_request_on_the_page_is_deleted() {
         .await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(page.get("shop").await["requests"]["items"], json!([]));
+}
+
+/// A policy as the API server returns it, with the parts of the CRD that a
+/// manifest spells differently.
+fn declaring(spec: Value) -> Cluster {
+    let body = json!({"spec": spec, "status": {}});
+    Cluster {
+        user: "ana".to_string(),
+        objects: vec![object("postgrespolicies", "shop", "orders", 60, body)],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_policy_is_shown_with_its_profiles_worked_out() {
+    let page = Page::new(declaring(json!({
+        "connection": {"params": {
+            "host": "db", "port": 5432,
+            "usernameSecret": {"name": "login", "key": "user"},
+            "passwordSecret": {"name": "login", "key": "password"},
+        }},
+        "default_owner": "owner",
+        "profiles": {"viewer": {
+            "grants": [{"privileges": ["SELECT"], "object": {"type": "table", "name": "*"}}],
+            "default_privileges": [{"privileges": ["SELECT"], "on_type": "table"}],
+        }},
+        "schemas": [{"name": "orders", "owner": "owner", "profiles": ["viewer"]}],
+        "roles": [
+            {"name": "ana", "external": false, "login": true, "password": {"generate": {}}},
+            {"name": "ben", "login": true, "password": {"secretRef": {"name": "ben"}}},
+        ],
+        "memberships": [{"role": "orders-viewer", "members": [{"name": "ana", "admin": true}]}],
+        "retirements": [{"role": "cleo"}],
+    })))
+    .await;
+    let shown = page.get("shop/policies/orders").await;
+    assert_eq!(shown["error"], Value::Null, "{shown:#}");
+    assert_eq!(shown["uid"], "uid-orders");
+    assert_eq!(shown["secrets"], json!(["login"]));
+    assert_eq!(
+        shown["schemas"],
+        json!([{"name": "orders", "owner": "owner"}])
+    );
+    let roles: Vec<&str> = shown["roles"]
+        .as_array()
+        .expect("roles")
+        .iter()
+        .filter_map(|role| role["name"].as_str())
+        .collect();
+    assert_eq!(roles, ["orders-viewer", "ana", "ben"]);
+    let grant = &shown["grants"][0];
+    assert_eq!(grant["role"], "orders-viewer");
+    assert_eq!(
+        grant["object"],
+        json!({"type": "table", "schema": "orders", "name": "*"})
+    );
+    let default = &shown["defaults"][0];
+    assert_eq!(
+        (&default["owner"], &default["schema"]),
+        (&json!("owner"), &json!("orders"))
+    );
+    assert_eq!(default["grant"][0]["role"], "orders-viewer");
+    assert_eq!(shown["memberships"][0]["members"][0]["admin"], true);
+    assert_eq!(shown["retirements"][0]["role"], "cleo");
+}
+
+#[tokio::test]
+async fn a_policy_that_cannot_be_worked_out_says_why() {
+    let page = Page::new(declaring(json!({
+        "connection": {"secretRef": {"name": "db"}},
+        "schemas": [{"name": "orders", "profiles": ["nobody-wrote-this"]}],
+    })))
+    .await;
+    let shown = page.get("shop/policies/orders").await;
+    let error = shown["error"].as_str().expect("a reason");
+    assert!(error.contains("nobody-wrote-this"), "{error}");
+    assert_eq!(shown["secrets"], json!(["db"]));
+}
+
+#[tokio::test]
+async fn every_policy_of_the_demo_can_be_shown() {
+    let options = Options {
+        port: 0,
+        namespace: None,
+        context: None,
+        database_url: None,
+        auth: None,
+        demo: true,
+    };
+    let page = Page::over(connect(&options).await.expect("the demo"));
+    for name in [
+        "shop/policies/orders",
+        "shop/policies/reporting",
+        "payments/policies/ledger",
+    ] {
+        let shown = page.get(name).await;
+        assert_eq!(shown["error"], Value::Null, "{name}");
+        assert!(
+            !shown["roles"].as_array().expect("roles").is_empty(),
+            "{name}"
+        );
+    }
+    let me = page.get("me").await;
+    let databases = me["databases"].as_array().expect("databases");
+    for number in 0..databases.len() {
+        let map = page.get(&format!("_databases/{number}")).await;
+        assert!(!map["schemas"].as_array().expect("schemas").is_empty());
+    }
+    let beyond = format!("_databases/{}", databases.len());
+    let (code, _) = page.call("GET", &beyond, Value::Null).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_database_is_named_without_its_password_and_needs_no_cluster() {
+    let mut ui = Ui::without_cluster("no kubeconfig".to_string());
+    let database = Database::at("postgres://ana:hunter2@127.0.0.1:1/orders", None);
+    ui.databases.push(database.expect("a connection string"));
+    let page = Page::over(ui);
+    let me = page.get("me").await;
+    assert_eq!(me["noCluster"], "no kubeconfig");
+    assert_eq!(me["databases"], json!(["orders on 127.0.0.1"]));
+    // Nothing listens there, and that is all the page may learn.
+    let (code, why) = page.call("GET", "_databases/0", Value::Null).await;
+    assert_eq!(code, StatusCode::BAD_GATEWAY);
+    assert!(!why.contains("hunter2"), "{why}");
+    let (code, _) = page.call("GET", "shop", Value::Null).await;
+    assert_eq!(code, StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn a_review_file_is_shown_and_explained() {
+    let page = Page::over(Ui::without_cluster(String::new()));
+    let file = json!({"recorded": {"visual": {
+        "nodes": [{"label": "ana", "kind": "external_principal"}],
+        "edges": [{"source": "external:ana", "target": "grant:table:shop:*", "kind": "grant", "label": "SELECT"}],
+    }}});
+    let (code, map) = page.call("POST", "_reviews", file.clone()).await;
+    assert_eq!(code, StatusCode::OK, "{map}");
+    let map: Value = serde_json::from_str(&map).expect("a map");
+    assert_eq!(map["logins"][0]["reach"]["0"]["places"][0][0], 1);
+    let question = format!("_maps/{}/0?lens=access&schema=0", map["id"]);
+    assert_eq!(page.get(&question).await["reasons"][0]["kind"], "grant");
+    for (path, expected) in [
+        ("_maps/99/0?lens=access", StatusCode::CONFLICT),
+        ("_maps/0/1?lens=access", StatusCode::NOT_FOUND),
+        ("_maps/0/0?lens=access&schema=1", StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            page.call("GET", path, Value::Null).await.0,
+            expected,
+            "{path}"
+        );
+    }
+    // Only the last few are kept.
+    for _ in 0..KEPT_MAPS {
+        page.call("POST", "_reviews", file.clone()).await;
+    }
+    let (code, _) = page.call("GET", &question, Value::Null).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    let (code, _) = page.call("POST", "_reviews", json!({"a": 1})).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
 }

@@ -4,6 +4,9 @@
 //! decide whether something waits for a person, and what a decision on it would
 //! lead to, live here rather than in the page so they can be tested.
 
+use std::collections::BTreeSet;
+
+use pgroles_core::manifest::{ExpandedManifest, PolicyManifest, expand_manifest};
 use serde_json::{Value, json};
 
 use crate::candidate::{Condition, find_condition, string_at};
@@ -157,6 +160,8 @@ pub fn policy(policy: &Value) -> Value {
     let (tone, state) = policy_state(policy);
     json!({
         "name": name(policy),
+        "uid": policy["metadata"]["uid"],
+        "generation": policy["metadata"]["generation"],
         "mode": if never_executes(policy) { "observe" } else { "apply" },
         "approval": approval(policy),
         "reconciliation": text(policy, "/spec/reconciliation_mode")
@@ -170,6 +175,75 @@ pub fn policy(policy: &Value) -> Value {
         "reconciledAt": text(policy, "/status/last_successful_reconcile_time"),
         "warnings": policy.pointer("/status/plan_warnings").cloned().unwrap_or(json!([])),
     })
+}
+
+/// The policy's content as the operator reads it. A password source is the one
+/// part that a manifest spells differently, so it is left out here.
+fn content(spec: &Value) -> Result<(PolicyManifest, ExpandedManifest), String> {
+    let mut spec = spec.clone();
+    let roles = spec.pointer_mut("/roles").and_then(Value::as_array_mut);
+    for role in roles.into_iter().flatten() {
+        if let Some(role) = role.as_object_mut() {
+            role.remove("password");
+        }
+    }
+    let manifest: PolicyManifest =
+        serde_json::from_value(spec).map_err(|error| error.to_string())?;
+    let expanded = expand_manifest(&manifest).map_err(|error| error.to_string())?;
+    Ok((manifest, expanded))
+}
+
+/// What a policy declares, with its profiles worked out into roles and grants.
+pub fn declared(policy: &Value) -> Value {
+    let spec = &policy["spec"];
+    let secrets: BTreeSet<&str> = [&spec["connection"]["secretRef"]]
+        .into_iter()
+        .chain(
+            spec["connection"]["params"]
+                .as_object()
+                .into_iter()
+                .flat_map(|params| params.values()),
+        )
+        .filter_map(|reference| reference["name"].as_str())
+        .collect();
+    let mut shown = json!({
+        "uid": policy["metadata"]["uid"],
+        "generation": policy["metadata"]["generation"],
+        "interval": text(policy, "/spec/interval").unwrap_or_else(|| "5m".to_string()),
+        "secrets": secrets,
+        "transfersOwners": flag(policy, "/spec/allow_schema_owner_transfers"),
+    });
+    let (manifest, expanded) = match content(spec) {
+        Ok(content) => content,
+        Err(error) => {
+            shown["error"] = json!(error);
+            return shown;
+        }
+    };
+    let defaults: Vec<Value> = expanded
+        .default_privileges
+        .iter()
+        .map(|rule| {
+            let scope = rule.resolved_scope().ok();
+            json!({
+                "owner": rule.owner.as_ref().or(manifest.default_owner.as_ref()),
+                "schema": scope.as_ref().and_then(|scope| scope.schema()),
+                "grant": rule.grant,
+            })
+        })
+        .collect();
+    let schemas: Vec<Value> = expanded
+        .schemas
+        .iter()
+        .map(|schema| json!({"name": schema.name, "owner": schema.owner}))
+        .collect();
+    shown["schemas"] = json!(schemas);
+    shown["roles"] = json!(expanded.roles);
+    shown["memberships"] = json!(expanded.memberships);
+    shown["grants"] = json!(expanded.grants);
+    shown["defaults"] = json!(defaults);
+    shown["retirements"] = json!(manifest.retirements);
+    shown
 }
 
 // ---------------------------------------------------------------------------
@@ -474,7 +548,9 @@ pub fn awaits_decision(request: &Value) -> bool {
 /// What the request was resolved to, which is what an approval attests to.
 ///
 /// `policies` are found by UID: another policy may have taken the name since.
-fn bundle(request: &Value, policies: &[Value]) -> Option<Value> {
+/// Not everyone who asks or approves may list them. The version of the access
+/// policy that was resolved says the same name.
+fn bundle(request: &Value, policies: &[Value], access_policies: &[Value]) -> Option<Value> {
     let resolved = request
         .pointer("/status/resolvedAccess")
         .filter(|resolved| resolved.is_object())?;
@@ -482,8 +558,19 @@ fn bundle(request: &Value, policies: &[Value]) -> Option<Value> {
     let target = policies
         .iter()
         .find(|policy| uid.is_some() && text(policy, "/metadata/uid") == uid);
+    let source = access_policies.iter().find(|policy| {
+        let is_same = |at, recorded| {
+            let recorded = resolved.get(recorded);
+            recorded.is_some() && policy.pointer(at) == recorded
+        };
+        is_same("/metadata/uid", "accessPolicyUid")
+            && is_same("/metadata/generation", "accessPolicyGeneration")
+    });
+    let database = target
+        .map(name)
+        .or_else(|| text(source?, "/spec/postgresPolicyRef/name"));
     Some(json!({
-        "database": target.map(name),
+        "database": database,
         "databaseUid": uid,
         "fingerprint": text(resolved, "/targetDatabaseFingerprint"),
         "existingLogin": text(resolved, "/subjectMode").as_deref() == Some("ExistingLogin"),
@@ -525,6 +612,7 @@ fn also_given_by(request: &Value, requests: &[Value]) -> Vec<String> {
 pub fn request(
     request: &Value,
     policies: &[Value],
+    access_policies: &[Value],
     requests: &[Value],
     me: &str,
     may_decide: Allowed,
@@ -535,8 +623,14 @@ pub fn request(
     let mine = requested_by == me;
     let phase = text(request, "/status/phase").unwrap_or_else(|| "Pending".to_string());
     let escalated = requirement(request).as_deref() == Some("Escalated");
+    let decided = decision(request);
+    let is_denied = decided
+        .as_ref()
+        .is_some_and(|found| found["verb"] == "denied");
     let state = match phase.as_str() {
-        "PendingApproval" if decision(request).is_none() => "waiting",
+        // The operator has yet to act on it.
+        "PendingApproval" | "Pending" | "Applying" if is_denied => "denied",
+        "PendingApproval" if decided.is_none() => "waiting",
         "PendingApproval" | "Pending" | "Applying" => "starting",
         "Active" => "active",
         "Revoking" => "ending",
@@ -566,12 +660,15 @@ pub fn request(
         "justification": text(request, "/spec/justification"),
         "duration": text(request, "/status/resolvedAccess/grantedDuration")
             .or_else(|| text(request, "/spec/requestedDuration")),
-        "bundle": bundle(request, policies),
+        "bundle": bundle(request, policies, access_policies),
         "retained": request
             .pointer("/status/retainedMemberships")
             .cloned()
             .unwrap_or(json!([])),
         "alsoGivenBy": also_given_by(request, requests),
+        // The operator changes the database before it records that here, and
+        // may stop in between.
+        "mayBeInEffect": phase == "Applying",
         "phase": phase,
         "state": state,
         "escalated": escalated,
@@ -752,7 +849,7 @@ mod tests {
             "status": {"phase": "PendingApproval"},
         });
         assert_eq!(deciding_verb(&object), "approve-unentitled");
-        let refused = |me, may| request(&object, &[], &[], me, may, None)["refused"].clone();
+        let refused = |me, may| request(&object, &[], &[], &[], me, may, None)["refused"].clone();
         assert!(refused("ana", Some(true)).is_string());
         assert!(refused("ben", Some(true)).is_null());
         assert!(refused("ben", Some(false)).is_string());
@@ -772,13 +869,54 @@ mod tests {
     }
 
     #[test]
+    fn access_may_work_before_the_request_is_active() {
+        let shown = |phase| {
+            let object = resolved("r", phase, "b", true);
+            let shown = request(&object, &[], &[], &[], "ana", None, None);
+            (shown["state"].clone(), shown["mayBeInEffect"].clone())
+        };
+        assert_eq!(shown("Pending"), (json!("starting"), json!(false)));
+        assert_eq!(shown("Applying"), (json!("starting"), json!(true)));
+        assert_eq!(shown("Active"), (json!("active"), json!(false)));
+    }
+
+    #[test]
+    fn a_denied_request_never_looks_approved() {
+        for phase in ["Pending", "PendingApproval", "Applying"] {
+            let mut object = resolved("r", phase, "b", true);
+            object["status"]["conditions"] = json!([{"type": "Denied", "status": "True"}]);
+            let shown = request(&object, &[], &[], &[], "ana", None, None);
+            assert_eq!(shown["state"], "denied", "{phase}");
+        }
+    }
+
+    #[test]
+    fn the_database_has_a_name_without_reading_its_policy() {
+        let mut object = resolved("r", "Active", "b", true);
+        object["status"]["resolvedAccess"]["accessPolicyUid"] = json!("incident-1");
+        object["status"]["resolvedAccess"]["accessPolicyGeneration"] = json!(3);
+        let database = |uid: &str, generation: i64| {
+            let access = json!({
+                "metadata": {"name": "incident", "uid": uid, "generation": generation},
+                "spec": {"postgresPolicyRef": {"name": "billing"}},
+            });
+            let shown = request(&object, &[], &[access], &[], "ana", None, None);
+            shown["bundle"]["database"].clone()
+        };
+        assert_eq!(database("incident-1", 3), "billing");
+        // Another version may be about another database.
+        assert!(database("incident-1", 4).is_null());
+        assert!(database("incident-2", 3).is_null());
+    }
+
+    #[test]
     fn requests_for_different_bundles_do_not_look_the_same() {
         let named = |name: &str, uid: &str| json!({"metadata": {"name": name, "uid": uid}});
         // The policy that was resolved is gone, and another has its name.
         let policies = [named("orders", "new"), named("billing", "b")];
         let shown = |target, inherit| {
             let object = resolved("r", "PendingApproval", target, inherit);
-            request(&object, &policies, &[], "ana", None, None)["bundle"].clone()
+            request(&object, &policies, &[], &[], "ana", None, None)["bundle"].clone()
         };
         assert_eq!(shown("b", true)["database"], "billing");
         assert!(shown("old", true)["database"].is_null());
@@ -796,7 +934,7 @@ mod tests {
             resolved("elsewhere", "Active", "b", true),
             resolved("over", "Ended", "a", true),
         ];
-        let shown = request(&requests[0], &[], &requests, "ana", None, None);
+        let shown = request(&requests[0], &[], &[], &requests, "ana", None, None);
         assert_eq!(shown["alsoGivenBy"], json!(["same"]));
     }
 }

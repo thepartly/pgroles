@@ -4,7 +4,8 @@
 # The CLI's own tests drive the UI against an in-memory API, which does not
 # evaluate the CRD's CEL rules. This checks that the decision the UI writes is
 # one the real CRD accepts, and that a decision on other effects than the plan
-# holds is refused.
+# holds is refused. It also checks that the UI can read the content of the plan's
+# policy, which the API server returns with the CRD's own defaults.
 #
 # Usage: scripts/e2e-ui-decision.sh NAMESPACE PLAN
 set -euo pipefail
@@ -30,6 +31,14 @@ if [ -z "$address" ]; then
 fi
 url="${address%%#*}api/${namespace}/plans/${plan}/decision"
 token="${address#*#}"
+
+policy="$(kubectl -n "$namespace" get pgplan "$plan" -o jsonpath='{.spec.policyRef.name}')"
+curl --silent --fail --header "x-pgroles-token: ${token}" \
+  "${address%%#*}api/${namespace}/policies/${policy}" |
+  jq --exit-status '.error == null and (.roles | length > 0)' >/dev/null || {
+  echo "::error::pgroles ui could not show what ${policy} declares"
+  exit 1
+}
 
 decide() {
   curl --silent --output /dev/stderr --write-out '%{http_code}' \

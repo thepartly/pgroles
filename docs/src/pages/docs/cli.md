@@ -373,10 +373,11 @@ Deciding a plan is deliberately not a CLI verb: a decision is a status write gat
 
 ## ui
 
-Serve a page on `127.0.0.1` to review plans and handle temporary access with your own kubeconfig. See [Review in a browser](/docs/ui).
+Serve a page on `127.0.0.1` to review plans and handle temporary access with your own kubeconfig, and to see who has access to a database. See [Review in a browser](/docs/ui).
 
 ```shell
 pgroles ui -n databases
+pgroles ui --database-url postgres://localhost/mydb
 pgroles ui --demo
 ```
 
@@ -385,6 +386,8 @@ pgroles ui --demo
 | `--port` | Port on `127.0.0.1` (default: `8432`) |
 | `-n`, `--namespace` | Namespace to show first (default: the context's namespace) |
 | `--context` | Kubeconfig context to use instead of the current one |
+| `--database-url` | Database to show who has access to. `DATABASE_URL` is not read. |
+| `--auth` | Get a short-lived password for `--database-url` from a token provider |
 | `--demo` | Use made-up data and connect to nothing |
 
 ## graph

@@ -2284,6 +2284,7 @@ name = "pgroles-inspect"
 version = "0.17.0"
 dependencies = [
  "pgroles-core",
+ "rand 0.10.4",
  "reqwest",
  "rustls",
  "rustls-platform-verifier",

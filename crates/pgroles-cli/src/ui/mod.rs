@@ -11,16 +11,18 @@
 //! decision carries the UID and digest that were on the page, and is written
 //! only to an object that still has them.
 
+mod database;
 mod demo;
+mod samples;
 mod view;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -39,15 +41,25 @@ use kube::api::{
 use kube::config::KubeConfigOptions;
 use kube::core::GroupVersionKind;
 use kube::{Api, Client, Config, ResourceExt};
-use serde::Deserialize;
+use pgroles_core::access_map::{self, Access, AccessMap, AccessView, Lens};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use self::database::Database;
 use crate::candidate::{
     PlanSqlSource, decode_configmap_sql, generate_name_prefix, select_plan_sql, string_at,
 };
+use crate::database::DatabaseAuth;
 
 const PAGE: &str = include_str!("page.html");
+/// The part of the page that shows who has access.
+const MAP: &str = include_str!("map.js");
+/// How many access maps are kept. Reading one again leaves the last one for
+/// other windows that still show it.
+const KEPT_MAPS: usize = 8;
+/// Review files grow with the number of grants.
+const MOST_REVIEW: usize = 64 << 20;
 const GROUP: &str = "pgroles.io";
 const TOKEN_HEADER: &str = "x-pgroles-token";
 
@@ -75,8 +87,19 @@ pub struct Options {
     #[arg(long)]
     pub context: Option<String>,
 
+    /// PostgreSQL connection string of a database to show who has access to.
+    /// Only its catalogs are read.
+    // Not taken from DATABASE_URL: a page about a cluster should not start to
+    // connect somewhere because of what a shell happens to export.
+    #[arg(long)]
+    pub database_url: Option<String>,
+
+    /// Obtain a short-lived password for --database-url from a token provider.
+    #[arg(long, value_enum, requires = "database_url")]
+    pub auth: Option<DatabaseAuth>,
+
     /// Show made-up policies instead of connecting to a cluster.
-    #[arg(long, conflicts_with_all = ["namespace", "context"])]
+    #[arg(long, conflicts_with_all = ["namespace", "context", "database_url"])]
     pub demo: bool,
 }
 
@@ -90,6 +113,11 @@ struct Ui {
     context: String,
     namespace: String,
     demo: bool,
+    /// Why there is no cluster, when only a database is shown.
+    no_cluster: Option<String>,
+    databases: Vec<Database>,
+    /// The access maps that were read last, for the page to ask about.
+    maps: Mutex<VecDeque<(u64, Arc<Access>)>>,
     /// Other users of this machine and other pages in the browser can reach the
     /// port too. Only the holder of this may act as the caller.
     token: String,
@@ -110,6 +138,9 @@ pub async fn cmd_ui(options: &Options) -> Result<()> {
     println!("Open http://{}/#{}", listener.local_addr()?, ui.token);
     if ui.demo {
         println!("This is a demo with made-up data. Stop it with Ctrl+C.");
+    } else if let Some(why) = &ui.no_cluster {
+        println!("It only shows the database, because there is no cluster: {why}");
+        println!("Anyone with this address can see it too until you stop it with Ctrl+C.");
     } else {
         println!(
             "It acts as {} on {}. Anyone with this address can do the same until you stop it with Ctrl+C.",
@@ -122,8 +153,31 @@ pub async fn cmd_ui(options: &Options) -> Result<()> {
 
 async fn connect(options: &Options) -> Result<Ui> {
     if options.demo {
-        return Ui::new(demo::client(), "demo".to_string(), "shop".to_string(), true).await;
+        let (context, namespace) = ("demo".to_string(), "shop".to_string());
+        let mut ui = Ui::new(demo::client(), context, namespace).await?;
+        ui.demo = true;
+        ui.databases = samples::databases();
+        return Ok(ui);
     }
+    let database = match &options.database_url {
+        Some(url) => Some(Database::at(url, options.auth)?),
+        None => None,
+    };
+    let mut ui = match connect_cluster(options).await {
+        Ok(ui) => ui,
+        // Someone who names a cluster wants to see it.
+        Err(error)
+            if database.is_some() && options.context.is_none() && options.namespace.is_none() =>
+        {
+            Ui::without_cluster(format!("{error}"))
+        }
+        Err(error) => return Err(error),
+    };
+    ui.databases.extend(database);
+    Ok(ui)
+}
+
+async fn connect_cluster(options: &Options) -> Result<Ui> {
     let config = match &options.context {
         Some(context) => {
             let choice = KubeConfigOptions {
@@ -148,7 +202,7 @@ async fn connect(options: &Options) -> Result<Ui> {
         .clone()
         .unwrap_or_else(|| config.default_namespace.clone());
     let client = Client::try_from(config).context("failed to create Kubernetes client")?;
-    Ui::new(client, context, namespace, false).await
+    Ui::new(client, context, namespace).await
 }
 
 fn random_token() -> String {
@@ -159,7 +213,15 @@ fn random_token() -> String {
 fn app(ui: Arc<Ui>) -> Router {
     let api = Router::new()
         .route("/me", get(me))
+        // No namespace can have this name.
+        .route("/_databases/{number}", get(database))
+        .route(
+            "/_reviews",
+            post(review).layer(DefaultBodyLimit::max(MOST_REVIEW)),
+        )
+        .route("/_maps/{map}/{login}", get(explain))
         .route("/{namespace}", get(overview))
+        .route("/{namespace}/policies/{name}", get(policy))
         .route("/{namespace}/plans/{name}/sql", get(plan_sql))
         .route("/{namespace}/plans/{name}/decision", post(decide_plan))
         .route("/{namespace}/requests", post(create_request))
@@ -194,7 +256,8 @@ async fn page() -> Response {
         (header::REFERRER_POLICY, "no-referrer".to_owned()),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
     ];
-    (headers, PAGE.replace("{nonce}", &nonce)).into_response()
+    let page = PAGE.replace("{nonce}", &nonce).replace("/* {map} */", MAP);
+    (headers, page).into_response()
 }
 
 /// Refuse a request that reached this port under another name.
@@ -329,7 +392,7 @@ fn whole(object: DynamicObject) -> Value {
 }
 
 impl Ui {
-    async fn new(client: Client, context: String, namespace: String, demo: bool) -> Result<Self> {
+    async fn new(client: Client, context: String, namespace: String) -> Result<Self> {
         let reviews: Api<SelfSubjectReview> = Api::all(client.clone());
         let review = reviews
             .create(&PostParams::default(), &SelfSubjectReview::default())
@@ -345,10 +408,35 @@ impl Ui {
             user,
             context,
             namespace,
-            demo,
+            demo: false,
+            no_cluster: None,
+            databases: Vec::new(),
+            maps: Mutex::default(),
             token: random_token(),
             rights: Mutex::default(),
         })
+    }
+
+    fn without_cluster(why: String) -> Self {
+        let refusal = why.clone();
+        let service = tower::service_fn(move |_: axum::http::Request<kube::client::Body>| {
+            let refusal = refusal.clone();
+            async move {
+                Err::<axum::http::Response<kube::client::Body>, _>(std::io::Error::other(refusal))
+            }
+        });
+        Self {
+            client: Client::new(service, "default"),
+            user: String::new(),
+            context: String::new(),
+            namespace: String::new(),
+            demo: false,
+            no_cluster: Some(why),
+            databases: Vec::new(),
+            maps: Mutex::default(),
+            token: random_token(),
+            rights: Mutex::default(),
+        }
     }
 
     fn api(&self, kind: (&str, &str), namespace: &str) -> Api<DynamicObject> {
@@ -493,6 +581,10 @@ enum SqlCheck {
 // ---------------------------------------------------------------------------
 
 async fn me(State(ui): State<Arc<Ui>>) -> Json<Value> {
+    let databases: Vec<&str> = ui.databases.iter().map(Database::name).collect();
+    if ui.no_cluster.is_some() {
+        return Json(json!({"noCluster": ui.no_cluster, "databases": databases}));
+    }
     // Only namespaces with a policy have something to show. Many people may
     // not list across namespaces, and then get the one they started in.
     let policies: Api<DynamicObject> = Api::all_with(ui.client.clone(), &resource(POLICIES));
@@ -511,7 +603,101 @@ async fn me(State(ui): State<Arc<Ui>>) -> Json<Value> {
         "namespace": ui.namespace,
         "namespaces": namespaces,
         "demo": ui.demo,
+        "databases": databases,
     }))
+}
+
+/// Who can do what, and the number to ask why with.
+#[derive(Serialize)]
+struct ShownMap {
+    id: u64,
+    #[serde(flatten)]
+    view: AccessView,
+}
+
+/// Works out who can do what, and keeps it for the questions that follow.
+async fn show(ui: Arc<Ui>, map: AccessMap) -> Result<Json<ShownMap>, Refused> {
+    let work = move || {
+        let access = Arc::new(Access::new(map));
+        let view = access.view();
+        let mut maps = ui.maps.lock().expect("no panic while held");
+        let id = maps.back().map_or(0, |(id, _)| id + 1);
+        maps.push_back((id, access));
+        if maps.len() > KEPT_MAPS {
+            maps.pop_front();
+        }
+        Json(ShownMap { id, view })
+    };
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| Refused::unreadable(error.into()))
+}
+
+/// The access that a review file recorded. It goes no further than this process.
+async fn review(
+    State(ui): State<Arc<Ui>>,
+    Json(file): Json<Value>,
+) -> Result<Json<ShownMap>, Refused> {
+    let map = access_map::from_review(file).map_err(|error| Refused {
+        code: StatusCode::UNPROCESSABLE_ENTITY,
+        message: error.to_string(),
+    })?;
+    show(ui, map).await
+}
+
+#[derive(Deserialize)]
+struct Question {
+    lens: Lens,
+    schema: Option<usize>,
+    place: Option<usize>,
+}
+
+/// Why a login has its access, everywhere or in one schema.
+async fn explain(
+    State(ui): State<Arc<Ui>>,
+    Path((map, login)): Path<(u64, usize)>,
+    Query(asked): Query<Question>,
+) -> Answer {
+    let access = {
+        let maps = ui.maps.lock().expect("no panic while held");
+        let mut kept = maps.iter();
+        kept.find(|(id, _)| *id == map)
+            .map(|(_, kept)| kept.clone())
+    };
+    let access = access.ok_or_else(|| {
+        Refused::changed("This was read too long ago to explain. Read the database again.")
+    })?;
+    let answer = match asked.schema {
+        Some(schema) => access
+            .explain(login, schema, asked.place, asked.lens)
+            .map(|report| json!(report)),
+        None => access.report(login, asked.lens).map(|report| json!(report)),
+    };
+    answer.map(Json).ok_or(Refused {
+        code: StatusCode::NOT_FOUND,
+        message: "This is not on the map".to_string(),
+    })
+}
+
+async fn database(
+    State(ui): State<Arc<Ui>>,
+    Path(number): Path<usize>,
+) -> Result<Json<ShownMap>, Refused> {
+    let database = ui.databases.get(number).ok_or(Refused {
+        code: StatusCode::NOT_FOUND,
+        message: "pgroles ui was started without this database".to_string(),
+    })?;
+    let map = database.read().await.map_err(Refused::unreadable)?;
+    show(ui, map).await
+}
+
+/// What one policy declares. It only changes with the policy's generation.
+async fn policy(
+    State(ui): State<Arc<Ui>>,
+    Path((namespace, name)): Path<(String, String)>,
+) -> Answer {
+    let policy = whole(ui.api(POLICIES, &namespace).get(&name).await?);
+    Ok(Json(view::declared(&policy)))
 }
 
 /// A list for the page, or why there is none.
@@ -607,6 +793,7 @@ async fn overview(State(ui): State<Arc<Ui>>, Path(namespace): Path<String>) -> A
         view::request(
             request,
             policies.as_deref().unwrap_or_default(),
+            access_policies.as_deref().unwrap_or_default(),
             requests.as_deref().unwrap_or_default(),
             &ui.user,
             may_decide,
