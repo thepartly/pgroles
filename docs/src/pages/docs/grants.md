@@ -154,6 +154,16 @@ grants:
 
 Generates: `GRANT SELECT ON TABLE "public"."users" TO "analytics";`
 
+The object must exist, and `type` must match its kind: declare a view as `view`
+and a materialized view as `materialized_view`, even though PostgreSQL's own
+`GRANT ... ON TABLE` accepts them. Partitioned tables are `table`. `diff` and
+`apply` stop before planning and list every target that is missing or is of
+another kind. An `ensure: absent` rule for an object that does not exist is
+already satisfied. Foreign tables are not managed.
+
+The schema of every rule must exist too, unless the policy declares it under
+`schemas:`.
+
 ## Privilege merging
 
 If multiple grant entries target the same role and object, their privileges are merged:

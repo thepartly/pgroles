@@ -2633,7 +2633,7 @@ async fn inspect_current_with_config(
         "inspecting current database state"
     );
 
-    pgroles_inspect::inspect(pool, config)
+    pgroles_inspect::inspect(pool, &config.clone().without_target_rules())
         .await
         .context("failed to inspect database state")
 }

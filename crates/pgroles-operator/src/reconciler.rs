@@ -50,6 +50,7 @@ const TRANSIENT_BACKOFF_MAX_SECS: u64 = 300;
 /// SQLSTATE returned by PostgreSQL for insufficient privileges.
 const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
 const SQLSTATE_INVALID_SCHEMA_NAME: &str = "3F000";
+const SQLSTATE_WRONG_OBJECT_TYPE: &str = "42809";
 const SQLSTATE_UNDEFINED_TABLE: &str = "42P01";
 const SQLSTATE_UNDEFINED_FUNCTION: &str = "42883";
 const SQLSTATE_UNDEFINED_OBJECT: &str = "42704";
@@ -171,13 +172,6 @@ pub enum ReconcileError {
 
     #[error("approval digest error: {0}")]
     ApprovalDigest(#[from] pgroles_core::approval::ApprovalDigestError),
-
-    #[error(
-        "policy references objects that do not exist in target database: {0}. Either create \
-         the missing objects, remove them from the policy, or verify the policy is pointing at \
-         the intended database."
-    )]
-    MissingDatabaseObjects(String),
 
     #[error("{0}")]
     UnsatisfiableWildcardGrant(String),
@@ -681,7 +675,6 @@ fn retry_class_for_reconcile_error(error: &ReconcileError) -> RetryClass {
         | ReconcileError::ManifestExpansion(_)
         | ReconcileError::InvalidInterval(_, _)
         | ReconcileError::InvalidSpec(_)
-        | ReconcileError::MissingDatabaseObjects(_)
         | ReconcileError::UnsatisfiableWildcardGrant(_)
         | ReconcileError::ExecutorAuthority(_)
         | ReconcileError::ConflictingPolicy(_)
@@ -765,7 +758,8 @@ fn inspect_error_is_non_transient(error: &pgroles_inspect::InspectError) -> bool
             routine_target_is_invalid(source) || sqlx_error_is_non_transient(source)
         }
         pgroles_inspect::InspectError::ConflictingRoutineRules { .. }
-        | pgroles_inspect::InspectError::UnresolvedRoutine { .. } => true,
+        | pgroles_inspect::InspectError::UnresolvedRoutine { .. }
+        | pgroles_inspect::InspectError::UnresolvedTargets(_) => true,
         // A scope the shared snapshot never read: a programming error in the
         // caller, not something a retry can fix.
         pgroles_inspect::InspectError::ScopeNotCovered(_)
@@ -784,6 +778,9 @@ enum SqlErrorKind {
     /// (SQLSTATE 3F000, 42P01, 42883, 42704). Typically a policy/environment
     /// mismatch that needs operator action.
     MissingDatabaseObject,
+    /// A statement names an object of another kind (SQLSTATE 42809). Planning
+    /// rejects these, so reaching apply means the object was replaced since.
+    WrongObjectType,
     /// Everything else — retry with exponential backoff.
     Transient,
 }
@@ -799,6 +796,7 @@ fn classify_sqlx_error(error: &sqlx::Error) -> SqlErrorKind {
         | Some(SQLSTATE_UNDEFINED_TABLE)
         | Some(SQLSTATE_UNDEFINED_FUNCTION)
         | Some(SQLSTATE_UNDEFINED_OBJECT) => SqlErrorKind::MissingDatabaseObject,
+        Some(SQLSTATE_WRONG_OBJECT_TYPE) => SqlErrorKind::WrongObjectType,
         _ => SqlErrorKind::Transient,
     }
 }
@@ -819,102 +817,6 @@ fn next_transient_failure_count(resource: &PostgresPolicy) -> u32 {
 fn slow_retry_delay(resource: &PostgresPolicy) -> Duration {
     parse_interval(&resource.spec.interval)
         .unwrap_or_else(|_| Duration::from_secs(DEFAULT_REQUEUE_SECS))
-}
-
-/// Collect every schema name referenced by an expanded manifest.
-///
-/// Covers schema-type grants (where the schema is in `object.name`), grants on
-/// objects within a schema (where the schema is in `object.schema`), and
-/// default privileges (which always carry a schema).
-fn referenced_schema_names(
-    expanded: &pgroles_core::manifest::ExpandedManifest,
-) -> std::collections::BTreeSet<String> {
-    let mut names: std::collections::BTreeSet<String> = expanded
-        .schemas
-        .iter()
-        .map(|schema| schema.name.clone())
-        .collect();
-    for grant in &expanded.grants {
-        if grant.object.object_type == pgroles_core::manifest::ObjectType::Schema
-            && let Some(name) = &grant.object.name
-        {
-            names.insert(name.clone());
-        }
-        if let Some(schema) = &grant.object.schema {
-            names.insert(schema.clone());
-        }
-    }
-    for dp in &expanded.default_privileges {
-        if let Some(schema) = &dp.schema {
-            names.insert(schema.clone());
-        }
-        if let Some(spec) = &dp.scope
-            && let Some(schema) = &spec.schema
-        {
-            names.insert(schema.clone());
-        }
-    }
-    names
-}
-
-fn declared_schema_names(
-    expanded: &pgroles_core::manifest::ExpandedManifest,
-) -> std::collections::BTreeSet<String> {
-    expanded
-        .schemas
-        .iter()
-        .map(|schema| schema.name.clone())
-        .collect()
-}
-
-/// Pre-flight check: ensure every schema referenced by the policy exists in
-/// the target database. Returns [`ReconcileError::MissingDatabaseObjects`]
-/// listing the missing schemas if any are absent.
-/// Returns true for PostgreSQL system schemas that always exist but are
-/// excluded from [`pgroles_inspect::fetch_existing_schemas`].
-fn is_system_schema(name: &str) -> bool {
-    name.starts_with("pg_") || name == "information_schema"
-}
-
-/// Pre-flight check: ensure every schema referenced by the policy exists in
-/// the target database. Returns [`ReconcileError::MissingDatabaseObjects`]
-/// listing the missing schemas if any are absent.
-///
-/// System schemas (`pg_*`, `information_schema`) are excluded from the check
-/// since they always exist but are filtered out of the inspect query.
-pub(crate) async fn validate_referenced_schemas_exist(
-    pool: &sqlx::PgPool,
-    expanded: &pgroles_core::manifest::ExpandedManifest,
-) -> Result<(), ReconcileError> {
-    let referenced = externally_required_schema_names(expanded);
-    if referenced.is_empty() {
-        return Ok(());
-    }
-    let existing = pgroles_inspect::fetch_existing_schemas(pool).await?;
-    let missing: Vec<String> = referenced
-        .into_iter()
-        .filter(|name| !existing.contains(name))
-        .collect();
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        let formatted = missing
-            .iter()
-            .map(|name| format!("schema \"{name}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        Err(ReconcileError::MissingDatabaseObjects(formatted))
-    }
-}
-
-fn externally_required_schema_names(
-    expanded: &pgroles_core::manifest::ExpandedManifest,
-) -> std::collections::BTreeSet<String> {
-    let declared = declared_schema_names(expanded);
-    referenced_schema_names(expanded)
-        .into_iter()
-        .filter(|name| !is_system_schema(name) && !declared.contains(name))
-        .collect()
 }
 
 /// Apply reconciliation — the main "ensure desired state" logic.
@@ -988,6 +890,7 @@ async fn reconcile_apply(
                 "ConflictingPolicy" => ctx.observability.record_policy_conflict(),
                 "ApplyFailed"
                 | "MissingDatabaseObject"
+                | "InvalidObjectTarget"
                 | "UnsatisfiableWildcardGrant"
                 | "ExecutorAuthority" => ctx.observability.record_apply_result("error"),
                 _ => {}
@@ -1640,12 +1543,6 @@ async fn apply_under_lock(
         })
         .await?;
     }
-
-    // 6b. Pre-flight: validate that every schema referenced by the policy
-    // exists in the target database. This turns a mid-transaction
-    // `schema "X" does not exist` failure into a clear spec/environment
-    // mismatch error before we issue any DDL.
-    validate_referenced_schemas_exist(pool, expanded).await?;
 
     // 7. Compute diff, filter by reconciliation mode, then inject password
     // changes resolved from Kubernetes Secrets.
@@ -4017,6 +3914,18 @@ impl ReconcileError {
             ReconcileError::Inspect(error) => match error {
                 pgroles_inspect::InspectError::ConflictingRoutineRules { .. } => "ValidationFailed",
                 pgroles_inspect::InspectError::UnresolvedRoutine { .. } => "InvalidRoutineTarget",
+                pgroles_inspect::InspectError::UnresolvedTargets(targets) => {
+                    if targets.iter().any(|target| {
+                        matches!(
+                            target.reason,
+                            pgroles_inspect::UnresolvedTargetReason::WrongKind { .. }
+                        )
+                    }) {
+                        "InvalidObjectTarget"
+                    } else {
+                        "MissingDatabaseObject"
+                    }
+                }
                 pgroles_inspect::InspectError::RoutineTarget { source, .. }
                     if routine_target_is_invalid(source) =>
                 {
@@ -4028,6 +3937,7 @@ impl ReconcileError {
                 } => match classify_sqlx_error(sql_err) {
                     SqlErrorKind::InsufficientPrivileges => "InsufficientPrivileges",
                     SqlErrorKind::MissingDatabaseObject => "MissingDatabaseObject",
+                    SqlErrorKind::WrongObjectType => "InvalidObjectTarget",
                     SqlErrorKind::Transient => "DatabaseInspectionFailed",
                 },
                 pgroles_inspect::InspectError::ScopeNotCovered(_)
@@ -4039,12 +3949,12 @@ impl ReconcileError {
             ReconcileError::SqlExec(error) => match classify_sqlx_error(error) {
                 SqlErrorKind::InsufficientPrivileges => "InsufficientPrivileges",
                 SqlErrorKind::MissingDatabaseObject => "MissingDatabaseObject",
+                SqlErrorKind::WrongObjectType => "InvalidObjectTarget",
                 SqlErrorKind::Transient => "ApplyFailed",
             },
             ReconcileError::UnsafeRoleDrops(_) => "UnsafeRoleDrops",
             ReconcileError::OwnerTransferBlocked(_) => "OwnerTransferBlocked",
             ReconcileError::EmptyPasswordSecret { .. } => "InvalidSpec",
-            ReconcileError::MissingDatabaseObjects(_) => "MissingDatabaseObject",
             ReconcileError::PasswordGeneration(err) => match err.as_ref() {
                 crate::password::PasswordError::UntrustedGeneratedSecret { .. } => {
                     "UntrustedGeneratedSecret"
@@ -4303,6 +4213,13 @@ mod tests {
         sqlx::Error::Database(Box::new(TestDatabaseError {
             message: "role \"nope\" does not exist".to_string(),
             code: Some(SQLSTATE_UNDEFINED_OBJECT),
+        }))
+    }
+
+    fn wrong_object_type_sqlx_error() -> sqlx::Error {
+        sqlx::Error::Database(Box::new(TestDatabaseError {
+            message: "\"active_orders\" is not a sequence".to_string(),
+            code: Some(SQLSTATE_WRONG_OBJECT_TYPE),
         }))
     }
 
@@ -5017,10 +4934,41 @@ mod tests {
         assert_eq!(err.reason(), "InvalidSpec");
     }
 
+    fn unresolved_targets(reasons: Vec<pgroles_inspect::UnresolvedTargetReason>) -> ReconcileError {
+        ReconcileError::Inspect(pgroles_inspect::InspectError::UnresolvedTargets(
+            reasons
+                .into_iter()
+                .map(|reason| pgroles_inspect::UnresolvedTarget {
+                    target: "table \"app\".\"orders\"".into(),
+                    grantees: std::collections::BTreeSet::from(["reader".to_string()]),
+                    reason,
+                })
+                .collect(),
+        ))
+    }
+
     #[test]
-    fn error_reason_missing_database_objects() {
-        let err = ReconcileError::MissingDatabaseObjects("schema \"etl\"".into());
-        assert_eq!(err.reason(), "MissingDatabaseObject");
+    fn unresolved_targets_report_a_wrong_kind_over_a_missing_object() {
+        use pgroles_inspect::UnresolvedTargetReason::{ObjectMissing, SchemaMissing, WrongKind};
+        let wrong_kind = || WrongKind {
+            actual: "view".into(),
+            declare: Some(pgroles_core::manifest::ObjectType::View),
+        };
+        let missing_schema = || SchemaMissing {
+            schema: "etl".into(),
+        };
+
+        let missing = unresolved_targets(vec![ObjectMissing, missing_schema()]);
+        assert_eq!(missing.reason(), "MissingDatabaseObject");
+        let wrong = unresolved_targets(vec![ObjectMissing, wrong_kind()]);
+        assert_eq!(wrong.reason(), "InvalidObjectTarget");
+
+        for error in [missing, wrong] {
+            assert_eq!(
+                retry_class(&finalizer::Error::ApplyFailed(error)),
+                RetryClass::Slow
+            );
+        }
     }
 
     #[test]
@@ -5128,266 +5076,6 @@ mod tests {
             Some("SQL execution error: connection closed")
         );
         assert_eq!(status.transient_failure_count, 3);
-    }
-
-    #[test]
-    fn error_display_missing_database_objects_lists_schemas() {
-        let err = ReconcileError::MissingDatabaseObjects("schema \"etl\", schema \"jobs\"".into());
-        let msg = err.to_string();
-        assert!(msg.contains("schema \"etl\""));
-        assert!(msg.contains("schema \"jobs\""));
-        assert!(
-            msg.contains("pointing at the intended database"),
-            "message should include remediation hint"
-        );
-    }
-
-    #[test]
-    fn referenced_schema_names_from_schema_grants() {
-        use pgroles_core::manifest::{
-            ExpandedManifest, Grant, ObjectTarget, ObjectType, Privilege,
-        };
-        let expanded = ExpandedManifest {
-            schemas: Vec::new(),
-            roles: Vec::new(),
-            grants: vec![Grant {
-                ensure: pgroles_core::manifest::Ensure::Present,
-                role: "app".into(),
-                privileges: vec![Privilege::Usage],
-                object: ObjectTarget {
-                    object_type: ObjectType::Schema,
-                    schema: None,
-                    name: Some("etl".into()),
-                },
-            }],
-            default_privileges: Vec::new(),
-            memberships: Vec::new(),
-        };
-        let names = referenced_schema_names(&expanded);
-        assert!(names.contains("etl"));
-    }
-
-    #[test]
-    fn referenced_schema_names_from_table_grants() {
-        use pgroles_core::manifest::{
-            ExpandedManifest, Grant, ObjectTarget, ObjectType, Privilege,
-        };
-        let expanded = ExpandedManifest {
-            schemas: Vec::new(),
-            roles: Vec::new(),
-            grants: vec![Grant {
-                ensure: pgroles_core::manifest::Ensure::Present,
-                role: "app".into(),
-                privileges: vec![Privilege::Select],
-                object: ObjectTarget {
-                    object_type: ObjectType::Table,
-                    schema: Some("analytics".into()),
-                    name: Some("*".into()),
-                },
-            }],
-            default_privileges: Vec::new(),
-            memberships: Vec::new(),
-        };
-        let names = referenced_schema_names(&expanded);
-        assert!(names.contains("analytics"));
-    }
-
-    #[test]
-    fn referenced_schema_names_from_default_privileges() {
-        use pgroles_core::manifest::{
-            DefaultPrivilege, DefaultPrivilegeGrant, ExpandedManifest, ObjectType, Privilege,
-        };
-        let expanded = ExpandedManifest {
-            schemas: Vec::new(),
-            roles: Vec::new(),
-            grants: Vec::new(),
-            default_privileges: vec![DefaultPrivilege {
-                scope: None,
-                owner: Some("app_owner".into()),
-                schema: Some("reporting".to_string()),
-                grant: vec![DefaultPrivilegeGrant {
-                    ensure: pgroles_core::manifest::Ensure::Present,
-                    role: Some("app".into()),
-                    privileges: vec![Privilege::Select],
-                    on_type: ObjectType::Table,
-                }],
-            }],
-            memberships: Vec::new(),
-        };
-        let names = referenced_schema_names(&expanded);
-        assert!(names.contains("reporting"));
-    }
-
-    #[test]
-    fn referenced_schema_names_deduplicates_across_sources() {
-        use pgroles_core::manifest::{
-            DefaultPrivilege, DefaultPrivilegeGrant, ExpandedManifest, Grant, ObjectTarget,
-            ObjectType, Privilege,
-        };
-        let expanded = ExpandedManifest {
-            schemas: Vec::new(),
-            roles: Vec::new(),
-            grants: vec![
-                Grant {
-                    ensure: pgroles_core::manifest::Ensure::Present,
-                    role: "app".into(),
-                    privileges: vec![Privilege::Usage],
-                    object: ObjectTarget {
-                        object_type: ObjectType::Schema,
-                        schema: None,
-                        name: Some("shared".into()),
-                    },
-                },
-                Grant {
-                    ensure: pgroles_core::manifest::Ensure::Present,
-                    role: "app".into(),
-                    privileges: vec![Privilege::Select],
-                    object: ObjectTarget {
-                        object_type: ObjectType::Table,
-                        schema: Some("shared".into()),
-                        name: Some("*".into()),
-                    },
-                },
-            ],
-            default_privileges: vec![DefaultPrivilege {
-                scope: None,
-                owner: Some("app_owner".into()),
-                schema: Some("shared".to_string()),
-                grant: vec![DefaultPrivilegeGrant {
-                    ensure: pgroles_core::manifest::Ensure::Present,
-                    role: Some("app".into()),
-                    privileges: vec![Privilege::Select],
-                    on_type: ObjectType::Table,
-                }],
-            }],
-            memberships: Vec::new(),
-        };
-        let names = referenced_schema_names(&expanded);
-        // BTreeSet deduplicates so a schema referenced three ways appears once.
-        assert_eq!(names.len(), 1);
-        assert!(names.contains("shared"));
-    }
-
-    #[test]
-    fn referenced_schema_names_skips_database_and_roleless_grants() {
-        use pgroles_core::manifest::{
-            ExpandedManifest, Grant, ObjectTarget, ObjectType, Privilege,
-        };
-        let expanded = ExpandedManifest {
-            schemas: Vec::new(),
-            roles: Vec::new(),
-            grants: vec![Grant {
-                ensure: pgroles_core::manifest::Ensure::Present,
-                role: "app".into(),
-                privileges: vec![Privilege::Connect],
-                object: ObjectTarget {
-                    object_type: ObjectType::Database,
-                    schema: None,
-                    name: Some("mydb".into()),
-                },
-            }],
-            default_privileges: Vec::new(),
-            memberships: Vec::new(),
-        };
-        let names = referenced_schema_names(&expanded);
-        assert!(
-            names.is_empty(),
-            "database-level grants should not contribute schema names"
-        );
-    }
-
-    #[test]
-    fn is_system_schema_identifies_pg_and_information_schema() {
-        assert!(is_system_schema("pg_catalog"));
-        assert!(is_system_schema("pg_toast"));
-        assert!(is_system_schema("pg_temp_1"));
-        assert!(is_system_schema("information_schema"));
-        assert!(!is_system_schema("public"));
-        assert!(!is_system_schema("etl"));
-        assert!(!is_system_schema("analytics"));
-    }
-
-    #[test]
-    fn referenced_schema_names_include_declared_schemas() {
-        use pgroles_core::manifest::{ExpandedManifest, ExpandedSchema};
-
-        let expanded = ExpandedManifest {
-            schemas: vec![ExpandedSchema {
-                name: "cdc".into(),
-                owner: Some("cdc_owner".into()),
-            }],
-            roles: Vec::new(),
-            grants: Vec::new(),
-            default_privileges: Vec::new(),
-            memberships: Vec::new(),
-        };
-
-        let names = referenced_schema_names(&expanded);
-        assert!(names.contains("cdc"));
-    }
-
-    #[test]
-    fn declared_schema_names_returns_declared_only() {
-        use pgroles_core::manifest::{ExpandedManifest, ExpandedSchema};
-
-        let expanded = ExpandedManifest {
-            schemas: vec![ExpandedSchema {
-                name: "cdc".into(),
-                owner: Some("cdc_owner".into()),
-            }],
-            roles: Vec::new(),
-            grants: Vec::new(),
-            default_privileges: Vec::new(),
-            memberships: Vec::new(),
-        };
-
-        let names = declared_schema_names(&expanded);
-        assert_eq!(names.len(), 1);
-        assert!(names.contains("cdc"));
-    }
-
-    #[test]
-    fn externally_required_schema_names_excludes_declared_schemas() {
-        use pgroles_core::manifest::{
-            ExpandedManifest, ExpandedSchema, Grant, ObjectTarget, ObjectType, Privilege,
-        };
-
-        let expanded = ExpandedManifest {
-            schemas: vec![ExpandedSchema {
-                name: "managed".into(),
-                owner: Some("managed_owner".into()),
-            }],
-            roles: Vec::new(),
-            grants: vec![
-                Grant {
-                    ensure: pgroles_core::manifest::Ensure::Present,
-                    role: "app".into(),
-                    privileges: vec![Privilege::Usage],
-                    object: ObjectTarget {
-                        object_type: ObjectType::Schema,
-                        schema: None,
-                        name: Some("managed".into()),
-                    },
-                },
-                Grant {
-                    ensure: pgroles_core::manifest::Ensure::Present,
-                    role: "app".into(),
-                    privileges: vec![Privilege::Select],
-                    object: ObjectTarget {
-                        object_type: ObjectType::Table,
-                        schema: Some("external".into()),
-                        name: Some("*".into()),
-                    },
-                },
-            ],
-            default_privileges: Vec::new(),
-            memberships: Vec::new(),
-        };
-
-        let names = externally_required_schema_names(&expanded);
-        assert_eq!(names.len(), 1);
-        assert!(names.contains("external"));
-        assert!(!names.contains("managed"));
     }
 
     #[test]
@@ -5643,14 +5331,6 @@ mod tests {
     }
 
     #[test]
-    fn retry_classifies_missing_database_objects_as_slow() {
-        let error = finalizer::Error::ApplyFailed(ReconcileError::MissingDatabaseObjects(
-            "schema \"etl\"".into(),
-        ));
-        assert_eq!(retry_class(&error), RetryClass::Slow);
-    }
-
-    #[test]
     fn retry_classifies_unsatisfiable_wildcard_grant_as_slow() {
         let error = finalizer::Error::ApplyFailed(ReconcileError::UnsatisfiableWildcardGrant(
             "UnsatisfiableWildcardGrant: function f2() is not grantable".into(),
@@ -5837,6 +5517,10 @@ mod tests {
         assert_eq!(
             classify_sqlx_error(&missing_object_sqlx_error()),
             SqlErrorKind::MissingDatabaseObject
+        );
+        assert_eq!(
+            classify_sqlx_error(&wrong_object_type_sqlx_error()),
+            SqlErrorKind::WrongObjectType
         );
         assert_eq!(
             classify_sqlx_error(&transient_sqlx_error()),

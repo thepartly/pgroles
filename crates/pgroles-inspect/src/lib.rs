@@ -21,6 +21,7 @@ mod roles;
 mod routines;
 mod safety;
 mod snapshot;
+mod targets;
 mod version;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,6 +56,7 @@ pub use safety::{
     DropRoleSafetyAssessment, DropRoleSafetyIssue, DropRoleSafetyReport, inspect_drop_role_safety,
 };
 pub use snapshot::RawInspection;
+pub use targets::{UnresolvedTarget, UnresolvedTargetReason};
 pub use version::{PgVersion, detect_execution_role, detect_pg_version};
 
 // ---------------------------------------------------------------------------
@@ -92,6 +94,10 @@ pub enum InspectError {
         failure: RoutineResolutionFailure,
         candidates: Vec<String>,
     },
+    /// Every rule whose object or schema is missing, or is of another kind
+    /// than the rule declares.
+    #[error("{}", targets::describe_unresolved_targets(.0))]
+    UnresolvedTargets(Vec<UnresolvedTarget>),
     #[error(
         "database grant target {target:?} does not match connected database {connected:?}; \
          pgroles reconciles database ACLs only for the connected database"
@@ -402,6 +408,10 @@ pub(crate) struct DefaultPrivScopePattern {
 pub struct InspectConfig {
     /// Routine rules to resolve by catalog identity before planning.
     pub(crate) routine_grants: Vec<pgroles_core::manifest::Grant>,
+
+    /// Objects and schemas that must resolve in the catalog before planning.
+    pub(crate) target_rules: Vec<targets::TargetRule>,
+
     /// The role names that the manifest manages (created by pgroles).
     /// Privileges and memberships are filtered to only include these roles.
     pub managed_roles: Vec<String>,
@@ -567,6 +577,7 @@ impl InspectConfig {
                 .filter(|grant| grant.object.object_type == ObjectType::Function)
                 .cloned()
                 .collect(),
+            target_rules: targets::rules_of(expanded),
             managed_roles: managed_roles.into_iter().collect(),
             membership_grantors: membership_grantors.into_iter().collect(),
             managed_schemas: managed_schemas.clone().into_iter().collect(),
@@ -632,6 +643,7 @@ impl InspectConfig {
                 .into_iter()
                 .filter(|grant| grant.object.schema.as_deref().is_some_and(has_bindings))
                 .collect(),
+            target_rules: base.target_rules,
             managed_roles: scope.roles.iter().cloned().collect(),
             membership_grantors: base.membership_grantors.clone(),
             managed_schemas: scope.schemas.keys().cloned().collect(),
@@ -703,6 +715,7 @@ impl InspectConfig {
         I: IntoIterator<Item = &'a InspectConfig>,
     {
         let mut routine_grants = Vec::new();
+        let mut target_rules = Vec::new();
         let mut managed_roles: BTreeSet<String> = BTreeSet::new();
         let mut managed_schemas: BTreeSet<String> = BTreeSet::new();
         let mut privilege_schemas: BTreeSet<String> = BTreeSet::new();
@@ -725,6 +738,7 @@ impl InspectConfig {
 
         for config in configs {
             routine_grants.extend(config.routine_grants.iter().cloned());
+            target_rules.extend(config.target_rules.iter().cloned());
             managed_roles.extend(config.managed_roles.iter().cloned());
             membership_grantors.extend(config.membership_grantors.iter().cloned());
             managed_schemas.extend(config.managed_schemas.iter().cloned());
@@ -756,6 +770,7 @@ impl InspectConfig {
 
         Self {
             routine_grants,
+            target_rules,
             managed_roles: managed_roles.into_iter().collect(),
             membership_grantors: membership_grantors.into_iter().collect(),
             managed_schemas: managed_schemas.into_iter().collect(),
@@ -797,6 +812,22 @@ impl InspectConfig {
         managed_roles.extend(roles);
         self.managed_roles = managed_roles.into_iter().collect();
         self
+    }
+
+    /// Read the same scope without requiring the policy's objects and schemas
+    /// to resolve, for callers that report current state and plan nothing.
+    pub fn without_target_rules(mut self) -> Self {
+        self.target_rules.clear();
+        self
+    }
+
+    /// Read roles and memberships without requiring any object the policy
+    /// names to exist. Revoking temporary access must not wait on an unrelated
+    /// table or routine that has been dropped.
+    pub fn for_memberships(self) -> Self {
+        let mut config = self.without_target_rules();
+        config.routine_grants.clear();
+        config
     }
 }
 
@@ -927,29 +958,6 @@ pub async fn inspect_with_diagnostics(
 ) -> Result<InspectionResult, InspectError> {
     let raw = RawInspection::read(pool, config).await?;
     std::sync::Arc::new(raw).derive_bounded(pool, config).await
-}
-
-/// Fetch the names of all non-system schemas in the target database.
-///
-/// Used for pre-flight validation — the operator checks that every schema
-/// referenced by a policy exists before rendering GRANT statements that would
-/// otherwise fail mid-transaction with `schema "X" does not exist`.
-///
-/// Returns a [`BTreeSet`] for efficient membership lookup. Excludes
-/// `pg_catalog`, `pg_toast`, other `pg_*` schemas, and `information_schema`.
-pub async fn fetch_existing_schemas(
-    pool: &PgPool,
-) -> Result<std::collections::BTreeSet<String>, InspectError> {
-    let rows: Vec<(String,)> = sqlx::query_as(
-        r#"
-        SELECT nspname::text FROM pg_namespace
-        WHERE nspname NOT LIKE 'pg_%'
-          AND nspname <> 'information_schema'
-        "#,
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows.into_iter().map(|r| r.0).collect())
 }
 
 #[derive(Debug, sqlx::FromRow)]

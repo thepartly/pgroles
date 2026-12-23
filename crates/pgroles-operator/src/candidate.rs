@@ -924,8 +924,6 @@ async fn plan_against_target(
     }
     let content = &candidate.spec.content;
 
-    crate::reconciler::validate_referenced_schemas_exist(target.pool(), &expanded).await?;
-
     let reconciliation_mode: pgroles_core::diff::ReconciliationMode =
         content.reconciliation_mode.into();
     if pgroles_core::diff::additive_ignores_absence_assertions(&desired, reconciliation_mode) {

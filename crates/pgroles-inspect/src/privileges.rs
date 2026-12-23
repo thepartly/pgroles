@@ -2926,6 +2926,7 @@ mod tests {
 
     fn live_config(schema: &str, role: &str) -> crate::InspectConfig {
         crate::InspectConfig {
+            target_rules: Vec::new(),
             routine_grants: Vec::new(),
             membership_grantors: Vec::new(),
             managed_roles: vec![role.to_string()],
@@ -3110,6 +3111,7 @@ mod inherent_tests {
             exec(&pool, "GRANT SELECT ON inh_schema.widgets TO inh_owner").await;
 
             let config = InspectConfig {
+                target_rules: Vec::new(),
                 routine_grants: Vec::new(),
                 managed_roles: vec!["inh_owner".to_string()],
                 managed_schemas: vec!["inh_schema".to_string()],
