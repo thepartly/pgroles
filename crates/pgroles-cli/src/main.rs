@@ -198,6 +198,43 @@ enum Commands {
         database: DatabaseArgs,
     },
 
+    /// Show or check which logins can use an object, by any route.
+    ///
+    /// PostgreSQL answers, so memberships, SET ROLE, ownership, PUBLIC,
+    /// predefined roles, superusers and column grants all count, whether or not
+    /// a manifest declares them. Name one object with --type, --schema and
+    /// --name, or pass a file of assertions with --check.
+    Access {
+        /// Path to an access checks YAML file. Exits with code 2 when a check
+        /// fails.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["object_type", "schema", "name", "privileges"])]
+        check: Option<PathBuf>,
+
+        /// Kind of object to look up.
+        #[arg(long = "type", default_value = "table", value_parser = parse_object_type)]
+        object_type: pgroles_core::manifest::ObjectType,
+
+        /// Schema of the object.
+        #[arg(long)]
+        schema: Option<String>,
+
+        /// Object name, or "*" for every object of the type in the schema. A
+        /// function may be named with or without its input types.
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Privilege to look up; repeat for several. Default: all of them.
+        #[arg(long = "privilege", value_name = "PRIVILEGE", value_parser = parse_privilege)]
+        privileges: Vec<pgroles_core::manifest::Privilege>,
+
+        /// Output format.
+        #[arg(long, default_value = "text")]
+        format: AccessFormat,
+
+        #[command(flatten)]
+        database: DatabaseArgs,
+    },
+
     /// Generate a manifest YAML from the current database state (brownfield adoption).
     ///
     /// Introspects all non-system roles, their grants, default privileges, and
@@ -409,6 +446,23 @@ enum GraphFormat {
     Mermaid,
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum AccessFormat {
+    Text,
+    Json,
+}
+
+fn parse_object_type(value: &str) -> Result<pgroles_core::manifest::ObjectType, String> {
+    serde_yaml::from_str(value).map_err(|_| {
+        "expected table, view, materialized_view, sequence, function, schema, database or type"
+            .to_string()
+    })
+}
+
+fn parse_privilege(value: &str) -> Result<pgroles_core::manifest::Privilege, String> {
+    serde_yaml::from_str(&value.to_uppercase()).map_err(|_| "unknown privilege".to_string())
+}
+
 #[derive(Clone, Debug, clap::ValueEnum)]
 enum GraphScope {
     Managed,
@@ -544,6 +598,28 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             cmd_inspect(file.as_deref(), bundle.as_deref(), &database).await?;
             Ok(ExitCode::SUCCESS)
+        }
+        Commands::Access {
+            check,
+            object_type,
+            schema,
+            name,
+            privileges,
+            format,
+            database,
+        } => {
+            cmd_access(
+                check.as_deref(),
+                pgroles_core::access::AccessTarget {
+                    object_type,
+                    schema,
+                    name,
+                },
+                privileges,
+                format,
+                &database,
+            )
+            .await
         }
         Commands::Generate {
             database,
@@ -1859,6 +1935,68 @@ async fn cmd_diff(
         export,
         exit_policy.signals(&summary, &undeclared),
     )
+}
+
+async fn cmd_access(
+    check: Option<&Path>,
+    target: pgroles_core::access::AccessTarget,
+    privileges: Vec<pgroles_core::manifest::Privilege>,
+    format: AccessFormat,
+    connection: &DatabaseArgs,
+) -> Result<ExitCode> {
+    // Everything about the request is validated before connecting.
+    let checks = match check {
+        Some(path) => {
+            let yaml = std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read access checks: {}", path.display()))?;
+            Some(pgroles_core::access::parse_access_checks(&yaml)?)
+        }
+        None => None,
+    };
+    let Some(checks) = checks else {
+        let applicable = pgroles_core::access::privileges_of(target.object_type);
+        target
+            .validate()
+            .map_err(|problem| anyhow::anyhow!("{problem} (or pass --check)"))?;
+        if let Some(privilege) = privileges.iter().find(|p| !applicable.contains(p)) {
+            anyhow::bail!("{privilege} does not apply to a {}", target.object_type);
+        }
+        let privileges: std::collections::BTreeSet<_> = if privileges.is_empty() {
+            applicable.iter().copied().collect()
+        } else {
+            privileges.into_iter().collect()
+        };
+        let pool = connect_db(connection).await?;
+        let found = pgroles_inspect::AccessReader::new(&pool)
+            .await?
+            .read(&target, &privileges)
+            .await?;
+        match format {
+            AccessFormat::Text => print!("{}", pgroles_cli::format_object_access(&found)),
+            AccessFormat::Json => println!("{}", serde_json::to_string_pretty(&found)?),
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+
+    let pool = connect_db(connection).await?;
+    let reader = pgroles_inspect::AccessReader::new(&pool).await?;
+    let mut results = Vec::with_capacity(checks.checks.len());
+    for check in &checks.checks {
+        let found = reader
+            .read(&check.object, &check.privileges)
+            .await
+            .with_context(|| format!("access check {}", check.label()))?;
+        results.push(check.evaluate(&found));
+    }
+    match format {
+        AccessFormat::Text => print!("{}", pgroles_cli::format_access_checks(&results)),
+        AccessFormat::Json => println!("{}", serde_json::to_string_pretty(&results)?),
+    }
+    Ok(if results.iter().all(|result| result.passed) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_DRIFT)
+    })
 }
 
 async fn cmd_apply(

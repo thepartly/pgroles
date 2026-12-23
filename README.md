@@ -160,6 +160,7 @@ docker run --rm ghcr.io/thepartly/pgroles --help
 - **Brownfield adoption** — `pgroles generate` introspects an existing database and produces a manifest you can refine. Add `--suggest-profiles` to deterministically refactor roles that share a privilege shape across schemas into reusable profiles, with a built-in round-trip check that guarantees the suggested manifest doesn't widen privileges.
 - **Reproducible export** — `pgroles generate --output` writes the current database state directly to a manifest file.
 - **Drift detection** — `pgroles diff --exit-code` returns exit code 2 on drift, designed for CI gates. Add `--fail-on-undeclared` to also fail when a role outside the manifest holds access in its schemas.
+- **Effective access checks** — `pgroles access` lists every login that can use an object, through grants, memberships, `SET ROLE`, ownership, `PUBLIC` or predefined roles, and `--check` fails CI when the wrong one can.
 - **Password management** — login roles can set passwords from environment variables (CLI) or Kubernetes Secrets (operator), with `VALID UNTIL` expiration and redacted output.
 - **Safe role removal** — preflight checks for owned objects, active sessions, and dependencies before dropping roles. Explicit `retirements` declare cleanup steps.
 - **Managed PostgreSQL** — works with RDS, Aurora, Cloud SQL, AlloyDB, and Azure Database for PostgreSQL. Detects provider-specific reserved roles and warns about privilege limitations.

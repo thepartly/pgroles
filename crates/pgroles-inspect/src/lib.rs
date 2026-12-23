@@ -4,6 +4,7 @@
 //! representing the current state of roles, grants, default privileges, and
 //! memberships in a PostgreSQL database.
 
+mod access;
 pub mod auth;
 #[cfg(feature = "azure")]
 pub mod azure_auth;
@@ -37,6 +38,7 @@ use pgroles_core::model::RoleGraph;
 use pgroles_core::ownership::ManagedScope;
 
 // Re-export the sub-modules' public items for testing / advanced use.
+pub use access::{AccessError, AccessReader};
 pub use cloud::{CloudProvider, PrivilegeLevel, detect_privilege_level};
 pub use guards::{
     ExecutionBlocker, ExecutionGuard, ExecutionGuardFindings, ExecutionSettings,

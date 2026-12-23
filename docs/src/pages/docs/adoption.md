@@ -121,7 +121,8 @@ The report covers grants on schemas, relations, columns, functions and types,
 and default privileges. It covers the database when the manifest has a database
 grant. It leaves out `PUBLIC`, an object's owner, superusers and the managed
 services' equivalents, `pg_*` roles, and the role pgroles connects as. Those can
-hold access too, as can members of a role that is reported or declared.
+hold access too, as can members of a role that is reported or declared. To see
+everyone who can use an object, run [`pgroles access`](/docs/effective-access).
 
 ## Multi-team adoption with bundles
 

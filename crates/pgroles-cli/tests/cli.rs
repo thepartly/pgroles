@@ -1194,6 +1194,37 @@ fn generate_missing_database_url() {
 // =========================================================================
 
 #[test]
+fn access_rejects_an_incomplete_request_before_connecting() {
+    for (args, expected) in [
+        (&["access"][..], "needs `schema` and `name`"),
+        (
+            &[
+                "access",
+                "--type",
+                "schema",
+                "--name",
+                "s",
+                "--privilege",
+                "select",
+            ][..],
+            "SELECT does not apply to a schema",
+        ),
+        (&["access", "--type", "tabel"][..], "expected table, view"),
+        (
+            &["access", "--check", "/nonexistent.yaml"][..],
+            "failed to read access checks",
+        ),
+    ] {
+        pgroles_cmd()
+            .env("DATABASE_URL", "postgres://unreachable.invalid/db")
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(expected));
+    }
+}
+
+#[test]
 fn diff_missing_database_url() {
     let manifest_file = write_temp_manifest(VALID_MINIMAL);
 
@@ -4895,6 +4926,83 @@ retirements:
     // =================================================================
     // Reconciliation mode live-DB tests
     // =================================================================
+
+    #[test]
+    #[ignore]
+    fn access_checks_fail_on_an_inherited_reader() {
+        let schema = unique_name("acc_schema");
+        let app = unique_name("acc_app");
+        let team = unique_name("acc_team");
+        let eve = unique_name("acc_eve");
+        execute_sql(&format!(
+            r#"
+            CREATE ROLE "{app}" LOGIN;
+            CREATE ROLE "{team}";
+            CREATE ROLE "{eve}" LOGIN IN ROLE "{team}";
+            CREATE SCHEMA "{schema}";
+            CREATE TABLE "{schema}"."cards" (id integer);
+            GRANT USAGE ON SCHEMA "{schema}" TO "{app}", "{team}";
+            GRANT SELECT ON "{schema}"."cards" TO "{app}", "{team}";
+            "#
+        ));
+        let checks = |only: &str, table: &str| {
+            write_temp_manifest(&format!(
+                r#"
+checks:
+  - name: cards stay private
+    object: {{ type: table, schema: {schema}, name: {table} }}
+    privileges: [SELECT]
+    only: [{only}]
+    required: [{app}]
+"#
+            ))
+        };
+        let access = |args: &[&str]| {
+            pgroles_cmd()
+                .args(["access", "--database-url", &database_url()])
+                .args(args)
+                .assert()
+        };
+        let route = format!("granted to \"{team}\", via {eve} > {team}");
+
+        let failing = checks(&app, "cards");
+        access(&["--check", failing.path().to_str().unwrap()])
+            .code(2)
+            .stdout(predicate::str::contains("FAIL cards stay private"))
+            .stdout(predicate::str::contains(format!(
+                "\"{eve}\" has SELECT on table \"{schema}\".\"cards\": {route}"
+            )));
+        let passing = checks(&format!("{app}, {eve}"), "cards");
+        access(&["--check", passing.path().to_str().unwrap()])
+            .success()
+            .stdout(predicate::str::contains("PASS cards stay private"));
+        let typo = checks(&app, "crads");
+        access(&["--check", typo.path().to_str().unwrap()])
+            .code(1)
+            .stderr(predicate::str::contains("matches no object"));
+        access(&["--schema", &schema, "--name", "cards"])
+            .success()
+            .stdout(predicate::str::contains(format!(
+                "\"{eve}\": SELECT ({route})"
+            )))
+            .stdout(predicate::str::contains(format!(
+                "\"{app}\": SELECT (granted directly)"
+            )));
+        let json = access(&["--schema", &schema, "--name", "cards", "--format", "json"]).success();
+        let found: serde_json::Value = serde_json::from_slice(&json.get_output().stdout).unwrap();
+        let entry = found[0]["access"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["role"] == eve.as_str())
+            .unwrap();
+        assert_eq!(entry["source"], "grant");
+        assert_eq!(entry["path"], serde_json::json!([eve, team]));
+
+        execute_sql(&format!(
+            r#"DROP SCHEMA "{schema}" CASCADE; DROP ROLE "{eve}"; DROP ROLE "{team}"; DROP ROLE "{app}";"#
+        ));
+    }
 
     #[test]
     #[ignore]

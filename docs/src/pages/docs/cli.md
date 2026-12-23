@@ -213,6 +213,25 @@ pgroles inspect --bundle path/to/pgroles.bundle.yaml --database-url postgres://l
 
 Without `-f` or `--bundle`, `inspect` shows all non-system roles and visible privileges. With `-f`, it scopes inspection to the manifest's managed roles and referenced schemas. With `--bundle`, it scopes inspection to the composed managed ownership boundary and prints a managed-scope summary before the role graph summary.
 
+## access
+
+List every login that can use an object, by any route, or check a file of
+assertions against the database. See [effective access checks](/docs/effective-access).
+
+```shell
+pgroles access --schema payments --name cards --privilege SELECT
+pgroles access --check access-checks.yaml
+```
+
+| Flag | Description |
+|---|---|
+| `--check` | Access checks file. Exits with 2 when a check fails; cannot be combined with the flags that name an object |
+| `--type` | `table` (default), `view`, `materialized_view`, `sequence`, `function`, `schema`, `database`, or `type` |
+| `--schema`, `--name` | The object. `--name "*"` covers every object of the type in the schema; a function name without input types covers every overload |
+| `--privilege` | Privilege to look up; repeat for several. Default: all of them |
+| `--format` | `text` (default) or `json` |
+| `--database-url` | PostgreSQL connection string (or `DATABASE_URL` env) |
+
 ## generate
 
 Generate a YAML manifest from the current database state. This is the primary tool for brownfield adoption — it introspects all non-system roles, their attributes and config defaults, grants, default privileges, and memberships, then emits a flat manifest (no profiles) that faithfully reproduces the current state.

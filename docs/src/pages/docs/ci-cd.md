@@ -24,6 +24,9 @@ with `2` before anything is planned. A gate that treats `2` as acceptable drift
 must also confirm the run produced its output; the
 [PR-comment recipe](#diff-as-a-pr-comment) checks for the review file.
 
+To check who can use a sensitive object, whatever gave them access, add
+[`pgroles access --check`](/docs/effective-access#check-it-in-ci).
+
 ## GitHub Actions
 
 These examples use the published Docker image, which requires no toolchain installation. Your runner needs network access to the database — see the platform guides linked above if you need to set up a proxy or VPN.

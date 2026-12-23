@@ -281,8 +281,10 @@ Before completing a change:
    assignment needs a usable SET path; transferring an existing schema also
    requires database `CREATE` for its new owner
 7. apply first in a non-production environment when possible
-8. run positive and negative SQL checks as the actual login roles
-9. run a second diff and require no changes within the selected mode
+8. for sensitive objects, run `pgroles access --schema S --name T` and confirm that
+   only the intended logins appear; keep the answer in an access checks file for CI
+9. run positive and negative SQL checks as the actual login roles
+10. run a second diff and require no changes within the selected mode
 
 Read the matching-version documentation for manifest syntax, staged adoption,
 executor privileges, managed-provider limitations, and tooling details.

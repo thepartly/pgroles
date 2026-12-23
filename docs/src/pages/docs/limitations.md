@@ -64,7 +64,7 @@ If identical effects remain after apply, the operator reports `NonConvergentPlan
 and retries at the policy interval. Investigate the retained ACL and authority
 instead of repeatedly approving the same changes.
 
-More generally, pgroles converges managed direct ACLs; it does not claim that absence from a manifest means absence of effective access. Membership, ownership, `PUBLIC`, column grants, row security, or unmodeled object types may change the answer. Use PostgreSQL's `has_*_privilege` and `pg_has_role` functions to verify the effective path. Work through [The permission chain](/docs/postgresql-access-model) and [The security review](/docs/postgresql-security-review) to test those paths interactively.
+More generally, pgroles converges managed direct ACLs; it does not claim that absence from a manifest means absence of effective access. Membership, ownership, `PUBLIC`, column grants, row security, or unmodeled object types may change the answer. Use [`pgroles access`](/docs/effective-access) to see who can use an object and by what route, or PostgreSQL's `has_*_privilege` and `pg_has_role` functions directly. Work through [The permission chain](/docs/postgresql-access-model) and [The security review](/docs/postgresql-security-review) to test those paths interactively.
 
 ## Predefined roles
 
