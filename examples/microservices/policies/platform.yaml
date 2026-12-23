@@ -25,6 +25,14 @@ roles:
     password: { from_env: BOB_FULFILLMENT_PASSWORD }
     comment: "Fulfillment engineer; inherits team_fulfillment"
 
+grants:
+  - role: team_payments
+    privileges: [CONNECT]
+    object: { type: database, name: pgroles_test }
+  - role: team_fulfillment
+    privileges: [CONNECT]
+    object: { type: database, name: pgroles_test }
+
 memberships:
   - role: team_payments
     members:

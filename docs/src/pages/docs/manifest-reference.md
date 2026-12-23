@@ -474,9 +474,10 @@ Bundle composition is a CLI/core feature. The Kubernetes operator reconciles a s
 
 | Field | Description |
 |---|---|
-| `shared.default_owner` | Default owner context shared across source documents. Like a top-level `default_owner`, it claims ownership of every schema binding without an explicit `owner`, so every fragment that lists a schema must then hold that schema's `owner` facet. Leave it unset when one fragment owns schemas and another only binds profiles to them, and set `owner` explicitly in the owning fragment instead |
+| `shared.default_owner` | Default owner context shared across source documents. Like a top-level `default_owner`, it becomes the owner of every schema without an explicit `owner`, so one fragment must hold the `owner` facet of each such schema |
 | `shared.auth_providers` | Shared auth provider metadata |
 | `shared.profiles` | Shared profile registry used by source documents |
+| `scope_enforcement` | `warn` (default) or `strict`: whether a fragment that manages memberships, database privileges or roles outside its scope is reported or rejected. See [scope enforcement](/docs/bundle-composition#scope-enforcement) |
 | `sources` | Relative file paths to policy documents that will be composed together |
 
 ### Policy fragment fields
@@ -486,6 +487,12 @@ Bundle composition is a CLI/core feature. The Kubernetes operator reconciles a s
 | `policy.name` | Human-readable source label used in conflict and plan output |
 | `scope` | The ownership boundary this document is allowed to manage |
 
+| Scope field | What the document manages |
+|---|---|
+| `scope.roles` | Roles it defines or retires, and any role, such as `pg_monitor`, whose members it declares |
+| `scope.schemas` | Schema facets, listed below |
+| `scope.databases` | Databases whose `PUBLIC` privileges it declares, or where it grants to roles other documents own |
+
 Schema scope is split into explicit facets:
 
 | Facet | Description |
@@ -493,7 +500,7 @@ Schema scope is split into explicit facets:
 | `owner` | Manage schema creation and ownership convergence |
 | `bindings` | Manage profile expansion, grants, and default privileges tied to the schema |
 
-Two source documents may reference the same schema only when they manage disjoint facets. If two documents claim the same role, grant, default-privilege rule, membership selector, or schema facet, composition fails before any database inspection begins.
+Two source documents may reference the same schema only when they manage disjoint facets. If two documents claim the same role, grant, default-privilege rule, membership selector, schema facet, or database, composition fails before any database inspection begins.
 
 ## Size limits
 
