@@ -189,7 +189,8 @@ Approve or reject the current plan explicitly:
 
 A decision is a write to the plan's status subresource: one terminal `Approved`
 or `Denied` condition plus the deciding identity, in the same write. There are
-no approval annotations — setting `pgroles.io/approved` does nothing.
+no approval annotations — setting `pgroles.io/approved` does nothing. A person
+can decide in a browser with `pgroles ui`, which acts as their kubeconfig user.
 
 ```bash
 kubectl -n <namespace> patch pgplan <plan-name> \

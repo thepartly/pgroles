@@ -369,7 +369,23 @@ One candidate in detail — phase, full content digest, conditions with their me
 
 Prints the reviewed plan's SQL on stdout — what approving the candidate would execute. It reads `status.sqlInline`, falling back to the gzipped ConfigMap in `status.sqlRef` when the plan is too large to inline. A plan whose SQL survives only as a truncated preview is an error rather than a short diff. Context lines go to stderr, so stdout pipes cleanly into a file or a reviewer's pager.
 
-Deciding a plan is deliberately not a CLI verb: a decision is a status write gated by admission so that `decidedBy` records an authenticated identity. Approve and reject with `kubectl` — see [Deciding a plan](/docs/operator-plan-approval#deciding-a-plan).
+Deciding a plan is deliberately not a CLI verb: a decision is a status write gated by admission so that `decidedBy` records an authenticated identity. Approve and reject with `kubectl` or [`pgroles ui`](#ui) — see [Deciding a plan](/docs/operator-plan-approval#deciding-a-plan).
+
+## ui
+
+Serve a page on `127.0.0.1` to review plans and handle temporary access with your own kubeconfig. See [Review in a browser](/docs/ui).
+
+```shell
+pgroles ui -n databases
+pgroles ui --demo
+```
+
+| Flag | Description |
+|---|---|
+| `--port` | Port on `127.0.0.1` (default: `8432`) |
+| `-n`, `--namespace` | Namespace to show first (default: the context's namespace) |
+| `--context` | Kubeconfig context to use instead of the current one |
+| `--demo` | Use made-up data and connect to nothing |
 
 ## graph
 
