@@ -1,6 +1,8 @@
 # Bootstrap roles and schemas so service-owned migrations can run before
 # object-level grants are available.
 
+scope_enforcement: strict
+
 sources:
   - file: policies/billing-bootstrap.yaml
   - file: policies/shipping-bootstrap.yaml

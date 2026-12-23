@@ -40,9 +40,6 @@ grants:
   - role: billing_worker
     privileges: [CONNECT]
     object: { type: database, name: pgroles_test }
-  - role: team_payments
-    privileges: [CONNECT]
-    object: { type: database, name: pgroles_test }
 
   - role: billing_migrator
     privileges: [USAGE, CREATE]
