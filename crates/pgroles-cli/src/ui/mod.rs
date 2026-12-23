@@ -607,6 +607,7 @@ async fn overview(State(ui): State<Arc<Ui>>, Path(namespace): Path<String>) -> A
         view::request(
             request,
             policies.as_deref().unwrap_or_default(),
+            access_policies.as_deref().unwrap_or_default(),
             requests.as_deref().unwrap_or_default(),
             &ui.user,
             may_decide,
