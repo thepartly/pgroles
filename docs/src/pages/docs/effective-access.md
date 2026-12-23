@@ -38,7 +38,8 @@ another. Run the command again after a change.
 
 `--type` selects another kind of object, `--name "*"` covers every object of that
 type in the schema, and `--format json` prints the same data for scripts. For
-types, `"*"` leaves out the row type of each table and generated array types.
+types, `"*"` leaves out generated array types and the row type of each table; name
+a row type to check it.
 
 ## Check it in CI
 

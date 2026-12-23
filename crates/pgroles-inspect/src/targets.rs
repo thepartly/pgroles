@@ -190,13 +190,14 @@ impl TargetRule {
 }
 
 /// The kinds the catalog holds under one name. Relations and types have
-/// separate catalogs, and most relations also own a row type of their name.
+/// separate catalogs, and most relations also own a row type of their name,
+/// which carries `USAGE` of its own and is a valid `type` target.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct CatalogKinds {
     /// `pg_class.relkind`.
     relation: Option<char>,
-    /// A `pg_type` entry that is neither a row type nor an array type.
-    standalone_type: bool,
+    /// A `pg_type` entry other than a generated array type.
+    grantable_type: bool,
 }
 
 const COMPOSITE_TYPE: char = 'c';
@@ -204,7 +205,7 @@ const COMPOSITE_TYPE: char = 'c';
 impl CatalogKinds {
     /// `None` when the name holds what the rule declares.
     fn mismatch(&self, declared: ObjectType) -> Option<UnresolvedTargetReason> {
-        if declared == ObjectType::Type && self.standalone_type {
+        if declared == ObjectType::Type && self.grantable_type {
             return None;
         }
         let (actual, managed) = match self.relation {
@@ -216,7 +217,7 @@ impl CatalogKinds {
             Some('i' | 'I') => ("index", None),
             Some(COMPOSITE_TYPE) => ("composite type", Some(ObjectType::Type)),
             Some(_) => ("relation of another kind", None),
-            None if self.standalone_type => ("type", Some(ObjectType::Type)),
+            None if self.grantable_type => ("type", Some(ObjectType::Type)),
             None => return Some(UnresolvedTargetReason::ObjectMissing),
         };
         (managed != Some(declared)).then(|| UnresolvedTargetReason::WrongKind {
@@ -278,11 +279,9 @@ impl TargetCatalog {
                 JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
                 JOIN unnest($1::text[], $2::text[]) AS target(schema_name, object_name)
                   ON n.nspname = target.schema_name AND t.typname = target.object_name
-                LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid
-                WHERE (t.typrelid = 0 OR c.relkind = 'c')
-                  AND NOT EXISTS (
-                      SELECT 1 FROM pg_catalog.pg_type element WHERE element.typarray = t.oid
-                  )
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_type element WHERE element.typarray = t.oid
+                )
                 "#,
             )
             .bind(&name_schemas)
@@ -290,7 +289,7 @@ impl TargetCatalog {
             .fetch_all(pool)
             .await?;
             for key in types {
-                kinds.entry(key).or_default().standalone_type = true;
+                kinds.entry(key).or_default().grantable_type = true;
             }
         }
 
@@ -388,7 +387,7 @@ mod tests {
     fn relation(relkind: char) -> CatalogKinds {
         CatalogKinds {
             relation: Some(relkind),
-            standalone_type: relkind == COMPOSITE_TYPE,
+            grantable_type: relkind == COMPOSITE_TYPE,
         }
     }
 
@@ -434,7 +433,7 @@ mod tests {
     fn a_plain_type_is_missing_as_nothing_but_wrong_as_a_table() {
         let kinds = CatalogKinds {
             relation: None,
-            standalone_type: true,
+            grantable_type: true,
         };
         assert_eq!(kinds.mismatch(ObjectType::Type), None);
         assert!(matches!(

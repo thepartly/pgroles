@@ -91,8 +91,9 @@ fn kind_of(object_type: ObjectType) -> Kind {
             holds: "has_function_privilege(a.oid, o.oid, p.privilege)",
             holds_column: "false",
         },
-        // A wildcard covers what a manifest can name: not a relation's row type
-        // or a generated array type, which has no privileges of its own.
+        // A wildcard leaves out relations' row types, which `PUBLIC` can use by
+        // default, and generated array types, which have no privileges of their
+        // own. Either can still be named.
         ObjectType::Type => Kind {
             objects: "SELECT t.oid, t.typname::text AS name, n.oid AS schema_oid, \
                       t.typowner AS owner, coalesce(t.typacl, acldefault('T', t.typowner)) AS acl \

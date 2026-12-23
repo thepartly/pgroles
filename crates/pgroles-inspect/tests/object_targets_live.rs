@@ -115,6 +115,9 @@ async fn correctly_declared_kinds_resolve() {
             ("type", "addr"),
             ("type", "status"),
             ("type", "code"),
+            // A table's row type carries `USAGE` too, and `generate` exports it.
+            ("type", "orders"),
+            ("type", "orders_v"),
         ]))
         .await;
     fixture.drop().await;
@@ -135,7 +138,7 @@ async fn every_wrong_kind_is_reported_with_the_kind_to_declare() {
         ("table", "orders_idx", None),
         ("view", "orders", Some(ObjectType::Table)),
         ("sequence", "orders", Some(ObjectType::Table)),
-        ("type", "orders", Some(ObjectType::Table)),
+        ("type", "order_seq", Some(ObjectType::Sequence)),
     ];
     let rules: Vec<(&str, &str)> = cases.iter().map(|(kind, name, _)| (*kind, *name)).collect();
     let unresolved = fixture.unresolved(&grants(&rules)).await;
