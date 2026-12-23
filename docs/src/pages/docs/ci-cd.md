@@ -15,8 +15,8 @@ For Cloud SQL or RDS connectivity setup (auth proxies, VPC access, IAM authentic
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | Database is in sync with the manifest |
-| `2` | Drift detected — roles, grants, or memberships differ |
+| `0` | The roles the manifest declares match the database |
+| `2` | Drift detected — roles, grants, or memberships differ. With `--fail-on-undeclared`, also when an [undeclared role](/docs/adoption#undeclared-roles) holds access |
 | Other | Command or connectivity failure |
 
 Command-line usage errors, such as an unknown or misspelled flag, also exit

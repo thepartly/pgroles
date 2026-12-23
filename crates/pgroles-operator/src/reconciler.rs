@@ -1178,15 +1178,15 @@ async fn reconcile_apply_inner(
 
     tracing::debug!(name, namespace, "ownership claims recorded");
 
-    if let Some(conflict_message) = detect_policy_conflict(
-        ctx,
+    let peers = list_policies(ctx).await?;
+    let peer_roles = roles_named_by_peers(resource, identity, resolved_target.as_ref(), &peers);
+    if let Some(conflict_message) = detect_policy_conflict_in_list(
         resource,
         identity,
         resolved_target.as_ref(),
         &ownership,
-    )
-    .await?
-    {
+        peers,
+    ) {
         update_status(ctx, resource, |status| {
             status.set_condition(ready_condition(
                 false,
@@ -1283,6 +1283,7 @@ async fn reconcile_apply_inner(
         &name,
         &namespace,
         identity,
+        peer_roles,
         &mut handoff,
     )
     .await;
@@ -1401,6 +1402,7 @@ async fn apply_under_lock(
     name: &str,
     namespace: &str,
     identity: &DatabaseIdentity,
+    peer_roles: BTreeSet<String>,
     handoff: &mut ParentHandoff,
 ) -> Result<(Action, ReconcileOutcome), ReconcileError> {
     // 5a. Resolve the identity of the database actually on the other end of
@@ -1505,7 +1507,8 @@ async fn apply_under_lock(
                     .iter()
                     .map(|retirement| retirement.role.clone()),
             )
-            .with_additional_roles(ephemeral_roles.additional_roles.iter().cloned());
+            .with_additional_roles(ephemeral_roles.additional_roles.iter().cloned())
+            .reporting_undeclared_access(peer_roles);
     let inspection = pgroles_inspect::inspect_with_diagnostics(pool, &inspect_config).await?;
     ctx.observability.record_inspection(&inspection.stats);
     // Unsatisfiable wildcard grants mean the desired state cannot be reliably
@@ -1524,6 +1527,7 @@ async fn apply_under_lock(
             "detected column-level grant pgroles does not manage"
         );
     }
+    report_undeclared_access(ctx, resource, &inspection.diagnostics.undeclared_grantees).await?;
     let current = inspection.graph;
     let conflicts = crate::ephemeral::retain_live_unmanaged_memberships(
         &mut effective_desired,
@@ -3685,6 +3689,43 @@ fn apply_mode_deprecation_condition(resource: &PostgresPolicy, status: &mut Post
     status.set_condition(crate::crd::mode_value_deprecated_condition());
 }
 
+/// Publish the roles found holding undeclared access, writing status only when
+/// the finding changed.
+async fn report_undeclared_access(
+    ctx: &OperatorContext,
+    resource: &PostgresPolicy,
+    grantees: &[pgroles_inspect::UndeclaredGrantee],
+) -> Result<(), ReconcileError> {
+    for grantee in grantees {
+        tracing::warn!(policy = %resource.name_any(), "undeclared role {grantee}");
+    }
+    let found = (!grantees.is_empty()).then(|| crate::crd::undeclared_access_condition(grantees));
+    let recorded = resource
+        .status
+        .as_ref()
+        .and_then(|status| {
+            status
+                .conditions
+                .iter()
+                .find(|c| c.condition_type == crate::crd::CONDITION_UNDECLARED_ACCESS)
+        })
+        .and_then(|condition| condition.message.as_ref());
+    if recorded
+        == found
+            .as_ref()
+            .and_then(|condition| condition.message.as_ref())
+    {
+        return Ok(());
+    }
+    update_status(ctx, resource, |status| match found {
+        Some(condition) => status.set_condition(condition),
+        None => status
+            .conditions
+            .retain(|c| c.condition_type != crate::crd::CONDITION_UNDECLARED_ACCESS),
+    })
+    .await
+}
+
 /// Keep additive mode's ignored security assertions visible on every status
 /// written for the policy, and clear the condition as soon as the combination
 /// no longer applies.
@@ -3743,26 +3784,47 @@ async fn resolve_database_target(
     ))
 }
 
-async fn detect_policy_conflict(
-    ctx: &OperatorContext,
-    resource: &PostgresPolicy,
-    identity: &DatabaseIdentity,
-    resolved_target: Option<&crate::crd::ResolvedDatabaseTarget>,
-    ownership: &crate::crd::OwnershipClaims,
-) -> Result<Option<String>, ReconcileError> {
+async fn list_policies(ctx: &OperatorContext) -> Result<Vec<PostgresPolicy>, ReconcileError> {
     let api: Api<PostgresPolicy> = match &ctx.watch_namespace {
         Some(namespace) => Api::namespaced(ctx.kube_client.clone(), namespace),
         None => Api::all(ctx.kube_client.clone()),
     };
-    let policies = bounded_k8s_call("list PostgresPolicy", api.list(&Default::default())).await?;
+    Ok(
+        bounded_k8s_call("list PostgresPolicy", api.list(&Default::default()))
+            .await?
+            .items,
+    )
+}
 
-    Ok(detect_policy_conflict_in_list(
-        resource,
-        identity,
-        resolved_target,
-        ownership,
-        policies,
-    ))
+/// Roles that other policies on the same database name. Their access is
+/// somebody's decision, so this policy does not report it as undeclared. A
+/// suspended or observing policy still declares its roles.
+fn roles_named_by_peers(
+    resource: &PostgresPolicy,
+    identity: &DatabaseIdentity,
+    resolved_target: Option<&crate::crd::ResolvedDatabaseTarget>,
+    policies: &[PostgresPolicy],
+) -> BTreeSet<String> {
+    let this = (resource.namespace(), resource.name_any());
+    policies
+        .iter()
+        .filter(|other| (other.namespace(), other.name_any()) != this)
+        .filter(|other| {
+            other.namespace().is_some_and(|namespace| {
+                crate::crd::targets_same_database(
+                    identity,
+                    resolved_target,
+                    &DatabaseIdentity::from_connection(&namespace, &other.spec.connection),
+                    other
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.resolved_database_target.as_ref()),
+                )
+            })
+        })
+        .filter_map(|other| other.spec.ownership_claims().ok())
+        .flat_map(|claims| claims.referenced_roles)
+        .collect()
 }
 
 fn detect_policy_conflict_in_list(
@@ -5780,6 +5842,66 @@ mod tests {
             },
         );
         assert_eq!(summary.passwords_set, 1);
+    }
+
+    #[test]
+    fn peers_on_the_same_database_account_for_their_roles() {
+        let resource = valid_role_policy("this", "app", "shared-db-secret");
+        let identity = DatabaseIdentity::from_connection("default", &resource.spec.connection);
+        let mut observing = valid_role_policy("observer", "reporter", "shared-db-secret");
+        observing.spec.mode = PolicyMode::Observe;
+        let mut suspended = valid_role_policy("suspended", "batch", "shared-db-secret");
+        suspended.spec.suspend = true;
+        let peers = [
+            resource.clone(),
+            observing,
+            suspended,
+            valid_role_policy("elsewhere", "stranger", "other-db-secret"),
+            invalid_profile_policy("invalid", "shared-db-secret"),
+        ];
+
+        assert_eq!(
+            roles_named_by_peers(&resource, &identity, None, &peers),
+            BTreeSet::from(["batch".to_string(), "reporter".to_string()])
+        );
+    }
+
+    #[test]
+    fn undeclared_access_condition_is_bounded_and_ignores_object_counts() {
+        let grantee = |index: usize, objects: usize| pgroles_inspect::UndeclaredGrantee {
+            role: format!("role{index:02}"),
+            can_login: true,
+            access: vec![
+                pgroles_inspect::UndeclaredAccess {
+                    schema: Some("app".to_string()),
+                    kind: pgroles_inspect::UndeclaredAccessKind::Table,
+                    privileges: BTreeSet::from(["SELECT".to_string()]),
+                    objects,
+                    example: "orders".to_string(),
+                },
+                pgroles_inspect::UndeclaredAccess {
+                    schema: None,
+                    kind: pgroles_inspect::UndeclaredAccessKind::Database,
+                    privileges: BTreeSet::from(["CONNECT".to_string()]),
+                    objects: 1,
+                    example: "db".to_string(),
+                },
+            ],
+        };
+        let message = |objects| {
+            let grantees: Vec<_> = (0..23).map(|index| grantee(index, objects)).collect();
+            crate::crd::undeclared_access_condition(&grantees)
+                .message
+                .unwrap()
+        };
+        let text = message(1);
+        assert!(text.contains("role00 (app, the database)"), "{text}");
+        assert!(
+            text.contains("role19") && !text.contains("role20"),
+            "{text}"
+        );
+        assert!(text.contains("and 3 more"), "{text}");
+        assert_eq!(text, message(2), "a new table must not rewrite the status");
     }
 
     #[test]

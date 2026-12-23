@@ -7,6 +7,12 @@ What pgroles does not cover, so you know where the edges of the declared-state m
 
 ---
 
+## Roles outside the manifest
+
+pgroles never changes a role the manifest does not name. It reports those that
+hold direct access in the managed schemas; see
+[undeclared roles](/docs/adoption#undeclared-roles).
+
 ## Column-level grants
 
 `GRANT SELECT (col) ON table` remains unmanaged by pgroles: column-level grants are not diffed, not revoked, and `pgroles generate` does not export them — manifests only describe table-level access. pgroles does, however, detect column-level grants during `diff` and `apply` — in schemas whose privileges it manages (schemas referenced by grants or default privileges in the manifest): if any are found, it prints a warning (schema, table, grantee, affected columns, and privileges) so the gap is visible instead of silent. The warning does not block `diff`/`apply` and the grants themselves are still not managed — you must review and, if needed, revoke them manually.

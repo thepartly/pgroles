@@ -22,6 +22,7 @@ mod routines;
 mod safety;
 mod snapshot;
 mod targets;
+mod undeclared;
 mod version;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,6 +58,7 @@ pub use safety::{
 };
 pub use snapshot::RawInspection;
 pub use targets::{UnresolvedTarget, UnresolvedTargetReason};
+pub use undeclared::{UndeclaredAccess, UndeclaredAccessKind, UndeclaredGrantee};
 pub use version::{PgVersion, detect_execution_role, detect_pg_version};
 
 // ---------------------------------------------------------------------------
@@ -151,18 +153,26 @@ pub struct InspectionDiagnostics {
     /// their presence never stops inspection or reconciliation from
     /// proceeding.
     pub column_level_grants: Vec<ColumnLevelGrantDiagnostic>,
+    /// Roles outside the policy that hold direct access in its schemas. Filled
+    /// only for a config built with
+    /// [`InspectConfig::reporting_undeclared_access`]. Advisory: pgroles never
+    /// changes the access of a role the policy does not declare.
+    pub undeclared_grantees: Vec<UndeclaredGrantee>,
 }
 
 impl InspectionDiagnostics {
     pub fn is_empty(&self) -> bool {
-        self.unsatisfiable_wildcard_grants.is_empty() && self.column_level_grants.is_empty()
+        self.unsatisfiable_wildcard_grants.is_empty()
+            && self.column_level_grants.is_empty()
+            && self.undeclared_grantees.is_empty()
     }
 
     /// Render the blocking diagnostics (unsatisfiable wildcard grants) as the
     /// error message `diff`/`apply` and the operator fail with, one per line.
     /// Returns `None` when nothing blocks reconciliation. Advisory
-    /// diagnostics ([`column_level_grants`](Self::column_level_grants)) are
-    /// deliberately excluded — callers surface those as warnings separately.
+    /// diagnostics ([`column_level_grants`](Self::column_level_grants) and
+    /// [`undeclared_grantees`](Self::undeclared_grantees)) are deliberately
+    /// excluded — callers surface those as warnings separately.
     pub fn blocking_message(&self) -> Option<String> {
         if self.unsatisfiable_wildcard_grants.is_empty() {
             return None;
@@ -181,7 +191,7 @@ impl InspectionDiagnostics {
 ///
 /// NOTE: production paths do NOT use this impl — the CLI and operator render
 /// [`InspectionDiagnostics::blocking_message`] for the failure path and
-/// iterate `column_level_grants` for the warning path separately, so severity
+/// iterate the advisory lists for the warning path separately, so severity
 /// stays visible. This impl exists for logging/debugging convenience.
 impl std::fmt::Display for InspectionDiagnostics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -198,6 +208,13 @@ impl std::fmt::Display for InspectionDiagnostics {
                 writeln!(f)?;
             }
             write!(f, "{diagnostic}")?;
+            wrote_any = true;
+        }
+        for grantee in &self.undeclared_grantees {
+            if wrote_any {
+                writeln!(f)?;
+            }
+            write!(f, "undeclared role {grantee}")?;
             wrote_any = true;
         }
         Ok(())
@@ -449,6 +466,10 @@ pub struct InspectConfig {
 
     /// Default-privilege entry scopes from the manifest.
     pub(crate) default_priv_scopes: Vec<DefaultPrivScopePattern>,
+
+    /// Roles accounted for when reporting access held by undeclared roles.
+    /// `None` skips that read.
+    pub(crate) accounted_roles: Option<BTreeSet<String>>,
 }
 
 impl InspectConfig {
@@ -606,6 +627,7 @@ impl InspectConfig {
                     },
                 )
                 .collect(),
+            accounted_roles: None,
             default_priv_scopes: default_scope_map
                 .into_iter()
                 .map(
@@ -644,6 +666,7 @@ impl InspectConfig {
                 .filter(|grant| grant.object.schema.as_deref().is_some_and(has_bindings))
                 .collect(),
             target_rules: base.target_rules,
+            accounted_roles: None,
             managed_roles: scope.roles.iter().cloned().collect(),
             membership_grantors: base.membership_grantors.clone(),
             managed_schemas: scope.schemas.keys().cloned().collect(),
@@ -736,7 +759,15 @@ impl InspectConfig {
             BTreeSet<pgroles_core::manifest::Privilege>,
         > = BTreeMap::new();
 
+        // The read leaves out only roles every member accounts for.
+        let mut accounted_roles: Option<BTreeSet<String>> = None;
         for config in configs {
+            if let Some(accounted) = &config.accounted_roles {
+                accounted_roles = Some(match accounted_roles {
+                    Some(shared) => shared.intersection(accounted).cloned().collect(),
+                    None => accounted.clone(),
+                });
+            }
             routine_grants.extend(config.routine_grants.iter().cloned());
             target_rules.extend(config.target_rules.iter().cloned());
             managed_roles.extend(config.managed_roles.iter().cloned());
@@ -771,6 +802,7 @@ impl InspectConfig {
         Self {
             routine_grants,
             target_rules,
+            accounted_roles,
             managed_roles: managed_roles.into_iter().collect(),
             membership_grantors: membership_grantors.into_iter().collect(),
             managed_schemas: managed_schemas.into_iter().collect(),
@@ -811,6 +843,24 @@ impl InspectConfig {
         let mut managed_roles: BTreeSet<String> = self.managed_roles.into_iter().collect();
         managed_roles.extend(roles);
         self.managed_roles = managed_roles.into_iter().collect();
+        self
+    }
+
+    /// Also report direct access held in this scope by roles that are neither
+    /// managed here nor in `accounted`, as
+    /// [`InspectionDiagnostics::undeclared_grantees`]. Call it after
+    /// [`with_additional_roles`](Self::with_additional_roles).
+    pub fn reporting_undeclared_access<I>(mut self, accounted: I) -> Self
+    where
+        I: IntoIterator<Item = String>,
+    {
+        self.accounted_roles = Some(
+            self.managed_roles
+                .iter()
+                .cloned()
+                .chain(accounted)
+                .collect(),
+        );
         self
     }
 

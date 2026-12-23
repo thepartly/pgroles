@@ -69,6 +69,7 @@ status:
 | `Paused` | `True` while `spec.suspend` stops reconciliation |
 | `ApprovalUnset` | `True` while `spec.approval` is omitted and inferred from `spec.mode` (deprecated) |
 | `ApprovalIgnored` | `True` when a plan is approved but `spec.mode: observe` means it will never execute |
+| `UndeclaredAccess` | `True` when roles no policy on the database declares hold direct access in this policy's schemas. The message names them |
 
 `ApprovalUnset` and `ApprovalIgnored` are advisory: they report a configuration
 that will not do what it looks like, and neither indicates a failed

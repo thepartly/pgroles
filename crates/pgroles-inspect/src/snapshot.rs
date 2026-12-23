@@ -90,6 +90,7 @@ pub struct RawInspection {
     /// Owner-grantee keys among `database_grants` (see `AclRow::owner_name`).
     database_inherent_grants: BTreeSet<GrantKey>,
     default_privileges: BTreeMap<DefaultPrivKey, DefaultPrivState>,
+    undeclared: Vec<crate::undeclared::UndeclaredRow>,
     /// Durations of the shared read's phases, copied into every derived
     /// [`InspectionStats`]: they describe the one read all derivations share.
     phase_durations: BTreeMap<&'static str, Duration>,
@@ -235,6 +236,21 @@ impl RawInspection {
             (BTreeMap::new(), BTreeSet::new())
         };
 
+        let undeclared = if let Some(accounted) = &scope.accounted_roles {
+            let started = Instant::now();
+            let rows = crate::undeclared::read(
+                pool,
+                &scope.privilege_schemas,
+                scope.include_database_privileges,
+                accounted,
+            )
+            .await?;
+            record("undeclared_access", started);
+            rows
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             scope: scope.clone(),
             routines,
@@ -247,6 +263,7 @@ impl RawInspection {
             database_grants,
             database_inherent_grants,
             default_privileges,
+            undeclared,
             phase_durations,
             grantability: Mutex::new(None),
         })
@@ -318,6 +335,18 @@ impl RawInspection {
             })
             .collect();
 
+        if let Some(accounted) = &config.accounted_roles {
+            match &self.scope.accounted_roles {
+                None => return Some("access held by undeclared roles was not read".to_string()),
+                Some(left_out) => {
+                    if let Some(role) = left_out.difference(accounted).next() {
+                        return Some(format!(
+                            "access held by role {role:?} was left out of the read"
+                        ));
+                    }
+                }
+            }
+        }
         if config.include_database_privileges && !self.scope.include_database_privileges {
             return Some("database privileges were not read".to_string());
         }
@@ -682,6 +711,15 @@ impl RawInspection {
         }
         stats.default_privileges = graph.default_privileges.len();
 
+        if let Some(accounted) = &config.accounted_roles {
+            diagnostics.undeclared_grantees = crate::undeclared::derive(
+                &self.undeclared,
+                &privilege_schemas,
+                config.include_database_privileges,
+                accounted,
+            );
+        }
+
         stats.phase_durations.insert("derive", started.elapsed());
 
         Ok(InspectionResult {
@@ -883,6 +921,7 @@ mod tests {
     ) -> InspectConfig {
         InspectConfig {
             target_rules: Vec::new(),
+            accounted_roles: None,
             routine_grants: Vec::new(),
             managed_roles: roles.iter().map(|r| r.to_string()).collect(),
             membership_grantors: Vec::new(),
@@ -980,6 +1019,7 @@ mod tests {
             targets: crate::targets::TargetCatalog::default(),
             routines: crate::routines::RoutineCatalog::default(),
             scope,
+            undeclared: Vec::new(),
             roles: vec![role_row("alice"), role_row("bob")],
             memberships: vec![
                 membership_row("alice", "bob"),
@@ -1400,6 +1440,7 @@ mod tests {
             database_grants: BTreeMap::new(),
             database_inherent_grants: BTreeSet::new(),
             default_privileges: BTreeMap::new(),
+            undeclared: Vec::new(),
             phase_durations: BTreeMap::new(),
             grantability: Mutex::new(None),
         };

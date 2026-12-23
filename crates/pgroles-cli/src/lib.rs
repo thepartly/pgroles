@@ -300,7 +300,8 @@ impl PlanSummary {
 
     fn format_with_header(&self, header: &str) -> String {
         if self.is_empty() {
-            return "No changes needed. Database is in sync with manifest.".to_string();
+            return "No changes needed. The roles this manifest declares match the database."
+                .to_string();
         }
 
         let mut output = String::new();

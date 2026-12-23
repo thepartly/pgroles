@@ -17,7 +17,7 @@ Declarative PostgreSQL access control. Define roles, schema ownership, grants, a
 
 For simple setups, use a single manifest. For larger teams, the CLI also supports bundle composition: shared profiles plus multiple scoped policy fragments merged into one desired plan with conflict checks before any database diff or apply.
 
-The default authoritative mode revokes undeclared access and drops eligible roles within the managed inspection scope. PUBLIC privileges require explicit rules; pgroles does not manage every role and object in the database. For incremental adoption, use `--mode additive` to only grant and never revoke, or `--mode adopt` to manage declared roles fully without dropping undeclared ones. In additive mode, pgroles also leaves attributes, comments, and config defaults unchanged on pre-existing roles.
+The default authoritative mode revokes access that declared roles hold beyond the manifest, and drops the roles listed under `retirements`. Roles the manifest does not declare are never changed; pgroles reports the ones that hold access in the schemas it manages. PUBLIC privileges require explicit rules. For incremental adoption, use `--mode additive` to only grant and never revoke, or `--mode adopt` to manage declared roles fully without dropping any. In additive mode, pgroles also leaves attributes, comments, and config defaults unchanged on pre-existing roles.
 
 ## How it works
 
@@ -90,11 +90,15 @@ GRANT EXECUTE
   ON FUNCTION "inventory"."refresh_inventory_cache"()
   TO "inventory-editor";
 
--- Roles removed from the manifest get cleaned up:
-REVOKE ALL ON SCHEMA "legacy"
-  FROM "old-reader";
+-- Roles listed under `retirements` get cleaned up:
+DROP OWNED BY "old-reader";
 DROP ROLE "old-reader";
 ```
+
+Deleting a role from the manifest does not drop it, because pgroles cannot tell
+a removed role from one another system manages. List it under `retirements` to
+drop it. Until then, `diff` and `apply` warn about every role the manifest does
+not declare that holds direct access in the schemas it manages.
 
 For wildcard relation grants, pgroles expands the current objects of the requested
 type safely, so table grants do not accidentally touch views or materialized
@@ -147,15 +151,15 @@ docker run --rm ghcr.io/thepartly/pgroles --help
 
 ## Features
 
-- **Convergent** — the manifest is the desired state. Missing roles get created, extra roles get dropped, drifted grants get fixed.
-- **Reconciliation modes** — `--mode authoritative` (default) for full convergence, `--mode additive` to only grant and never revoke, `--mode adopt` to manage declared roles without dropping undeclared ones. Additive mode is the safest way to start using pgroles on an existing database.
+- **Convergent** — the manifest is the desired state. Missing roles get created, retired roles get dropped, drifted grants get fixed.
+- **Reconciliation modes** — `--mode authoritative` (default) for full convergence of declared roles, `--mode additive` to only grant and never revoke, `--mode adopt` to revoke excess grants without dropping roles. Additive mode is the safest way to start using pgroles on an existing database.
 - **Profiles** — define privilege templates once, apply them across schemas. Each `schema x profile` pair becomes a role, and profiles can set generated-role `login` and `inherit` attributes.
 - **Bundle composition** — compose shared profiles plus multiple scoped policy fragments in the CLI, with duplicate/conflict detection and managed-scope enforcement before diff or apply. Use `pgroles render-bundle --bundle bundle.yaml --output pgroles.yaml` to compose a bundle into a single flat manifest suitable for committing as a `PostgresPolicy` source in GitOps.
 - **Schema management** — declared schemas can be created and have ownership converged, while undeclared referenced schemas must already exist.
 - **Safer privilege bundles** — common application profiles can pair table, sequence, and function privileges so identity columns and trigger-driven routines are covered together.
 - **Brownfield adoption** — `pgroles generate` introspects an existing database and produces a manifest you can refine. Add `--suggest-profiles` to deterministically refactor roles that share a privilege shape across schemas into reusable profiles, with a built-in round-trip check that guarantees the suggested manifest doesn't widen privileges.
 - **Reproducible export** — `pgroles generate --output` writes the current database state directly to a manifest file.
-- **Drift detection** — `pgroles diff --exit-code` returns exit code 2 on drift, designed for CI gates.
+- **Drift detection** — `pgroles diff --exit-code` returns exit code 2 on drift, designed for CI gates. Add `--fail-on-undeclared` to also fail when a role outside the manifest holds access in its schemas.
 - **Password management** — login roles can set passwords from environment variables (CLI) or Kubernetes Secrets (operator), with `VALID UNTIL` expiration and redacted output.
 - **Safe role removal** — preflight checks for owned objects, active sessions, and dependencies before dropping roles. Explicit `retirements` declare cleanup steps.
 - **Managed PostgreSQL** — works with RDS, Aurora, Cloud SQL, AlloyDB, and Azure Database for PostgreSQL. Detects provider-specific reserved roles and warns about privilege limitations.

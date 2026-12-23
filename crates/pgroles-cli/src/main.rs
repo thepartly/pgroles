@@ -100,9 +100,11 @@ enum Commands {
 
         /// Reconciliation mode: how aggressively to converge the database.
         ///
-        /// - authoritative: full convergence — anything not in the manifest is revoked/dropped (default).
+        /// - authoritative: converge declared roles fully, revoking access the manifest does not grant them and dropping roles listed under `retirements` (default).
         /// - additive: only grant, never revoke — safe for incremental adoption.
-        /// - adopt: manage declared roles fully, but never drop undeclared roles.
+        /// - adopt: converge declared roles fully, but drop no roles.
+        ///
+        /// No mode changes a role the manifest does not name.
         #[arg(long, default_value = "authoritative")]
         mode: CliReconciliationMode,
 
@@ -113,6 +115,12 @@ enum Commands {
         /// Disable non-zero exit when drift is detected.
         #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "exit_code")]
         no_exit_code: bool,
+
+        /// Also exit with code 2 when a role the manifest does not declare
+        /// holds direct access in the schemas it manages. Such roles are always
+        /// reported as a warning; pgroles never changes their access.
+        #[arg(long, conflicts_with = "no_exit_code")]
+        fail_on_undeclared: bool,
 
         /// Evaluate the plan as `apply --allow-schema-owner-transfers` would.
         /// Without it, an adopt-mode schema ownership transfer is reported as
@@ -156,9 +164,11 @@ enum Commands {
 
         /// Reconciliation mode: how aggressively to converge the database.
         ///
-        /// - authoritative: full convergence — anything not in the manifest is revoked/dropped (default).
+        /// - authoritative: converge declared roles fully, revoking access the manifest does not grant them and dropping roles listed under `retirements` (default).
         /// - additive: only grant, never revoke — safe for incremental adoption.
-        /// - adopt: manage declared roles fully, but never drop undeclared roles.
+        /// - adopt: converge declared roles fully, but drop no roles.
+        ///
+        /// No mode changes a role the manifest does not name.
         #[arg(long, default_value = "authoritative")]
         mode: CliReconciliationMode,
 
@@ -479,6 +489,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             mode,
             exit_code,
             no_exit_code,
+            fail_on_undeclared,
             allow_schema_owner_transfers,
             review_out,
             target_label,
@@ -494,7 +505,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     mode: mode.into(),
                     allow_schema_owner_transfers,
                 },
-                exit_code && !no_exit_code,
+                ExitPolicy {
+                    on_drift: exit_code && !no_exit_code,
+                    on_undeclared: fail_on_undeclared,
+                },
                 DiffReviewOptions {
                     review_out: review_out.as_deref(),
                     target_label: target_label.as_deref(),
@@ -1472,6 +1486,24 @@ struct ApplySettings {
     allow_schema_owner_transfers: bool,
 }
 
+/// Findings that make `diff` exit with [`EXIT_DRIFT`].
+#[derive(Clone, Copy)]
+struct ExitPolicy {
+    on_drift: bool,
+    on_undeclared: bool,
+}
+
+impl ExitPolicy {
+    fn signals(
+        self,
+        summary: &PlanSummary,
+        undeclared: &[pgroles_inspect::UndeclaredGrantee],
+    ) -> bool {
+        (self.on_drift && summary.has_structural_changes())
+            || (self.on_undeclared && !undeclared.is_empty())
+    }
+}
+
 struct DiffReviewOptions<'a> {
     review_out: Option<&'a Path>,
     target_label: Option<&'a str>,
@@ -1519,7 +1551,9 @@ fn render_diff_report(
     match format {
         OutputFormat::Sql => {
             if summary.is_empty() {
-                report.stdout = "-- No changes needed. Database is in sync with manifest.\n".into();
+                report.stdout =
+                    "-- No changes needed. The roles this manifest declares match the database.\n"
+                        .into();
             } else {
                 let sql_context = sql_context.expect("SQL output requested SQL context");
                 report.stdout = format_plan_sql_with_context(changes, sql_context)?;
@@ -1554,7 +1588,7 @@ fn finish_diff(
     report: DiffReport,
     review_out: Option<&Path>,
     export: Option<Result<String>>,
-    drift: bool,
+    signal: bool,
 ) -> Result<ExitCode> {
     print!("{}", report.stdout);
     eprint!("{}", report.stderr);
@@ -1568,7 +1602,7 @@ fn finish_diff(
         (_, Some(Err(error))) => return Err(error),
         _ => {}
     }
-    Ok(if drift {
+    Ok(if signal {
         ExitCode::from(EXIT_DRIFT)
     } else {
         ExitCode::SUCCESS
@@ -1581,7 +1615,7 @@ async fn cmd_diff(
     connection: &DatabaseArgs,
     format: &OutputFormat,
     apply: ApplySettings,
-    use_exit_code: bool,
+    exit_policy: ExitPolicy,
     review: DiffReviewOptions<'_>,
 ) -> Result<ExitCode> {
     let ApplySettings {
@@ -1601,7 +1635,8 @@ async fn cmd_diff(
         let validated = validate_bundle_file(bundle_path)?;
         let pool = connect_db(connection).await?;
         let inspect_config = inspect_config_for_bundle(&validated);
-        let current = inspect_current_for_plan_with_config(&pool, &inspect_config).await?;
+        let (current, undeclared) =
+            inspect_for_plan(&pool, inspect_config.clone(), &validated.composed.expanded).await?;
         info!(%mode, "reconciliation mode");
         warn_additive_absence_assertions(&validated.composed.desired, mode);
         warn_unenforceable_absence_assertions(&current, &validated.composed.desired);
@@ -1712,7 +1747,7 @@ async fn cmd_diff(
             report,
             review_out,
             export,
-            use_exit_code && summary.has_structural_changes(),
+            exit_policy.signals(&summary, &undeclared),
         );
     }
 
@@ -1721,7 +1756,12 @@ async fn cmd_diff(
     let validated = validate_manifest(&yaml)?;
 
     let pool = connect_db(connection).await?;
-    let current = inspect_current_for_plan(&pool, &validated).await?;
+    let (current, undeclared) = inspect_for_plan(
+        &pool,
+        inspect_config_for_manifest(&validated),
+        &validated.expanded,
+    )
+    .await?;
 
     info!(%mode, "reconciliation mode");
     warn_additive_absence_assertions(&validated.desired, mode);
@@ -1817,7 +1857,7 @@ async fn cmd_diff(
         report,
         review_out,
         export,
-        use_exit_code && summary.has_structural_changes(),
+        exit_policy.signals(&summary, &undeclared),
     )
 }
 
@@ -1841,7 +1881,8 @@ async fn cmd_apply(
             .context("failed to detect privilege level")?;
         info!(level = %privilege_level, "detected privilege level");
 
-        let current = inspect_current_for_plan_with_config(&pool, &inspect_config).await?;
+        let (current, _) =
+            inspect_for_plan(&pool, inspect_config, &validated.composed.expanded).await?;
 
         info!(%mode, "reconciliation mode");
         warn_additive_absence_assertions(&validated.composed.desired, mode);
@@ -1896,7 +1937,7 @@ async fn cmd_apply(
         let summary = PlanSummary::from_changes(&changes);
 
         if summary.is_empty() {
-            println!("No changes needed. Database is in sync with manifest.");
+            println!("No changes needed. The roles this manifest declares match the database.");
             return Ok(());
         }
 
@@ -1949,7 +1990,12 @@ async fn cmd_apply(
         .context("failed to detect privilege level")?;
     info!(level = %privilege_level, "detected privilege level");
 
-    let current = inspect_current_for_plan(&pool, &validated).await?;
+    let (current, _) = inspect_for_plan(
+        &pool,
+        inspect_config_for_manifest(&validated),
+        &validated.expanded,
+    )
+    .await?;
 
     info!(%mode, "reconciliation mode");
     warn_additive_absence_assertions(&validated.desired, mode);
@@ -1998,7 +2044,7 @@ async fn cmd_apply(
     let summary = PlanSummary::from_changes(&changes);
 
     if summary.is_empty() {
-        println!("No changes needed. Database is in sync with manifest.");
+        println!("No changes needed. The roles this manifest declares match the database.");
         return Ok(());
     }
 
@@ -2595,14 +2641,6 @@ fn inspect_config_for_manifest(validated: &pgroles_cli::ValidatedManifest) -> In
     )
 }
 
-async fn inspect_current_for_plan(
-    pool: &PgPool,
-    validated: &pgroles_cli::ValidatedManifest,
-) -> Result<pgroles_core::model::RoleGraph> {
-    let config = inspect_config_for_manifest(validated);
-    inspect_current_for_plan_with_config(pool, &config).await
-}
-
 fn inspect_config_for_bundle(validated: &pgroles_cli::ValidatedBundle) -> InspectConfig {
     InspectConfig::from_managed_scope(
         &validated.composed.managed_scope,
@@ -2638,10 +2676,22 @@ async fn inspect_current_with_config(
         .context("failed to inspect database state")
 }
 
-async fn inspect_current_for_plan_with_config(
+/// Inspect current state for `diff` and `apply`: refuse what cannot be planned,
+/// and warn about access in the managed schemas that the plan will not show.
+async fn inspect_for_plan(
     pool: &PgPool,
-    config: &InspectConfig,
-) -> Result<pgroles_core::model::RoleGraph> {
+    config: InspectConfig,
+    expanded: &pgroles_core::manifest::ExpandedManifest,
+) -> Result<(
+    pgroles_core::model::RoleGraph,
+    Vec<pgroles_inspect::UndeclaredGrantee>,
+)> {
+    let config = config.reporting_undeclared_access(
+        expanded
+            .roles
+            .iter()
+            .map(|definition| definition.name.clone()),
+    );
     info!(
         managed_roles = config.managed_roles.len(),
         managed_schemas = config.managed_schemas.len(),
@@ -2649,7 +2699,7 @@ async fn inspect_current_for_plan_with_config(
         "inspecting current database state"
     );
 
-    let inspection = pgroles_inspect::inspect_with_diagnostics(pool, config)
+    let inspection = pgroles_inspect::inspect_with_diagnostics(pool, &config)
         .await
         .context("failed to inspect database state")?;
     // Unsatisfiable wildcard grants mean the desired state cannot be reliably
@@ -2662,7 +2712,33 @@ async fn inspect_current_for_plan_with_config(
     for diagnostic in &inspection.diagnostics.column_level_grants {
         eprintln!("Warning: {diagnostic}");
     }
-    Ok(inspection.graph)
+    let undeclared = inspection.diagnostics.undeclared_grantees;
+    if let Some(warning) = undeclared_access_warning(&undeclared) {
+        eprintln!("{warning}");
+    }
+    Ok((inspection.graph, undeclared))
+}
+
+fn undeclared_access_warning(undeclared: &[pgroles_inspect::UndeclaredGrantee]) -> Option<String> {
+    use std::fmt::Write;
+
+    if undeclared.is_empty() {
+        return None;
+    }
+    let mut warning = format!(
+        "Warning: {} role(s) the manifest does not declare hold direct access in the schemas it \
+         manages. pgroles does not change their access:",
+        undeclared.len()
+    );
+    for grantee in undeclared {
+        let _ = write!(warning, "\n  - {grantee}");
+    }
+    warning.push_str(
+        "\nTo keep a role that another system manages, declare it with `external: true`. To remove \
+         one, list it under `retirements`. See \
+         https://thepartly.github.io/pgroles/docs/adoption/#undeclared-roles",
+    );
+    Some(warning)
 }
 
 /// The apply guards, under the settings `pgroles apply` runs with.
@@ -3247,7 +3323,7 @@ mod tests {
         );
         assert_eq!(
             render(&OutputFormat::Sql, None).stdout,
-            "-- No changes needed. Database is in sync with manifest.\n"
+            "-- No changes needed. The roles this manifest declares match the database.\n"
         );
     }
 

@@ -4896,6 +4896,62 @@ retirements:
     // Reconciliation mode live-DB tests
     // =================================================================
 
+    #[test]
+    #[ignore]
+    fn diff_reports_undeclared_access_and_fails_only_when_asked() {
+        let schema = unique_name("undecl_schema");
+        let reader = unique_name("undecl_reader");
+        let rogue = unique_name("undecl_rogue");
+        execute_sql(&format!(
+            r#"
+            CREATE ROLE "{reader}";
+            CREATE ROLE "{rogue}" LOGIN;
+            CREATE SCHEMA "{schema}";
+            CREATE TABLE "{schema}"."widgets" (id integer);
+            GRANT SELECT ON "{schema}"."widgets" TO "{reader}";
+            GRANT DELETE ON "{schema}"."widgets" TO "{rogue}";
+            "#
+        ));
+        let manifest = |extra: &str| {
+            write_temp_manifest(&format!(
+                r#"
+roles:
+  - name: {reader}
+{extra}
+grants:
+  - role: {reader}
+    privileges: [SELECT]
+    object: {{ type: table, schema: {schema}, name: widgets }}
+"#
+            ))
+        };
+        let undeclared = manifest("");
+        let accepted = manifest(&format!(
+            "  - name: {rogue}\n    external: true\n    preserve_undeclared_grants: true"
+        ));
+        let diff = |file: &NamedTempFile, args: &[&str]| {
+            pgroles_cmd()
+                .args(["diff", "--file", file.path().to_str().unwrap()])
+                .args(["--database-url", &database_url()])
+                .args(args)
+                .assert()
+        };
+
+        let finding = format!("\"{rogue}\" (can log in): DELETE on table \"{schema}\".widgets");
+        diff(&undeclared, &[])
+            .success()
+            .stdout(predicate::str::contains("No changes needed"))
+            .stderr(predicate::str::contains(&finding));
+        diff(&undeclared, &["--fail-on-undeclared"]).code(2);
+        diff(&accepted, &["--fail-on-undeclared"])
+            .success()
+            .stderr(predicate::str::contains(&rogue).not());
+
+        execute_sql(&format!(
+            r#"DROP SCHEMA "{schema}" CASCADE; DROP ROLE "{reader}"; DROP ROLE "{rogue}";"#
+        ));
+    }
+
     /// Additive mode: apply creates roles and grants but does NOT drop
     /// an extra role that exists in the database but not in the manifest.
     #[test]

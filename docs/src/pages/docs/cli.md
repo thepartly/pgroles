@@ -63,6 +63,7 @@ pgroles diff --bundle path/to/pgroles.bundle.yaml --database-url postgres://loca
 | `--mode` | Reconciliation mode: `authoritative` (default), `additive`, or `adopt` |
 | `--exit-code` | Exit with code 2 when drift is detected (default: `true`) |
 | `--no-exit-code` | Suppress drift exit code 2; command failures still exit nonzero |
+| `--fail-on-undeclared` | Also exit with code 2 when a role the manifest does not declare holds direct access in its schemas. See [undeclared roles](/docs/adoption#undeclared-roles) |
 | `--allow-schema-owner-transfers` | Evaluate the plan as `apply --allow-schema-owner-transfers` would. Without it, an adopt-mode schema ownership transfer is reported as one `apply` refuses |
 | `--review-out` | Write a sanitized recorded review artifact alongside normal output |
 | `--target-label` | Human-readable target label for `--review-out`, such as `staging`; a value containing `://` is rejected |
@@ -98,11 +99,11 @@ For single-manifest mode, the `json` format outputs the change list as a JSON ar
 
 ### CI drift detection
 
-By default, `diff` exits with code **2** when structural changes are detected and **0** when the database is in sync. Password-only changes are excluded from drift detection because PostgreSQL does not expose password hashes for comparison — they always appear in the plan but will not trigger a non-zero exit. Command failures, including review-export failures, exit with **1**. Command-line usage errors, such as an unknown flag or a flag an older release does not support, also exit with **2** before anything is planned, so a gate that accepts `2` should confirm the run produced its output (see the [PR-comment recipe](/docs/ci-cd#diff-as-a-pr-comment)). This makes it suitable for CI gates and SRE runbooks:
+By default, `diff` exits with code **2** when structural changes are detected and **0** when the declared roles match. Roles the manifest does not declare never affect the exit code unless you pass `--fail-on-undeclared`; those holding access are listed in a warning on stderr either way. Password-only changes are excluded from drift detection because PostgreSQL does not expose password hashes for comparison — they always appear in the plan but will not trigger a non-zero exit. Command failures, including review-export failures, exit with **1**. Command-line usage errors, such as an unknown flag or a flag an older release does not support, also exit with **2** before anything is planned, so a gate that accepts `2` should confirm the run produced its output (see the [PR-comment recipe](/docs/ci-cd#diff-as-a-pr-comment)). This makes it suitable for CI gates and SRE runbooks:
 
 ```shell
 if pgroles diff --database-url postgres://localhost/mydb; then
-  echo "database is in sync"
+  echo "no drift"
 else
   case $? in
     2) echo "drift detected" ;;
@@ -420,7 +421,7 @@ The `--mode` flag controls how aggressively pgroles converges the database. Both
 
 ### authoritative (default)
 
-Full convergence. Anything not in the manifest is revoked or dropped. This is the standard GitOps model — the manifest is the single source of truth.
+Full convergence of the roles the manifest declares. Access they hold beyond the manifest is revoked, and roles listed under `retirements` are dropped. A role the manifest does not name is never changed, in any mode; `diff` and `apply` [warn about those that hold access](/docs/adoption#undeclared-roles).
 
 ```shell
 pgroles apply --database-url postgres://localhost/mydb --mode authoritative
@@ -444,7 +445,7 @@ For brownfield roles that already exist, additive mode intentionally leaves role
 
 ### adopt
 
-Manage declared roles fully (including revoking excess grants within their scope), but never drop undeclared roles. This is the middle ground — you get full convergence for roles in the manifest, but roles outside the manifest are left untouched.
+Manage declared roles fully (including revoking excess grants within their scope), but never drop roles. This is the middle ground — you get full convergence for roles in the manifest, while entries under `retirements` wait for authoritative mode.
 
 ```shell
 pgroles apply --database-url postgres://localhost/mydb --mode adopt
