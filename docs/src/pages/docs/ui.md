@@ -56,14 +56,9 @@ a column of their own. Choose what it shows:
 | Show who can | What it covers |
 |---|---|
 | use the tables | Reading, changing and deleting rows, now or after `SET ROLE`. |
-<<<<<<< HEAD
 | own or hand out | Owning the schema or what is in it, creating tables and functions, and giving access to others through `ADMIN` or a grant option. |
-| use the next table | What a table gets when it is created now, from default privileges. |
-| call functions, use foreign servers | `EXECUTE` on functions, procedures and trigger functions, and `USAGE` on foreign servers and foreign-data wrappers. |
-=======
-| own or hand out | Owning the schema or its tables, creating tables, and giving access to others through `ADMIN` or a grant option. |
 | use the next table | What a table gets when one of the listed roles creates it now, from default privileges. |
->>>>>>> origin/brian/project-thread-rcmtc7-access
+| call functions, use foreign servers | `EXECUTE` on functions, procedures and trigger functions, and `USAGE` on foreign servers and foreign-data wrappers. |
 
 Click a square to see the memberships and grants behind it, a login to list all
 its access, or a schema to split it into what it holds. Tables or functions with the same
@@ -136,7 +131,9 @@ It also makes sure you decide what you read:
   duration and the database's identity.
 
 Role names are sent exactly as you type them. PostgreSQL treats `ben` and
-`"ben "` as different roles, so the page puts unusual names in quotes.
+`"ben "` as different roles, so the page puts unusual names in quotes. If an
+access policy is changed or replaced while you fill in a request for it, you
+have to choose it again.
 
 ## Permissions
 
