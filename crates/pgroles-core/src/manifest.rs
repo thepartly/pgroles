@@ -126,6 +126,13 @@ pub enum ManifestError {
     #[error("database grant targets must name the connected database explicitly")]
     DatabaseGrantMissingName,
 
+    #[error("grant {target}: a {object_type} target {problem}")]
+    InvalidForeignGrantTarget {
+        target: String,
+        object_type: ObjectType,
+        problem: &'static str,
+    },
+
     #[error(
         "role \"{role}\" uses PostgreSQL's reserved `pg_` prefix — predefined roles cannot be lifecycle-managed; declare it with `external: true` (or omit it and reference it directly in `memberships`)"
     )]
@@ -203,6 +210,26 @@ pub enum ObjectType {
     Schema,
     Database,
     Type,
+    ForeignTable,
+    ForeignServer,
+    ForeignDataWrapper,
+}
+
+impl ObjectType {
+    /// Whether objects of this type belong to the database itself instead of
+    /// to a schema. A target of such a type carries a name and no schema.
+    pub fn is_database_wide(self) -> bool {
+        matches!(
+            self,
+            ObjectType::Database | ObjectType::ForeignServer | ObjectType::ForeignDataWrapper
+        )
+    }
+
+    /// Whether a target of this type lives inside a schema, so that
+    /// `name: "*"` can select every object of the type there.
+    pub fn is_schema_object(self) -> bool {
+        self != ObjectType::Schema && !self.is_database_wide()
+    }
 }
 
 impl std::fmt::Display for ObjectType {
@@ -216,6 +243,9 @@ impl std::fmt::Display for ObjectType {
             ObjectType::Schema => write!(f, "schema"),
             ObjectType::Database => write!(f, "database"),
             ObjectType::Type => write!(f, "type"),
+            ObjectType::ForeignTable => write!(f, "foreign_table"),
+            ObjectType::ForeignServer => write!(f, "foreign_server"),
+            ObjectType::ForeignDataWrapper => write!(f, "foreign_data_wrapper"),
         }
     }
 }
@@ -1499,6 +1529,7 @@ pub(crate) fn expand_manifest_unchecked_grantees(
         &memberships,
     )?;
     validate_database_grant_targets(&grants)?;
+    validate_foreign_grant_targets(&grants)?;
     validate_default_privilege_scopes(&default_privileges)?;
     validate_ensure_conflicts(
         manifest.default_owner.as_deref(),
@@ -1711,13 +1742,49 @@ fn validate_database_grant_targets(grants: &[Grant]) -> Result<(), ManifestError
     Ok(())
 }
 
+/// Foreign servers and foreign-data wrappers live outside any schema, have no
+/// `ALL ... IN SCHEMA` form, and carry only `USAGE`. Anything else would reach
+/// PostgreSQL as an invalid or misdirected statement.
+fn validate_foreign_grant_targets(grants: &[Grant]) -> Result<(), ManifestError> {
+    for grant in grants {
+        let object = &grant.object;
+        if !matches!(
+            object.object_type,
+            ObjectType::ForeignServer | ObjectType::ForeignDataWrapper
+        ) {
+            continue;
+        }
+        let problem = if object.schema.is_some() {
+            "must not have a schema and cannot be used in a profile; declare it under top-level \
+             `grants` with only a `name`"
+        } else if object.name.as_deref().is_none_or(|name| name == "*") {
+            "must name one object; `*` is not supported"
+        } else if grant.privileges.iter().any(|p| *p != Privilege::Usage) {
+            "accepts only the USAGE privilege"
+        } else {
+            continue;
+        };
+        return Err(ManifestError::InvalidForeignGrantTarget {
+            target: format!(
+                "for \"{}\" on {}",
+                grant.role,
+                describe_object_target(object)
+            ),
+            object_type: object.object_type,
+            problem,
+        });
+    }
+    Ok(())
+}
+
 /// Resolve every default-privilege scope and check the on_type matrix.
 ///
 /// Database defaults do not exist in PostgreSQL. Schema defaults exist only in
-/// global scope because schemas are not contained in another schema. Views and
-/// materialized views are rejected because `pg_default_acl` stores them as
-/// plain relations ('r'), so a view-typed key could never converge — declare
-/// `on_type: table` instead, which is what PostgreSQL actually applies.
+/// global scope because schemas are not contained in another schema. Views,
+/// materialized views and foreign tables are rejected because `pg_default_acl`
+/// stores them as plain relations ('r'), so a view-typed key could never
+/// converge — declare `on_type: table` instead, which is what PostgreSQL
+/// actually applies. Foreign servers and wrappers have no default privileges.
 fn validate_default_privilege_scopes(
     default_privileges: &[DefaultPrivilege],
 ) -> Result<(), ManifestError> {
@@ -1729,7 +1796,14 @@ fn validate_default_privilege_scopes(
             let allowed = !matches!(
                 (&scope, grant.on_type),
                 (_, ObjectType::Database)
-                    | (_, ObjectType::View | ObjectType::MaterializedView)
+                    | (
+                        _,
+                        ObjectType::View
+                            | ObjectType::MaterializedView
+                            | ObjectType::ForeignTable
+                            | ObjectType::ForeignServer
+                            | ObjectType::ForeignDataWrapper
+                    )
                     | (DefaultPrivilegeScope::Schema { .. }, ObjectType::Schema)
             );
             if !allowed {
@@ -3858,5 +3932,75 @@ schemas:
             matches!(result, Err(ManifestError::ProfileAbsentGrant { .. })),
             "a profile grant asserting absence must be rejected, got: {result:?}"
         );
+    }
+
+    #[test]
+    fn foreign_server_targets_are_validated() {
+        let expand = |grants: &str| {
+            expand_manifest(
+                &parse_manifest(&format!("roles: [{{name: app}}]\ngrants:\n{grants}")).unwrap(),
+            )
+        };
+        for object_type in ["foreign_server", "foreign_data_wrapper"] {
+            let rule = |privilege: &str, target: &str| {
+                format!(
+                    "  - {{role: app, privileges: [{privilege}], object: {{type: {object_type}{target}}}}}"
+                )
+            };
+            expand(&rule("USAGE", ", name: remote")).unwrap();
+            for (privilege, target, expected) in [
+                ("USAGE", "", "must name one object"),
+                ("USAGE", ", name: '*'", "must name one object"),
+                (
+                    "USAGE",
+                    ", name: remote, schema: app",
+                    "must not have a schema",
+                ),
+                ("SELECT", ", name: remote", "only the USAGE privilege"),
+            ] {
+                let error = expand(&rule(privilege, target)).unwrap_err().to_string();
+                assert!(error.contains(expected), "{error}");
+                assert!(error.contains(object_type), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn profiles_accept_foreign_tables_but_not_servers() {
+        let expand = |object: &str| {
+            expand_manifest(
+                &parse_manifest(&format!(
+                    "profiles:\n  reader:\n    grants:\n      - {{privileges: [USAGE], object: {object}}}\n\
+                     schemas: [{{name: app, profiles: [reader]}}]"
+                ))
+                .unwrap(),
+            )
+        };
+        let expanded = expand("{type: foreign_table, name: '*'}").unwrap();
+        assert_eq!(
+            expanded.grants[0].object.object_type,
+            ObjectType::ForeignTable
+        );
+        assert_eq!(expanded.grants[0].object.schema.as_deref(), Some("app"));
+        let error = expand("{type: foreign_server, name: remote}").unwrap_err();
+        assert!(
+            error.to_string().contains("cannot be used in a profile"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn default_privileges_reject_foreign_types() {
+        for on_type in ["foreign_table", "foreign_server", "foreign_data_wrapper"] {
+            let manifest = parse_manifest(&format!(
+                "roles: [{{name: app}}]\ndefault_privileges:\n  - owner: app\n    schema: s\n    \
+                 grant: [{{role: app, privileges: [USAGE], on_type: {on_type}}}]"
+            ))
+            .unwrap();
+            assert!(matches!(
+                expand_manifest(&manifest),
+                Err(ManifestError::InvalidDefaultPrivilegeOnType { .. })
+            ));
+        }
     }
 }

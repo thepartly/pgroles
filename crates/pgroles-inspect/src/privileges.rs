@@ -24,8 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use sqlx::PgPool;
 
 use crate::{
-    ColumnLevelGrantDiagnostic, UnsatisfiableWildcardGrant, UnsatisfiableWildcardObject,
-    WildcardGrantPattern, WildcardInspectionStats,
+    ColumnLevelGrantDiagnostic, UnmanagedForeignGrant, UnsatisfiableWildcardGrant,
+    UnsatisfiableWildcardObject, WildcardGrantPattern, WildcardInspectionStats,
 };
 use pgroles_core::manifest::{ObjectType, Privilege};
 use pgroles_core::model::{GrantKey, GrantState, Grantee};
@@ -80,7 +80,12 @@ impl AclRow {
     /// Is this row inside `schemas` × `roles` — the scope a per-config query
     /// would have asked the server for?
     fn in_scope(&self, schemas: &BTreeSet<String>, roles: &BTreeSet<String>) -> bool {
-        let schema_matches = self
+        // Foreign servers and wrappers belong to no schema.
+        // `ForeignScope` decides whether a config manages them.
+        let schema_matches = matches!(
+            self.obj_type.as_str(),
+            "foreign_server" | "foreign_data_wrapper"
+        ) || self
             .scoping_schema()
             .is_some_and(|schema| schemas.contains(schema));
         let grantee_matches = self
@@ -146,6 +151,61 @@ pub(crate) struct PrivilegeInspectionResult {
     pub inherent: BTreeSet<GrantKey>,
     pub diagnostics: Vec<UnsatisfiableWildcardGrant>,
     pub wildcard_stats: WildcardInspectionStats,
+    pub unmanaged_foreign_grants: Vec<UnmanagedForeignGrant>,
+}
+
+/// The foreign objects whose privileges a config manages.
+///
+/// pgroles did not always know about foreign objects, so a database can hold
+/// grants on them that no manifest ever described. Reconciling those unasked
+/// would revoke working access, so each kind is managed only once a rule for a
+/// role names it: foreign tables per schema, servers and wrappers per database.
+/// Grants outside the scope are reported as [`UnmanagedForeignGrant`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ForeignScope {
+    pub(crate) table_schemas: BTreeSet<String>,
+    pub(crate) servers: bool,
+    pub(crate) wrappers: bool,
+}
+
+impl ForeignScope {
+    /// Every foreign object, for inspection without a manifest.
+    pub(crate) fn all(schemas: &[&str]) -> Self {
+        Self {
+            table_schemas: schemas.iter().map(|schema| schema.to_string()).collect(),
+            servers: true,
+            wrappers: true,
+        }
+    }
+
+    pub(crate) fn include(&mut self, object_type: ObjectType, schema: Option<&str>) {
+        match object_type {
+            ObjectType::ForeignTable => self.table_schemas.extend(schema.map(str::to_string)),
+            ObjectType::ForeignServer => self.servers = true,
+            ObjectType::ForeignDataWrapper => self.wrappers = true,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.table_schemas
+            .extend(other.table_schemas.iter().cloned());
+        self.servers |= other.servers;
+        self.wrappers |= other.wrappers;
+    }
+
+    /// Whether privileges on objects of this type are managed. True for every
+    /// type that is not a foreign object.
+    fn manages(&self, object_type: ObjectType, schema: Option<&str>) -> bool {
+        match object_type {
+            ObjectType::ForeignTable => {
+                schema.is_some_and(|schema| self.table_schemas.contains(schema))
+            }
+            ObjectType::ForeignServer => self.servers,
+            ObjectType::ForeignDataWrapper => self.wrappers,
+            _ => true,
+        }
+    }
 }
 
 /// The `(object_type, schema)` pairs a set of wildcard grants selects over,
@@ -175,10 +235,7 @@ impl WildcardScopeFilter {
         let mut scopes: BTreeMap<(ObjectType, String), BTreeSet<Privilege>> = BTreeMap::new();
 
         for wildcard in wildcard_grants {
-            if matches!(
-                wildcard.object_type,
-                ObjectType::Schema | ObjectType::Database
-            ) {
+            if !wildcard.object_type.is_schema_object() {
                 continue;
             }
 
@@ -199,9 +256,7 @@ impl WildcardScopeFilter {
         Self {
             scopes: scopes
                 .iter()
-                .filter(|(object_type, _)| {
-                    !matches!(object_type, ObjectType::Schema | ObjectType::Database)
-                })
+                .filter(|(object_type, _)| object_type.is_schema_object())
                 .map(|scope| (scope.clone(), all_privileges()))
                 .collect(),
         }
@@ -316,6 +371,9 @@ fn obj_type_str_to_object_type(obj_type: &str) -> Option<ObjectType> {
         "schema" => Some(ObjectType::Schema),
         "database" => Some(ObjectType::Database),
         "type" => Some(ObjectType::Type),
+        "foreign_table" => Some(ObjectType::ForeignTable),
+        "foreign_server" => Some(ObjectType::ForeignServer),
+        "foreign_data_wrapper" => Some(ObjectType::ForeignDataWrapper),
         _ => None,
     }
 }
@@ -330,6 +388,9 @@ fn object_type_label(object_type: ObjectType) -> &'static str {
         ObjectType::Schema => "schema",
         ObjectType::Database => "database",
         ObjectType::Type => "type",
+        ObjectType::ForeignTable => "foreign_table",
+        ObjectType::ForeignServer => "foreign_server",
+        ObjectType::ForeignDataWrapper => "foreign_data_wrapper",
     }
 }
 
@@ -345,11 +406,16 @@ pub async fn fetch_privileges(
     managed_schemas: &[&str],
     managed_roles: &[&str],
 ) -> Result<BTreeMap<GrantKey, GrantState>, sqlx::Error> {
-    Ok(
-        fetch_privileges_with_wildcards(pool, managed_schemas, managed_roles, &[], &[])
-            .await?
-            .grants,
+    Ok(fetch_privileges_with_wildcards(
+        pool,
+        managed_schemas,
+        managed_roles,
+        &[],
+        &[],
+        &ForeignScope::all(managed_schemas),
     )
+    .await?
+    .grants)
 }
 
 /// Fetch schema-scoped object names grouped by object type.
@@ -369,13 +435,14 @@ pub async fn fetch_object_inventory(
                 WHEN 'p' THEN 'table'
                 WHEN 'v' THEN 'view'
                 WHEN 'm' THEN 'materialized_view'
+                WHEN 'f' THEN 'foreign_table'
             END AS obj_type,
             NULL::text AS owner_name,
                     NULL::text AS grantor
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = ANY($1)
-          AND c.relkind IN ('r', 'p', 'v', 'm')
+          AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
 
         UNION ALL
 
@@ -496,6 +563,7 @@ async fn fetch_object_inventory_for_wildcards(
                 WHEN 'p' THEN 'table'
                 WHEN 'v' THEN 'view'
                 WHEN 'm' THEN 'materialized_view'
+                WHEN 'f' THEN 'foreign_table'
             END AS obj_type,
             NULL::text AS owner_name,
                     NULL::text AS grantor
@@ -508,8 +576,9 @@ async fn fetch_object_inventory_for_wildcards(
                 WHEN 'p' THEN 'table'
                 WHEN 'v' THEN 'view'
                 WHEN 'm' THEN 'materialized_view'
+                WHEN 'f' THEN 'foreign_table'
              END
-        WHERE c.relkind IN ('r', 'p', 'v', 'm')
+        WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
           AND n.nspname = ANY($12)
 
         UNION ALL
@@ -601,8 +670,8 @@ async fn fetch_object_inventory_for_wildcards(
     Ok(inventory)
 }
 
-/// Fetch only relation names (tables, views, materialized views) for callers
-/// that specifically need relation inventory.
+/// Fetch only relation names (tables, views, materialized views, foreign
+/// tables) for callers that specifically need relation inventory.
 pub async fn fetch_relation_inventory(
     pool: &PgPool,
     managed_schemas: &[&str],
@@ -616,6 +685,7 @@ pub async fn fetch_relation_inventory(
                 ObjectType::Table
                     | ObjectType::View
                     | ObjectType::MaterializedView
+                    | ObjectType::ForeignTable
                     | ObjectType::Sequence
                     | ObjectType::Function
             )
@@ -642,6 +712,7 @@ pub async fn fetch_owned_relations(
                     WHEN 'p' THEN 'table'
                     WHEN 'v' THEN 'view'
                     WHEN 'm' THEN 'materialized_view'
+                    WHEN 'f' THEN 'foreign_table'
                     WHEN 'S' THEN 'sequence'
                 END AS obj_type,
                 n.nspname AS schema_name,
@@ -650,7 +721,7 @@ pub async fn fetch_owned_relations(
             FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = ANY($1)
-              AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
+              AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
             UNION ALL
             SELECT DISTINCT
                 pg_get_userbyid(p.proowner) AS owner_name,
@@ -736,6 +807,7 @@ pub(crate) async fn read_raw_privileges(
     let schema_rows = fetch_schema_privileges(pool, managed_schemas, managed_roles).await?;
     let function_rows = fetch_function_privileges(pool, managed_schemas, managed_roles).await?;
     let type_rows = fetch_type_privileges(pool, managed_schemas, managed_roles).await?;
+    let foreign_rows = fetch_foreign_privileges(pool, managed_roles).await?;
 
     let public_acl_rows = if public_scopes.is_empty() {
         Vec::new()
@@ -749,6 +821,7 @@ pub(crate) async fn read_raw_privileges(
             .chain(schema_rows)
             .chain(function_rows)
             .chain(type_rows)
+            .chain(foreign_rows)
             .collect(),
         inventory,
         public_acl_rows,
@@ -776,6 +849,7 @@ pub(crate) async fn fetch_privileges_with_wildcards(
     managed_roles: &[&str],
     wildcard_grants: &[WildcardGrantPattern],
     public_scopes: &[PublicObjectScope],
+    foreign_scope: &ForeignScope,
 ) -> Result<PrivilegeInspectionResult, sqlx::Error> {
     let wildcard_scopes = wildcard_scopes_of(wildcard_grants);
     let raw = read_raw_privileges(
@@ -792,6 +866,7 @@ pub(crate) async fn fetch_privileges_with_wildcards(
         &managed_roles.iter().map(|s| s.to_string()).collect(),
         wildcard_grants,
         public_scopes,
+        foreign_scope,
     );
     let grantability = if derived.unsatisfied.is_empty() {
         None
@@ -808,12 +883,7 @@ pub(crate) fn wildcard_scopes_of(
 ) -> BTreeSet<(ObjectType, String)> {
     wildcard_grants
         .iter()
-        .filter(|wildcard| {
-            !matches!(
-                wildcard.object_type,
-                ObjectType::Schema | ObjectType::Database
-            )
-        })
+        .filter(|wildcard| wildcard.object_type.is_schema_object())
         .map(|wildcard| (wildcard.object_type, wildcard.schema.clone()))
         .collect()
 }
@@ -842,6 +912,7 @@ pub(crate) struct DerivedPrivileges {
     /// privilege. Empty means no grantability read is needed at all.
     pub(crate) unsatisfied: Vec<WildcardGrantPattern>,
     pub(crate) wildcard_stats: WildcardInspectionStats,
+    unmanaged_foreign_grants: Vec<UnmanagedForeignGrant>,
 }
 
 /// Narrow a raw read to one scope, reproducing the per-scope queries in memory.
@@ -851,7 +922,12 @@ pub(crate) fn derive_privileges(
     managed_roles: &BTreeSet<String>,
     wildcard_grants: &[WildcardGrantPattern],
     public_scopes: &[PublicObjectScope],
+    foreign_scope: &ForeignScope,
 ) -> DerivedPrivileges {
+    // (role, object type, schema) -> privileges and object names.
+    type ForeignKey = (String, ObjectType, Option<String>);
+    let mut unmanaged_foreign: BTreeMap<ForeignKey, (BTreeSet<Privilege>, BTreeSet<String>)> =
+        BTreeMap::new();
     let mut grants: BTreeMap<GrantKey, GrantState> = BTreeMap::new();
     let mut inherent: BTreeSet<GrantKey> = BTreeSet::new();
     let mut entry_grantors: BTreeMap<GrantKey, BTreeMap<String, BTreeSet<Privilege>>> =
@@ -881,7 +957,7 @@ pub(crate) fn derive_privileges(
     for row in rows {
         if has_wildcards
             && let Some(object_type) = obj_type_str_to_object_type(&row.obj_type)
-            && !matches!(object_type, ObjectType::Schema | ObjectType::Database)
+            && object_type.is_schema_object()
             && let Some(schema_name) = &row.schema_name
             && wildcard_scope_filter.contains(object_type, schema_name)
         {
@@ -904,6 +980,18 @@ pub(crate) fn derive_privileges(
             Some(object_type) => object_type,
             None => continue,
         };
+
+        if !foreign_scope.manages(object_type, row.schema_name.as_deref()) {
+            // The owner holds this by owning the object; nobody granted it.
+            if row.owner_name.as_deref() != Some(grantee.as_str()) {
+                let (privileges, objects) = unmanaged_foreign
+                    .entry((grantee.clone(), object_type, row.schema_name.clone()))
+                    .or_default();
+                privileges.insert(privilege);
+                objects.insert(row.object_name.clone());
+            }
+            continue;
+        }
 
         // Build the GrantKey.
         // Schema-level grants: object_type=Schema, schema=None, name=Some(schema_name)
@@ -987,6 +1075,19 @@ pub(crate) fn derive_privileges(
         wildcard_grants: wildcard_grants.to_vec(),
         unsatisfied,
         wildcard_stats,
+        unmanaged_foreign_grants: unmanaged_foreign
+            .into_iter()
+            .map(
+                |((role, object_type, schema), (privileges, objects))| UnmanagedForeignGrant {
+                    role,
+                    object_type,
+                    schema,
+                    privileges,
+                    object_count: objects.len(),
+                    examples: objects.into_iter().take(5).collect(),
+                },
+            )
+            .collect(),
     }
 }
 
@@ -1079,6 +1180,7 @@ impl DerivedPrivileges {
             entry_grantors: self.entry_grantors,
             diagnostics,
             wildcard_stats: self.wildcard_stats,
+            unmanaged_foreign_grants: self.unmanaged_foreign_grants,
         }
     }
 }
@@ -1130,6 +1232,7 @@ pub(crate) async fn read_raw_public_privileges(
             ObjectType::Table
                 | ObjectType::View
                 | ObjectType::MaterializedView
+                | ObjectType::ForeignTable
                 | ObjectType::Sequence
         )
     });
@@ -1147,6 +1250,7 @@ pub(crate) async fn read_raw_public_privileges(
                         WHEN 'p' THEN 'table'
                         WHEN 'v' THEN 'view'
                         WHEN 'm' THEN 'materialized_view'
+                        WHEN 'f' THEN 'foreign_table'
                         WHEN 'S' THEN 'sequence'
                     END AS obj_type,
                     pg_get_userbyid(c.relowner) AS owner_name,
@@ -1163,7 +1267,7 @@ pub(crate) async fn read_raw_public_privileges(
                     )
                 ) AS acl
                 WHERE n.nspname = ANY($1)
-                  AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
+                  AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
                   AND acl.grantee = 0
                 ORDER BY n.nspname, c.relname
                 "#,
@@ -1229,6 +1333,41 @@ pub(crate) async fn read_raw_public_privileges(
                 "#,
             )
             .bind(&type_schemas)
+            .fetch_all(pool)
+            .await?,
+        );
+    }
+
+    if scopes.iter().any(|scope| {
+        matches!(
+            scope.object_type,
+            ObjectType::ForeignServer | ObjectType::ForeignDataWrapper
+        )
+    }) {
+        rows.extend(
+            sqlx::query_as::<_, AclRow>(
+                r#"
+                SELECT
+                    NULL::text AS grantee,
+                    acl.privilege_type,
+                    NULL::text AS schema_name,
+                    foreign_object.object_name,
+                    foreign_object.obj_type,
+                    pg_get_userbyid(foreign_object.owner) AS owner_name,
+                    pg_get_userbyid(acl.grantor) AS grantor
+                FROM (
+                    SELECT srvname::text AS object_name, 'foreign_server' AS obj_type,
+                           srvowner AS owner, srvacl AS acl
+                    FROM pg_foreign_server
+                    UNION ALL
+                    SELECT fdwname::text, 'foreign_data_wrapper', fdwowner, fdwacl
+                    FROM pg_foreign_data_wrapper
+                ) foreign_object
+                CROSS JOIN LATERAL aclexplode(foreign_object.acl) AS acl
+                WHERE acl.grantee = 0
+                ORDER BY foreign_object.obj_type, foreign_object.object_name
+                "#,
+            )
             .fetch_all(pool)
             .await?,
         );
@@ -1385,7 +1524,9 @@ fn public_scopes_cover(
             return false;
         }
         match object_type {
-            ObjectType::Schema => scope.name.as_deref() == Some(object_name),
+            ObjectType::Schema | ObjectType::ForeignServer | ObjectType::ForeignDataWrapper => {
+                scope.name.as_deref() == Some(object_name)
+            }
             ObjectType::Database => scope.name.as_deref().is_none_or(|name| name == object_name),
             _ => {
                 scope.schema.as_deref() == schema_name
@@ -1494,6 +1635,7 @@ async fn fetch_wildcard_grantability(
                 WHEN 'p' THEN 'table'
                 WHEN 'v' THEN 'view'
                 WHEN 'm' THEN 'materialized_view'
+                WHEN 'f' THEN 'foreign_table'
             END AS obj_type,
             CASE WHEN owner_grant.can_grant_as_owner THEN scope.need_select
                  WHEN scope.need_select THEN has_table_privilege(current_user, c.oid, 'SELECT WITH GRANT OPTION')
@@ -1527,11 +1669,12 @@ async fn fetch_wildcard_grantability(
                 WHEN 'p' THEN 'table'
                 WHEN 'v' THEN 'view'
                 WHEN 'm' THEN 'materialized_view'
+                WHEN 'f' THEN 'foreign_table'
              END
         CROSS JOIN LATERAL (
             SELECT pg_has_role(current_user, c.relowner, 'USAGE') AS can_grant_as_owner
         ) owner_grant
-        WHERE c.relkind IN ('r', 'p', 'v', 'm')
+        WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
           AND n.nspname = ANY($12)
 
         UNION ALL
@@ -1866,7 +2009,8 @@ fn all_privileges() -> BTreeSet<Privilege> {
 ///
 /// Uses `pg_class` joined with `pg_namespace`. The `relkind` column determines
 /// the object type:
-///   'r' = table, 'v' = view, 'm' = materialized view, 'S' = sequence, 'p' = partitioned table
+///   'r' = table, 'v' = view, 'm' = materialized view, 'S' = sequence, 'p' = partitioned table,
+///   'f' = foreign table
 ///
 /// Only explicit ACLs are inspected. NULL ACLs produce no rows.
 ///
@@ -1893,6 +2037,7 @@ async fn fetch_relation_privileges(
                 WHEN 'p' THEN 'table'
                 WHEN 'v' THEN 'view'
                 WHEN 'm' THEN 'materialized_view'
+                WHEN 'f' THEN 'foreign_table'
                 WHEN 'S' THEN 'sequence'
             END AS obj_type,
             pg_get_userbyid(c.relowner) AS owner_name,
@@ -1902,7 +2047,7 @@ async fn fetch_relation_privileges(
         CROSS JOIN LATERAL aclexplode(c.relacl) AS acl
         JOIN pg_roles grantee ON grantee.oid = acl.grantee
         WHERE n.nspname = ANY($1)
-          AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
+          AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
           AND grantee.rolname = ANY($2)
         "#,
     )
@@ -2019,6 +2164,43 @@ async fn fetch_type_privileges(
     .await
 }
 
+/// Fetch privileges on foreign servers and foreign-data wrappers.
+///
+/// Neither belongs to a schema, so rows are bounded by grantee alone.
+/// Only explicit ACLs are inspected. NULL ACLs produce no rows.
+/// Owner-grantee entries are kept and tagged (see `fetch_relation_privileges`).
+async fn fetch_foreign_privileges(
+    pool: &PgPool,
+    managed_roles: &[&str],
+) -> Result<Vec<AclRow>, sqlx::Error> {
+    sqlx::query_as::<_, AclRow>(
+        r#"
+        SELECT
+            grantee.rolname AS grantee,
+            acl.privilege_type,
+            NULL::text AS schema_name,
+            foreign_object.object_name,
+            foreign_object.obj_type,
+            pg_get_userbyid(foreign_object.owner) AS owner_name,
+            pg_get_userbyid(acl.grantor) AS grantor
+        FROM (
+            SELECT srvname::text AS object_name, 'foreign_server' AS obj_type,
+                   srvowner AS owner, srvacl AS acl
+            FROM pg_foreign_server
+            UNION ALL
+            SELECT fdwname::text, 'foreign_data_wrapper', fdwowner, fdwacl
+            FROM pg_foreign_data_wrapper
+        ) foreign_object
+        CROSS JOIN LATERAL aclexplode(foreign_object.acl) AS acl
+        JOIN pg_roles grantee ON grantee.oid = acl.grantee
+        WHERE grantee.rolname = ANY($1)
+        "#,
+    )
+    .bind(managed_roles)
+    .fetch_all(pool)
+    .await
+}
+
 /// Fetch database-level privileges on the current database.
 ///
 /// Uses `pg_database`. This is separate because it's not schema-scoped; we
@@ -2109,9 +2291,9 @@ struct ColumnAclRow {
 ///
 /// Scoped to relation kinds that can carry column ACLs: ordinary/partitioned
 /// tables, views, materialized views, and foreign tables. Foreign tables are
-/// included even though pgroles does not otherwise inspect them — a
-/// column-level grant on an FDW-backed table is exactly the kind of sensitive
-/// access this detector exists to surface.
+/// included whether or not the manifest manages them — a column-level grant on
+/// an FDW-backed table is exactly the kind of sensitive access this detector
+/// exists to surface.
 pub async fn fetch_column_level_grants(
     pool: &PgPool,
     privilege_schemas: &[&str],
@@ -2932,6 +3114,7 @@ mod tests {
             managed_schemas: vec![],
             privilege_schemas: vec![schema.to_string()],
             include_database_privileges: false,
+            foreign_scope: ForeignScope::default(),
             database_targets: Vec::new(),
             wildcard_grants: vec![],
             public_object_scopes: vec![],
@@ -3115,6 +3298,7 @@ mod inherent_tests {
                 managed_schemas: vec!["inh_schema".to_string()],
                 privilege_schemas: vec!["inh_schema".to_string()],
                 include_database_privileges: false,
+                foreign_scope: ForeignScope::default(),
                 database_targets: Vec::new(),
                 membership_grantors: Vec::new(),
                 wildcard_grants: Vec::new(),

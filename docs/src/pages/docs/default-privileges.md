@@ -90,9 +90,9 @@ and type. Schema scope accepts everything except `schema`, because a schema is
 not contained in another schema. PostgreSQL has no database-level default
 privileges, so `on_type: database` is rejected in both.
 
-`pg_default_acl` records views and materialized views as plain tables, so
-declare `on_type: table` for them. pgroles rejects `on_type: view` here rather
-than emit a rule that could never converge.
+`pg_default_acl` records views, materialized views and foreign tables as plain
+tables, so declare `on_type: table` for them. pgroles rejects `on_type: view` and
+`on_type: foreign_table` here rather than emit a rule that could never converge.
 
 {% callout type="warning" title="Global rules reach every schema" %}
 A global rule affects every schema in the database, including ones no policy

@@ -2657,9 +2657,9 @@ async fn inspect_current_for_plan_with_config(
     if let Some(message) = inspection.diagnostics.blocking_message() {
         anyhow::bail!("{message}");
     }
-    // Column-level grants are advisory only — pgroles doesn't manage them, but
-    // diff/apply should still proceed. Warn instead of failing.
-    for diagnostic in &inspection.diagnostics.column_level_grants {
+    // Access that pgroles doesn't manage is advisory only: diff/apply should
+    // still proceed. Warn instead of failing.
+    for diagnostic in inspection.diagnostics.advisories() {
         eprintln!("Warning: {diagnostic}");
     }
     Ok(inspection.graph)

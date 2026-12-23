@@ -318,8 +318,8 @@ pub fn build_visual_graph(graph: &RoleGraph, source: VisualSource) -> VisualGrap
 struct CollapsedGrantKey {
     role: String,
     object_type: ObjectType,
-    /// Schema name for schema-scoped grants, or the database/object name for
-    /// schema-level and database-level grants.
+    /// Schema name for schema-scoped grants, or the object's own name for
+    /// schema-level grants and objects outside a schema.
     scope: String,
 }
 
@@ -327,7 +327,9 @@ impl CollapsedGrantKey {
     fn node_id(&self) -> String {
         match self.object_type {
             ObjectType::Schema => format!("grant:schema:{}:{}", self.scope, self.scope),
-            ObjectType::Database => format!("grant:database:{}:{}", self.scope, self.scope),
+            object_type if object_type.is_database_wide() => {
+                format!("grant:{object_type}:{}:{}", self.scope, self.scope)
+            }
             _ => format!("grant:{}:{}:*", self.object_type, self.scope),
         }
     }
@@ -335,7 +337,9 @@ impl CollapsedGrantKey {
     fn label(&self) -> String {
         match self.object_type {
             ObjectType::Schema => format!("{}.schema", self.scope),
-            ObjectType::Database => format!("{}.database", self.scope),
+            object_type if object_type.is_database_wide() => {
+                format!("{}.{object_type}", self.scope)
+            }
             _ => format!("{}.{}s[*]", self.scope, self.object_type),
         }
     }
@@ -368,8 +372,10 @@ fn collapse_grants(
                 .or(key.schema.as_deref())
                 .unwrap_or("public")
                 .to_string(),
-            // Database-level grants: the database name is in key.name.
-            ObjectType::Database => key.name.as_deref().unwrap_or("db").to_string(),
+            // Outside a schema: the database, server or wrapper is in key.name.
+            object_type if object_type.is_database_wide() => {
+                key.name.as_deref().unwrap_or("db").to_string()
+            }
             // Object-level grants: use the schema.
             _ => key.schema.as_deref().unwrap_or("public").to_string(),
         };
@@ -1155,5 +1161,34 @@ grants:
         assert_ne!(id_at, id_dot, "@ and . should produce different IDs");
         assert_ne!(id_at, id_under, "@ and _ should produce different IDs");
         assert_ne!(id_dot, id_under, ". and _ should produce different IDs");
+    }
+
+    #[test]
+    fn foreign_servers_are_separate_targets_outside_any_schema() {
+        let manifest = parse_manifest(
+            "roles: [{name: app}]\n\
+             grants:\n\
+             - {role: app, privileges: [USAGE], object: {type: foreign_server, name: one}}\n\
+             - {role: app, privileges: [USAGE], object: {type: foreign_server, name: two}}\n\
+             - {role: app, privileges: [SELECT], object: {type: foreign_table, schema: s, name: a}}\n",
+        )
+        .unwrap();
+        let expanded = expand_manifest(&manifest).unwrap();
+        let graph = RoleGraph::from_expanded(&expanded, None).unwrap();
+        let visual = build_visual_graph(&graph, VisualSource::Desired);
+        let targets: Vec<_> = visual
+            .nodes
+            .iter()
+            .filter(|node| node.id.starts_with("grant:"))
+            .map(|node| (node.id.as_str(), node.label.as_str()))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                ("grant:foreign_server:one:one", "one.foreign_server"),
+                ("grant:foreign_server:two:two", "two.foreign_server"),
+                ("grant:foreign_table:s:*", "s.foreign_tables[*]"),
+            ]
+        );
     }
 }

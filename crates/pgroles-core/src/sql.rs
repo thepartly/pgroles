@@ -764,6 +764,7 @@ fn render_privilege_statements(
         ObjectType::Table
             | ObjectType::View
             | ObjectType::MaterializedView
+            | ObjectType::ForeignTable
             | ObjectType::Sequence
             | ObjectType::Function
     ) && name == Some("*")
@@ -889,6 +890,7 @@ fn relation_relkinds_sql(object_type: ObjectType) -> &'static str {
         ObjectType::View => "'v'",
         ObjectType::MaterializedView => "'m'",
         ObjectType::Sequence => "'S'",
+        ObjectType::ForeignTable => "'f'",
         _ => unreachable!("relation_relkinds_literal only supports pg_class object types"),
     }
 }
@@ -915,6 +917,10 @@ fn format_object_target(
         ObjectType::Database => {
             let db_name = name.unwrap_or("postgres");
             format!("{type_keyword} {}", quote_ident(db_name))
+        }
+        ObjectType::ForeignServer | ObjectType::ForeignDataWrapper => {
+            // Manifest validation guarantees a name.
+            format!("{type_keyword} {}", quote_ident(name.unwrap_or_default()))
         }
         ObjectType::Function => match name {
             Some("*") => {
@@ -1020,21 +1026,30 @@ fn sql_object_type_keyword(object_type: ObjectType) -> &'static str {
         ObjectType::Schema => "SCHEMA",
         ObjectType::Database => "DATABASE",
         ObjectType::Type => "TYPE",
+        ObjectType::ForeignTable => "TABLE", // Same as views
+        ObjectType::ForeignServer => "FOREIGN SERVER",
+        ObjectType::ForeignDataWrapper => "FOREIGN DATA WRAPPER",
     }
 }
 
 /// Map ObjectType to the SQL plural keyword used in ALL ... IN SCHEMA.
 fn sql_object_type_plural(object_type: ObjectType) -> &'static str {
     match object_type {
-        ObjectType::Table | ObjectType::View | ObjectType::MaterializedView => "TABLES",
+        ObjectType::Table
+        | ObjectType::View
+        | ObjectType::MaterializedView
+        | ObjectType::ForeignTable => "TABLES",
         ObjectType::Sequence => "SEQUENCES",
         ObjectType::Function => "ROUTINES",
         // PostgreSQL has no ALL TYPES IN SCHEMA syntax. Type grants should use
         // specific object names, not wildcards. If we get here the manifest is
         // likely misconfigured, but produce the closest valid SQL anyway.
         ObjectType::Type => "TABLES",
-        // Schema/Database don't use ALL ... IN SCHEMA syntax
-        ObjectType::Schema | ObjectType::Database => "TABLES",
+        // Objects outside a schema don't use ALL ... IN SCHEMA syntax
+        ObjectType::Schema
+        | ObjectType::Database
+        | ObjectType::ForeignServer
+        | ObjectType::ForeignDataWrapper => "TABLES",
     }
 }
 
@@ -1064,11 +1079,16 @@ fn default_privilege_object_keyword(on_type: ObjectType) -> &'static str {
         ObjectType::Function => "ROUTINES",
         ObjectType::Type => "TYPES",
         ObjectType::Schema => "SCHEMAS",
-        // Manifest validation rejects database default privileges, so this is
-        // unreachable. Rendering `TABLES` here would silently target the wrong
-        // objects if that ever changed.
-        ObjectType::Database => {
-            unreachable!("default privileges on a database are rejected during manifest validation")
+        // Manifest validation rejects these, so this is unreachable. Rendering
+        // `TABLES` here would silently target the wrong objects if that ever
+        // changed.
+        ObjectType::Database
+        | ObjectType::ForeignTable
+        | ObjectType::ForeignServer
+        | ObjectType::ForeignDataWrapper => {
+            unreachable!(
+                "default privileges on a {on_type} are rejected during manifest validation"
+            )
         }
     }
 }
@@ -2574,5 +2594,55 @@ memberships:
         assert!(keyword_for(ObjectType::Table).contains("ON TABLES"));
         assert!(keyword_for(ObjectType::Sequence).contains("ON SEQUENCES"));
         assert!(keyword_for(ObjectType::Function).contains("ON ROUTINES"));
+    }
+
+    #[test]
+    fn foreign_objects_render_their_own_keywords() {
+        let grant = |object_type, schema: Option<&str>, name: &str, privilege| {
+            render(&Change::Grant {
+                role: "reader".into(),
+                privileges: [privilege].into_iter().collect(),
+                object_type,
+                schema: schema.map(str::to_string),
+                name: Some(name.to_string()),
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            grant(ObjectType::ForeignServer, None, "remote", Privilege::Usage),
+            r#"GRANT USAGE ON FOREIGN SERVER "remote" TO "reader";"#
+        );
+        assert_eq!(
+            grant(
+                ObjectType::ForeignDataWrapper,
+                None,
+                "postgres_fdw",
+                Privilege::Usage
+            ),
+            r#"GRANT USAGE ON FOREIGN DATA WRAPPER "postgres_fdw" TO "reader";"#
+        );
+        assert_eq!(
+            grant(
+                ObjectType::ForeignTable,
+                Some("app"),
+                "remote_orders",
+                Privilege::Select
+            ),
+            r#"GRANT SELECT ON TABLE "app"."remote_orders" TO "reader";"#
+        );
+    }
+
+    #[test]
+    fn foreign_table_wildcard_never_reaches_ordinary_tables() {
+        let sql = render(&Change::Grant {
+            role: "reader".into(),
+            privileges: [Privilege::Select].into_iter().collect(),
+            object_type: ObjectType::ForeignTable,
+            schema: Some("app".to_string()),
+            name: Some("*".to_string()),
+        })
+        .unwrap();
+        assert!(sql.contains("WHERE c.relkind IN ('f')"), "{sql}");
+        assert!(!sql.contains("ALL TABLES"), "{sql}");
     }
 }

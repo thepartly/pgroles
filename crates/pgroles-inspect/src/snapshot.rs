@@ -167,41 +167,43 @@ impl RawInspection {
         // PUBLIC rows are scoped by the objects a manifest names instead of by
         // managed schema, so a manifest whose only PUBLIC rule targets the
         // database has PUBLIC state to read with no privilege schemas at all.
-        let (privileges, column_level_grants) =
-            if privilege_schema_refs.is_empty() && scope.public_object_scopes.is_empty() {
-                (
-                    RawPrivilegeState {
-                        acl_rows: Vec::new(),
-                        inventory: BTreeMap::new(),
-                        public_acl_rows: Vec::new(),
-                    },
-                    Vec::new(),
-                )
+        let (privileges, column_level_grants) = if privilege_schema_refs.is_empty()
+            && scope.public_object_scopes.is_empty()
+            && scope.foreign_scope == privileges::ForeignScope::default()
+        {
+            (
+                RawPrivilegeState {
+                    acl_rows: Vec::new(),
+                    inventory: BTreeMap::new(),
+                    public_acl_rows: Vec::new(),
+                },
+                Vec::new(),
+            )
+        } else {
+            let wildcard_scopes = privileges::wildcard_scopes_of(&scope.wildcard_grants);
+
+            let started = Instant::now();
+            let privileges = privileges::read_raw_privileges(
+                pool,
+                &privilege_schema_refs,
+                &role_refs,
+                &wildcard_scopes,
+                &resolved_scope.public_object_scopes,
+            )
+            .await?;
+            record("object_privileges", started);
+
+            let column_level_grants = if privilege_schema_refs.is_empty() {
+                Vec::new()
             } else {
-                let wildcard_scopes = privileges::wildcard_scopes_of(&scope.wildcard_grants);
-
                 let started = Instant::now();
-                let privileges = privileges::read_raw_privileges(
-                    pool,
-                    &privilege_schema_refs,
-                    &role_refs,
-                    &wildcard_scopes,
-                    &resolved_scope.public_object_scopes,
-                )
-                .await?;
-                record("object_privileges", started);
-
-                let column_level_grants = if privilege_schema_refs.is_empty() {
-                    Vec::new()
-                } else {
-                    let started = Instant::now();
-                    let rows = fetch_column_level_grants(pool, &privilege_schema_refs).await?;
-                    record("column_level_grants", started);
-                    rows
-                };
-
-                (privileges, column_level_grants)
+                let rows = fetch_column_level_grants(pool, &privilege_schema_refs).await?;
+                record("column_level_grants", started);
+                rows
             };
+
+            (privileges, column_level_grants)
+        };
 
         // The global layer is keyed by declared (owner, object type) pairs
         // instead of by schema, so a scope with no privilege schemas can still
@@ -312,6 +314,11 @@ impl RawInspection {
 
         if config.include_database_privileges && !self.scope.include_database_privileges {
             return Some("database privileges were not read".to_string());
+        }
+        if (config.foreign_scope.servers || config.foreign_scope.wrappers)
+            && !(self.scope.foreign_scope.servers || self.scope.foreign_scope.wrappers)
+        {
+            return Some("foreign server and wrapper privileges were not read".to_string());
         }
         let database_targets: BTreeSet<&str> = self
             .scope
@@ -536,8 +543,12 @@ impl RawInspection {
 
         // --- Object privileges (+ wildcard expansion and diagnostics) ---
         // A PUBLIC rule names its own target, so one aimed at the database
-        // carries no schema and must still be derived.
-        if !privilege_schemas.is_empty() || !config.public_object_scopes.is_empty() {
+        // carries no schema and must still be derived. So must a rule on a
+        // foreign server.
+        if !privilege_schemas.is_empty()
+            || !config.public_object_scopes.is_empty()
+            || config.foreign_scope != privileges::ForeignScope::default()
+        {
             let derive_started = Instant::now();
             let derived = if let Some(snapshot) = offload.as_ref() {
                 let snapshot = Arc::clone(snapshot);
@@ -551,6 +562,7 @@ impl RawInspection {
                         &roles,
                         &config.wildcard_grants,
                         &config.public_object_scopes,
+                        &config.foreign_scope,
                     )
                 })
                 .await?
@@ -561,6 +573,7 @@ impl RawInspection {
                     &managed_roles,
                     &config.wildcard_grants,
                     &config.public_object_scopes,
+                    &config.foreign_scope,
                 )
             };
             stats
@@ -586,6 +599,7 @@ impl RawInspection {
             diagnostics
                 .unsatisfiable_wildcard_grants
                 .extend(result.diagnostics);
+            diagnostics.unmanaged_foreign_grants = result.unmanaged_foreign_grants;
             for (key, state) in result.grants {
                 graph.grants.insert(key, state);
             }
@@ -879,6 +893,7 @@ mod tests {
             managed_schemas: schemas.iter().map(|s| s.to_string()).collect(),
             privilege_schemas: schemas.iter().map(|s| s.to_string()).collect(),
             include_database_privileges,
+            foreign_scope: privileges::ForeignScope::default(),
             database_targets: Vec::new(),
             wildcard_grants: wildcards,
             default_priv_scopes: Vec::new(),
@@ -1297,6 +1312,7 @@ mod tests {
             &BTreeSet::from(["bob".to_string()]),
             &wildcard("bob", "ops"),
             &[],
+            &privileges::ForeignScope::default(),
         );
         assert_eq!(
             derived.unsatisfied.len(),

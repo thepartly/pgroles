@@ -243,6 +243,13 @@ Review effective and transitive privileges, not role names alone.
   than the new membership suggests.
 - Column-level grants are outside desired-state reconciliation. Read inspection
   warnings and review them separately.
+- `type: table` never covers foreign tables; use `foreign_table`. Foreign
+  tables, `foreign_server` and `foreign_data_wrapper` are each managed only once
+  a rule for a role names the kind. Read `UnmanagedForeignGrant` warnings: until
+  then a clean diff leaves such privileges in place. The first such rule also
+  revokes other undeclared grants of that kind. User mappings are not managed.
+- `TRIGGER` and `EXECUTE` on a trigger function are checked when the trigger is
+  created, never when it fires, so runtime writers need neither.
 - pgroles does not model `MAINTAIN` (introduced in PostgreSQL 17). Inspection
   omits it and manifests cannot declare it; verify maintenance access separately
   even when the diff is clean.

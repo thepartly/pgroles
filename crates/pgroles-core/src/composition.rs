@@ -433,7 +433,7 @@ fn has_schema_facet(
 
 fn schema_name_for_grant(grant: &Grant) -> Option<&str> {
     match grant.object.object_type {
-        crate::manifest::ObjectType::Database => None,
+        object_type if object_type.is_database_wide() => None,
         crate::manifest::ObjectType::Schema => grant.object.name.as_deref(),
         _ => grant.object.schema.as_deref(),
     }

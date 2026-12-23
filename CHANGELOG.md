@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The reference Kyverno profile gains a `ValidatingPolicy` admitting at most three open requests per unentitled requester in a namespace, a rule reserving the `pgroles.io/keep` label for holders of `manage`, and a `pgroles-ephemeral-access-escalation-approver` ClusterRole. `scripts/check-kyverno-operator-exemption.sh` now also checks the ephemeral policy.
 
+- **Privileges on foreign tables, foreign servers and foreign-data wrappers can be managed**, with the object types `foreign_table`, `foreign_server` and `foreign_data_wrapper`. `pgroles generate` exports them. pgroles manages each kind only once a rule for a role names it (foreign tables per schema, servers and wrappers per database), so upgrading neither grants nor revokes anything on them. Until then `diff`, `apply` and the operator warn with `UnmanagedForeignGrant` about declared roles that hold such privileges. `type: table` with `name: "*"` still does not cover foreign tables. Apply the updated CRDs before using the new types in a `PostgresPolicy`.
+
 ### Changed
 
 - **Behaviour change under the reference admission policy:** creating a request without `use` succeeds, where it used to be refused. Anyone who can `create` requests in a namespace can therefore store one and read its status; with the default `Reject` it is denied by the controller and grants nothing. To keep refusing at admission, add the `ValidatingAdmissionPolicy` shown in the ephemeral access guide.
@@ -32,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **Upgrade note:** a Secret the operator did not record now stops the policy with reason `UntrustedGeneratedSecret`. That covers Secrets restored from a backup or carried to a new cluster, kept with `--cascade=orphan`, or created ahead of time, which earlier releases adopted. Delete the Secret to generate and rotate a new password, or set `password.generate.adoptExistingSecret: true` on the role to keep its password. Generated Secrets from earlier releases stay trusted while `status.applied_password_source_versions` records their current version, and the first reconcile after the upgrade records their UIDs, so later metadata edits are safe; one edited before the upgrade must be deleted or adopted. Apply the updated CRDs: the new field and status map are otherwise pruned, so adoption is unavailable, and the annotation alone carries the record.
 
 ### Fixed
+
+- Grants on foreign tables are no longer invisible. A rule that named a foreign table as `type: table` was applied and then planned again on every run, an `ensure: absent` rule for one planned nothing, and `pgroles generate` silently left such grants out. Use `type: foreign_table`.
 
 - Validation now rejects a grant or default privilege whose grantee is not `PUBLIC` and not declared under `roles:`. pgroles inspects privileges only for declared roles, so such a rule could never converge: a grant or default privilege was re-planned on every run, an `ensure: absent` rule planned nothing while the privilege stayed, and a grantee that did not exist failed partway through `apply`. The CLI, the operator, bundles and the docs explorer all report the error. In a bundle, a role declared in any fragment counts. **Upgrade note:** a manifest or `PostgresPolicy` that grants to an undeclared role now fails validation; declare the role, with `external: true` if another system manages it. (#276)
 

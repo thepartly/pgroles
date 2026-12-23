@@ -90,7 +90,9 @@ RLS policies (`CREATE POLICY`, `ALTER TABLE ... ENABLE ROW LEVEL SECURITY`) are 
 
 ## Unmodeled grant object types
 
-pgroles' grant model covers `table`, `view`, `materialized_view`, `sequence`, `function`, `schema`, `database`, and `type`. Domains, foreign data wrappers, foreign servers, languages, tablespaces, large objects, and publications/subscriptions are not modeled object types. Grants on these are ignored by `diff` (they never appear as drift, in either direction) and are silently dropped from the manifest by `generate` — a brownfield export will not round-trip a `GRANT USAGE ON FOREIGN SERVER ...`, for example. Manage privileges on these object types with raw SQL.
+pgroles' grant model covers `table`, `view`, `materialized_view`, `sequence`, `function`, `schema`, `database`, `type` (which includes domains), `foreign_table`, `foreign_server`, and `foreign_data_wrapper`. Languages, tablespaces, large objects, and publications/subscriptions are not modeled object types. Grants on these are ignored by `diff` (they never appear as drift, in either direction) and are silently dropped from the manifest by `generate` — a brownfield export will not round-trip a `GRANT USAGE ON LANGUAGE ...`, for example. Manage privileges on these object types with raw SQL.
+
+Privileges on foreign objects are managed only once the manifest names that kind; until then pgroles warns about them. See [foreign tables and servers](/docs/grants#foreign-tables-and-servers). User mappings are not managed.
 
 ## Password drift
 

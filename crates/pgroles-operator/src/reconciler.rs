@@ -1621,6 +1621,16 @@ async fn apply_under_lock(
             "detected column-level grant pgroles does not manage"
         );
     }
+    for diagnostic in &inspection.diagnostics.unmanaged_foreign_grants {
+        tracing::warn!(
+            role = %diagnostic.role,
+            object_type = %diagnostic.object_type,
+            schema = ?diagnostic.schema,
+            objects = diagnostic.object_count,
+            examples = ?diagnostic.examples,
+            "detected foreign object grant the policy does not manage"
+        );
+    }
     let current = inspection.graph;
     let conflicts = crate::ephemeral::retain_live_unmanaged_memberships(
         &mut effective_desired,

@@ -1782,6 +1782,7 @@ async fn fetch_object_authority(
         ObjectType::Table
         | ObjectType::View
         | ObjectType::MaterializedView
+        | ObjectType::ForeignTable
         | ObjectType::Sequence => {
             // Only the relkinds this object type actually names. Selecting
             // every relation would report objects the planned statement cannot
@@ -1790,6 +1791,7 @@ async fn fetch_object_authority(
                 ObjectType::Table => vec!["r".to_string(), "p".to_string()],
                 ObjectType::View => vec!["v".to_string()],
                 ObjectType::MaterializedView => vec!["m".to_string()],
+                ObjectType::ForeignTable => vec!["f".to_string()],
                 _ => vec!["S".to_string()],
             };
             sqlx::query_as::<_, ObjectAuthorityRow>(
@@ -1878,6 +1880,32 @@ async fn fetch_object_authority(
             .fetch_all(pool)
             .await
         }
+        ObjectType::ForeignServer | ObjectType::ForeignDataWrapper => {
+            sqlx::query_as::<_, ObjectAuthorityRow>(
+                r#"
+                SELECT
+                    NULL::text AS schema_name,
+                    f.object_name,
+                    o.rolname::text AS owner_name,
+                    pg_has_role(current_user, f.owner, 'USAGE') AS can_act
+                FROM (
+                    SELECT srvname::text AS object_name, 'foreign_server' AS object_type,
+                           srvowner AS owner, srvacl AS acl
+                    FROM pg_foreign_server
+                    UNION ALL
+                    SELECT fdwname::text, 'foreign_data_wrapper', fdwowner, fdwacl
+                    FROM pg_foreign_data_wrapper
+                ) f
+                JOIN pg_roles o ON o.oid = f.owner
+                WHERE f.object_type = $1
+                  AND f.object_name = ANY($2)
+                "#,
+            )
+            .bind(object_type.to_string())
+            .bind(&names)
+            .fetch_all(pool)
+            .await
+        }
         ObjectType::Database => {
             sqlx::query_as::<_, ObjectAuthorityRow>(
                 r#"
@@ -1919,11 +1947,13 @@ async fn fetch_revoke_grantor_authority(
         ObjectType::Table
         | ObjectType::View
         | ObjectType::MaterializedView
+        | ObjectType::ForeignTable
         | ObjectType::Sequence => {
             let relkinds: Vec<String> = match object_type {
                 ObjectType::Table => vec!["r".to_string(), "p".to_string()],
                 ObjectType::View => vec!["v".to_string()],
                 ObjectType::MaterializedView => vec!["m".to_string()],
+                ObjectType::ForeignTable => vec!["f".to_string()],
                 _ => vec!["S".to_string()],
             };
             sqlx::query_as::<_, GrantorAuthorityRow>(
@@ -2039,6 +2069,42 @@ async fn fetch_revoke_grantor_authority(
                   AND acl.privilege_type = ANY($3)
                 "#,
             )
+            .bind(&names)
+            .bind(grantee)
+            .bind(privileges)
+            .fetch_all(pool)
+            .await
+        }
+        ObjectType::ForeignServer | ObjectType::ForeignDataWrapper => {
+            sqlx::query_as::<_, GrantorAuthorityRow>(
+                r#"
+                SELECT DISTINCT
+                    NULL::text AS schema_name,
+                    f.object_name,
+                    gr.rolname::text AS grantor_name,
+                    acl.privilege_type::text AS privilege_type,
+                    CASE WHEN (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+                         THEN acl.grantor = f.owner
+                         ELSE pg_has_role(current_user, acl.grantor, 'USAGE')
+                    END AS can_act
+                FROM (
+                    SELECT srvname::text AS object_name, 'foreign_server' AS object_type,
+                           srvowner AS owner, srvacl AS acl
+                    FROM pg_foreign_server
+                    UNION ALL
+                    SELECT fdwname::text, 'foreign_data_wrapper', fdwowner, fdwacl
+                    FROM pg_foreign_data_wrapper
+                ) f
+                CROSS JOIN LATERAL aclexplode(f.acl) AS acl
+                JOIN pg_roles gr ON gr.oid = acl.grantor
+                JOIN pg_roles ge ON ge.oid = acl.grantee
+                WHERE f.object_type = $1
+                  AND f.object_name = ANY($2)
+                  AND ge.rolname = $3
+                  AND acl.privilege_type = ANY($4)
+                "#,
+            )
+            .bind(object_type.to_string())
             .bind(&names)
             .bind(grantee)
             .bind(privileges)

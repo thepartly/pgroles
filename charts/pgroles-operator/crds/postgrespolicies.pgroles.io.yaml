@@ -366,7 +366,10 @@
                                   "function",
                                   "schema",
                                   "database",
-                                  "type"
+                                  "type",
+                                  "foreign_table",
+                                  "foreign_server",
+                                  "foreign_data_wrapper"
                                 ],
                                 "type": "string"
                               },
@@ -512,7 +515,10 @@
                                 "function",
                                 "schema",
                                 "database",
-                                "type"
+                                "type",
+                                "foreign_table",
+                                "foreign_server",
+                                "foreign_data_wrapper"
                               ],
                               "type": "string"
                             }
@@ -678,7 +684,10 @@
                                   "function",
                                   "schema",
                                   "database",
-                                  "type"
+                                  "type",
+                                  "foreign_table",
+                                  "foreign_server",
+                                  "foreign_data_wrapper"
                                 ],
                                 "type": "string"
                               },
@@ -757,7 +766,10 @@
                                       "function",
                                       "schema",
                                       "database",
-                                      "type"
+                                      "type",
+                                      "foreign_table",
+                                      "foreign_server",
+                                      "foreign_data_wrapper"
                                     ],
                                     "type": "string"
                                   }

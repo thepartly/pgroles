@@ -62,7 +62,10 @@ const TOKENS: &[&str] = &["rw", "ro", "app", "writer", "reader", "svc"];
 fn rand_priv_set(rng: &mut Rng, on_type: ObjectType) -> Vec<Privilege> {
     use Privilege::*;
     let pool: Vec<Privilege> = match on_type {
-        ObjectType::Table | ObjectType::View | ObjectType::MaterializedView => {
+        ObjectType::Table
+        | ObjectType::View
+        | ObjectType::MaterializedView
+        | ObjectType::ForeignTable => {
             vec![
                 Select, Insert, Update, Delete, Truncate, References, Trigger,
             ]
@@ -71,7 +74,9 @@ fn rand_priv_set(rng: &mut Rng, on_type: ObjectType) -> Vec<Privilege> {
         ObjectType::Function => vec![Execute],
         ObjectType::Schema => vec![Usage, Create],
         ObjectType::Database => vec![Connect, Temporary, Create],
-        ObjectType::Type => vec![Usage],
+        ObjectType::Type | ObjectType::ForeignServer | ObjectType::ForeignDataWrapper => {
+            vec![Usage]
+        }
     };
     let n = rng.usize(pool.len()) + 1;
     let mut indices: Vec<usize> = (0..pool.len()).collect();

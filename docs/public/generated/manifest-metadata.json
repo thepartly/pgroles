@@ -504,7 +504,10 @@
           "function",
           "schema",
           "database",
-          "type"
+          "type",
+          "foreign_table",
+          "foreign_server",
+          "foreign_data_wrapper"
         ]
       },
       "PasswordSource": {
@@ -1831,7 +1834,10 @@
             "function",
             "schema",
             "database",
-            "type"
+            "type",
+            "foreign_table",
+            "foreign_server",
+            "foreign_data_wrapper"
           ]
         },
         "PasswordSource": {
