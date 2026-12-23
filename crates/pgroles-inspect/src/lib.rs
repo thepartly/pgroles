@@ -5,6 +5,7 @@
 //! memberships in a PostgreSQL database.
 
 mod access;
+pub mod access_map;
 pub mod auth;
 #[cfg(feature = "azure")]
 pub mod azure_auth;

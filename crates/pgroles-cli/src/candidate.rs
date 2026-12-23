@@ -7,8 +7,9 @@
 //!
 //! **Deciding a plan is deliberately not here.** A decision is a write to the
 //! plan's status subresource, gated by admission so that `decidedBy` records an
-//! authenticated identity. Wrapping that in a CLI verb would blur who
-//! authenticated it, so approval and rejection stay `kubectl`-shaped — see
+//! authenticated identity. `pgroles ui` makes that write after showing the
+//! reviewer the SQL and the identity it acts as; a one-line verb here would
+//! show neither. See
 //! [Deciding a plan](/docs/operator-plan-approval#deciding-a-plan).
 //!
 //! The Kubernetes objects are read as [`DynamicObject`] rather than through the
