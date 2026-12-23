@@ -19,6 +19,7 @@ mod preflight;
 mod privileges;
 mod public_grants;
 mod relation_kinds;
+mod revoke_checks;
 mod roles;
 mod routines;
 mod safety;

@@ -38,12 +38,17 @@ revokes use `REVOKE ... GRANTED BY <grantor>`.
 
 | Operation | Executor authority required |
 | --- | --- |
-| Object revoke | Ability to `SET ROLE` to each recorded grantor |
+| Object revoke | Ability to `SET ROLE` to each recorded grantor, who needs `USAGE` on the schema |
 | Membership revoke | Usable privileges of each recorded grantor, through inheritance |
 
 Preflight reports `UnsatisfiableRevoke` when that authority is missing: `diff`
 warns and `apply` blocks. It checks authority against the plan's execution order,
 so removing a membership cannot silently invalidate a later statement's authority.
+
+When a role passed its access on, pgroles revokes what it granted before its own
+access. It never uses `CASCADE`. If the plan leaves such a grant in place, for
+example because the grantee isn't in the manifest, PostgreSQL would refuse the
+revoke, and preflight names the grant. Grants on single columns are not checked.
 
 Wildcard revocations expand to concrete changes because different objects may
 have different owners and grantors. pgroles preserves existing owner-grantee

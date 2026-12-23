@@ -1414,6 +1414,12 @@ fn authority_preflight_findings(
                 AuthorityIssue::ForeignGrantorRevoke { grantee, .. } => {
                     ("foreign_grantor_revoke", Some(grantee.clone()))
                 }
+                AuthorityIssue::DependentGrant { role, .. } => {
+                    ("dependent_grant", Some(role.clone()))
+                }
+                AuthorityIssue::GrantorLacksSchemaUsage { grantor, .. } => {
+                    ("grantor_schema_usage", Some(grantor.clone()))
+                }
                 AuthorityIssue::RevokeGrantorUnavailable { grantor, .. }
                 | AuthorityIssue::GrantorAuthorityRemovedByPlan { grantor, .. } => {
                     ("grantor_unavailable", Some(grantor.clone()))

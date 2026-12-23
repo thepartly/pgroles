@@ -169,6 +169,20 @@ pub enum AuthorityIssue {
     /// the entry silently survives.
     RevokeGrantorUnavailable { grantor: String, executor: String },
 
+    /// A planned object revoke runs as `grantor`, who can't look up the object
+    /// without `USAGE` on its schema, even when owning it.
+    GrantorLacksSchemaUsage { grantor: String, schema: String },
+
+    /// A planned revoke takes a privilege from `role` that it has passed on to
+    /// `grantee`, whose grant this plan doesn't revoke. PostgreSQL refuses that.
+    DependentGrant {
+        role: String,
+        object_type: String,
+        schema: Option<String>,
+        name: String,
+        grantee: String,
+    },
+
     /// The plan itself removes the executor's membership path to a role it
     /// must still act as later in the same plan.
     ///
@@ -202,6 +216,8 @@ impl AuthorityIssue {
             Self::ForeignGrantorRevoke { .. } => "ForeignGrantorRevoke",
             Self::ForeignGrantorMembershipRevoke { .. } => "ForeignGrantorMembershipRevoke",
             Self::RevokeGrantorUnavailable { .. } => "RevokeGrantorUnavailable",
+            Self::GrantorLacksSchemaUsage { .. } => "GrantorLacksSchemaUsage",
+            Self::DependentGrant { .. } => "DependentGrant",
             Self::GrantorAuthorityRemovedByPlan { .. } => "GrantorAuthorityRemovedByPlan",
         }
     }
@@ -358,6 +374,33 @@ impl std::fmt::Display for AuthorityIssue {
                  \"{grantor}\"; grant the executor membership in \"{grantor}\" (with \
                  the SET option) or run the revoke as a role that has it"
             ),
+            AuthorityIssue::GrantorLacksSchemaUsage { grantor, schema } => write!(
+                f,
+                "UnsatisfiableRevoke: the plan revokes privileges in schema \"{schema}\" \
+                 that \"{grantor}\" granted, which runs as that role, but \"{grantor}\" has \
+                 no USAGE on the schema, so PostgreSQL would refuse it; grant \"{grantor}\" \
+                 USAGE on schema \"{schema}\""
+            ),
+            AuthorityIssue::DependentGrant {
+                role,
+                object_type,
+                schema,
+                name,
+                grantee,
+            } => {
+                let object = match schema {
+                    Some(schema) => format!("\"{schema}\".\"{name}\""),
+                    None => format!("\"{name}\""),
+                };
+                write!(
+                    f,
+                    "UnsatisfiableRevoke: the plan revokes privileges on {object_type} {object} \
+                     from \"{role}\", who passed them on to \"{grantee}\", and it leaves that \
+                     grant in place, so PostgreSQL would refuse the revoke; grant \
+                     \"{grantee}\" the access as the owner if it should stay, then revoke \
+                     what \"{role}\" granted"
+                )
+            }
             AuthorityIssue::GrantorAuthorityRemovedByPlan { grantor, executor } => write!(
                 f,
                 "UnsatisfiableRevoke: this plan removes the membership path that \
@@ -623,6 +666,9 @@ pub async fn preflight_authority_issues(
             )
         });
     }
+
+    issues.extend(crate::revoke_checks::grantors_without_schema_usage(pool, changes).await?);
+    issues.extend(crate::revoke_checks::revokes_with_dependents(pool, changes).await?);
 
     // --- Grantor authority removed by the plan itself ---
     // The feasibility checks above run against the *current* membership
