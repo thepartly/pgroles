@@ -203,6 +203,7 @@ proptest! {
             length: None,
             secret_name: None,
             secret_key: None,
+            adopt_existing_secret: None,
         };
         let name = generated_secret_name(&policy, &role, &spec);
 

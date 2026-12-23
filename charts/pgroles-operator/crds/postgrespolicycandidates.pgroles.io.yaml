@@ -648,6 +648,11 @@
                                   "description": "Generate a random password and store it in a new Kubernetes Secret.\nMutually exclusive with `secretRef`.",
                                   "nullable": true,
                                   "properties": {
+                                    "adoptExistingSecret": {
+                                      "description": "Use the password in a Secret this policy did not create, such as one\nrestored from a backup or created ahead of time to keep an existing\npassword. Without it, a pre-existing Secret at the generated name is\nrefused, because anyone able to create Secrets in the namespace could\notherwise choose the role's password. Once the operator applies the\npassword it records the Secret's UID, and the flag can be removed.",
+                                      "nullable": true,
+                                      "type": "boolean"
+                                    },
                                     "length": {
                                       "description": "Password length. Defaults to 32. Minimum 16, maximum 128.",
                                       "format": "uint32",

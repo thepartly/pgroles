@@ -19,7 +19,7 @@ export function MobileNavigation({
   destination,
   pathname,
   readerChoices,
-  restoredNavigation,
+  restoredPath,
   onExpandedChange,
 }) {
   const router = useRouter()
@@ -71,7 +71,7 @@ export function MobileNavigation({
             destination={destination}
             pathname={pathname}
             readerChoices={readerChoices}
-            restoredNavigation={restoredNavigation}
+            restoredPath={restoredPath}
             onExpandedChange={onExpandedChange}
           />
         </div>

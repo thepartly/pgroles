@@ -131,6 +131,13 @@ anyone else.
 The external role must already exist whenever retained SQL references it. Ensure
 the provider or IaC rollout completes before pgroles apply.
 
+Every grantee in `grants` and `default_privileges`, other than `PUBLIC`, must be
+declared under `roles:`, `pg_*` roles included. pgroles inspects privileges only
+for declared roles, so validation rejects a rule for an undeclared grantee: it
+would replan forever, or, as `ensure: absent`, never revoke. Declare a role that
+another system manages with `external: true`. In a bundle, a role declared in
+any fragment counts. Members and default-privilege owners need no declaration.
+
 ## Membership SET Option
 
 pgroles manages effective `inherit` and `admin`, without declaring SET.
@@ -212,7 +219,7 @@ is one schema or the owner-wide global layer. A default owner declaration does
 not retroactively grant existing objects and does not cover objects created by
 another role.
 
-When a non-superuser plan creates an owner and grants its defaults before membership additions, PostgreSQL 16+ needs `CREATEROLE` and `createrole_self_grant = 'inherit'` (or `'set, inherit'`) on the connection for immediate inherited authority. `'set'` alone is insufficient. Configure the authenticated login/session: `SET ROLE` does not load target-role settings. pgroles reads the setting without enabling it. Later default revokes can instead use inherited authority established by the plan's membership additions; removals and inheritance downgrades must not leave them without authority. A planned grant requires a surviving usable administrator, not just membership or SET access to one. Preflight conservatively excludes administrator paths established by other additions; stage those bootstrap steps separately.
+When a non-superuser plan creates an owner and grants its defaults before membership additions, PostgreSQL 16+ needs `CREATEROLE` and `createrole_self_grant = 'inherit'` (or `'set, inherit'`) on the connection for immediate inherited authority. `'set'` alone is insufficient. Configure the authenticated login/session: `SET ROLE` does not load target-role settings. pgroles checks what `CREATE ROLE` actually grants with a rolled-back probe and doesn't enable the setting; AlloyDB grants an `alloydbsuperuser` executor nothing whatever it says. Later default revokes can instead use inherited authority established by the plan's membership additions; removals and inheritance downgrades must not leave them without authority. A planned grant requires a surviving usable administrator, not just membership or SET access to one. Preflight conservatively excludes administrator paths established by other additions; stage those bootstrap steps separately.
 
 On PostgreSQL 16+, a non-superuser executor never plans to revoke a membership edge that gives it `ADMIN OPTION`, or to remove `ADMIN` from one. That includes the bootstrap-superuser edge PostgreSQL adds when the executor creates a role. Leave those memberships undeclared, or declare them. Declaring the executor with `admin: false` does not remove its `ADMIN`.
 

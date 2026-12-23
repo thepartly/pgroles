@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A requester without the `use` verb now gets a request with an outcome instead of a refused `create`.** The reference admission policy records whether the creator holds `use` on the access policy in the new `spec.entitlement` (`Entitled` or `Unentitled`) and admits the request; the controller decides what happens. `EphemeralAccessPolicy.spec.approval.unentitledRequesters` chooses: `Reject` (the default) ends the request in phase `Denied` with `Denied=True`, reason `RequesterNotEntitled`, without resolving anything, and `RequireApproval` resolves it and waits in `PendingApproval` for an approver who holds the new `approve-unentitled` verb and is not the requester. `status.approvalRequirement` (`NotRequired`, `Standard`, `Escalated`) records which decision a request needs, and an approval of an escalated request must attest it. A request naming a policy that does not exist is denied identically, so the response does not reveal which policies exist. (#289)
+
+  New CRD rules back this on the API server itself: a resolved unentitled request is always `Escalated`, nothing that needs approval reaches `Applying` or `Active` without `Approved=True`, a requester cannot approve their own escalated request, and a decision is refused once the request is no longer `Pending`, `PendingApproval`, `Applying`, or `Active`.
+
+- The controller keeps only its newest entitlement denials: 5 per requester and 200 per namespace by default, set with `EPHEMERAL_REQUEST_RETENTION_UNENTITLED` and `EPHEMERAL_REQUEST_RETENTION_UNENTITLED_CEILING`. Label a request `pgroles.io/keep=true` to exempt it. `pgroles.ephemeral_access.retention_deletions` counts deletions. No other request is deleted by the controller.
+
+- The reference Kyverno profile gains a `ValidatingPolicy` admitting at most three open requests per unentitled requester in a namespace, a rule reserving the `pgroles.io/keep` label for holders of `manage`, and a `pgroles-ephemeral-access-escalation-approver` ClusterRole. `scripts/check-kyverno-operator-exemption.sh` now also checks the ephemeral policy.
+
+### Changed
+
+- **Behaviour change under the reference admission policy:** creating a request without `use` succeeds, where it used to be refused. Anyone who can `create` requests in a namespace can therefore store one and read its status; with the default `Reject` it is denied by the controller and grants nothing. To keep refusing at admission, add the `ValidatingAdmissionPolicy` shown in the ephemeral access guide.
+- A holder of `manage` may now record `Denied=True` with reason `RequesterNotEntitled` on a request without holding `approve`; the operator uses this for entitlement denials, and `status.decidedBy` is still stamped with the authenticated writer. That reason is reserved: recording it requires `manage`, so a reviewer's denial is never pruned as the controller's. Nothing waives the check for `Approved`. A `Denied` condition no longer needs a bundle attestation, so a request can be denied before it resolves.
+- A status write that moves a request needing approval to `Applying` or `Active` without `Approved=True`, or that records a decision on a request already in a terminal phase, is now refused by the API server. Earlier releases accepted the write and the controller cancelled the request.
+
+  **Upgrade order:** apply the CRDs, then the operator, then the admission policies. The updated admission policy writes `spec.entitlement`, which an older CRD prunes, and an older operator would treat an unentitled request as entitled. **Rolling back:** restore the previous admission policy first, and delete any request with `spec.entitlement: Unentitled` or `status.approvalRequirement: Escalated` before downgrading the operator or the CRDs.
+
+### Security
+
+- **A pre-existing Secret can no longer choose a generated password.** The operator used any Secret at a role's generated name, so anyone able to create Secrets in the policy's namespace could set the password of a `password.generate` role before the operator created it. The operator now records the UID of each generated Secret, in `status.generated_secret_uids` and the `pgroles.io/generated-secret-uids` annotation, before the password reaches PostgreSQL, and uses an existing Secret only when it is the recorded one. A commitment to the password, recorded just before the Secret is created, keeps a Secret left by a crash before its UID was recorded usable. Generated Secrets are now immutable and hold the password the approved plan was computed from. `password.secretRef` is unchanged.
+
+  **Upgrade note:** a Secret the operator did not record now stops the policy with reason `UntrustedGeneratedSecret`. That covers Secrets restored from a backup or carried to a new cluster, kept with `--cascade=orphan`, or created ahead of time, which earlier releases adopted. Delete the Secret to generate and rotate a new password, or set `password.generate.adoptExistingSecret: true` on the role to keep its password. Generated Secrets from earlier releases stay trusted while `status.applied_password_source_versions` records their current version, and the first reconcile after the upgrade records their UIDs, so later metadata edits are safe; one edited before the upgrade must be deleted or adopted. Apply the updated CRDs: the new field and status map are otherwise pruned, so adoption is unavailable, and the annotation alone carries the record.
+
+### Fixed
+
+- Validation now rejects a grant or default privilege whose grantee is not `PUBLIC` and not declared under `roles:`. pgroles inspects privileges only for declared roles, so such a rule could never converge: a grant or default privilege was re-planned on every run, an `ensure: absent` rule planned nothing while the privilege stayed, and a grantee that did not exist failed partway through `apply`. The CLI, the operator, bundles and the docs explorer all report the error. In a bundle, a role declared in any fragment counts. **Upgrade note:** a manifest or `PostgresPolicy` that grants to an undeclared role now fails validation; declare the role, with `external: true` if another system manages it. (#276)
+
+- Preflight now reads the edges `CREATE ROLE` gives the executor from what the server does, not from `createrole_self_grant`. On Google AlloyDB, an executor holding `alloydbsuperuser` gets no edges on roles it creates whatever the setting says, so a policy that created a role and declared default privileges for it passed preflight and then failed at apply with `permission denied to change default privileges`. Preflight now reports the missing authority. The probe that reads this, and how membership statements are attributed, now runs once per executor and server and is shared by planning, preflight and SQL rendering, instead of up to three times per plan. (#286)
+
+- Memberships now converge on Google AlloyDB when the executor holds `alloydbsuperuser`. AlloyDB treats such an executor as a superuser for role management: `CREATE ROLE` gives it no ADMIN edge, and its membership grants are recorded as granted by the bootstrap superuser, which it can't name in `GRANTED BY`. A policy that created a role with the executor as an `admin: true` member applied once and then planned an ADMIN self-grant that preflight blocked on every reconcile; changing options on or removing any membership the executor had granted was blocked the same way, leaving the policy `Degraded`. pgroles now probes how the server records `CREATE ROLE` and `GRANT`, in a transaction it always rolls back, when a plan depends on it. On such a server it keeps ADMIN in the executor's grant and changes or revokes bootstrap-attributed memberships with plain statements. A policy already stuck on the ADMIN self-grant recovers on its next reconcile. (#284)
+
+- Manifest validation now bounds the policy after profile expansion: at most 8192 roles, 65536 grants and 4096 default-privilege blocks, counting one-off entries and those generated by `schemas × profiles`. Each dimension was bounded, but their product was not, so a small manifest or `PostgresPolicyCandidate` could expand to millions of grants and exhaust the operator's memory. A manifest over these totals now fails validation instead. (#283)
+
+## [0.17.0] - 2026-12-16
+
+### Added
+
+- `EphemeralAccessPolicy.spec.subjectMode: ExistingLogin` lets a request target a provider-managed PostgreSQL login outside the durable policy. The default remains `Declared`. Enforce requester-to-login mapping and clear unresolved requests before enabling this mode. **Drain active ExistingLogin grants before downgrading the controller.** (#279)
+
+### Changed
+
+- Unresolved requests in both subject modes now expire after `EPHEMERAL_ACCESS_MAX_PENDING_TTL` (default `1h`) from creation. Previously they retried indefinitely. The controller sets the phase to `Cancelled` with reason `ResolutionExpired`. (#279)
+
+### Security
+
+- Updated the locked version of `serde_json` to 1.0.157 to address RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659. (#279)
+
 ## [0.16.0] - 2026-12-02
 
 ### Highlights

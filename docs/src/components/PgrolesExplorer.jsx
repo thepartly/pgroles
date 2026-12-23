@@ -592,7 +592,7 @@ export function PgrolesExplorer() {
             <select aria-label="Load bundled scenario" value={activeScenarioId} onChange={(event) => selectScenario(event.target.value)} className="max-w-full rounded-md border bg-transparent px-3 py-2 text-sm">{explorerScenarios.map((scenario) => <option key={scenario.id} value={scenario.id}>{scenario.title}</option>)}</select>
           </div>
           <textarea aria-label="Desired YAML" spellCheck="false" value={desiredYaml} onChange={(event) => { setDesiredYaml(event.target.value); clearAnalysis() }} className="min-h-[28rem] w-full resize-y bg-stone-950 p-4 font-mono text-[13px] leading-6 text-stone-100 outline-none" />
-          <PolicyAuthoring desiredYaml={desiredYaml} basePath={router.basePath} />
+          <PolicyAuthoring key={desiredYaml} desiredYaml={desiredYaml} basePath={router.basePath} />
         </div>
 
         <div className="space-y-5">

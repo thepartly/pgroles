@@ -525,3 +525,56 @@ async fn planned_owner_grants_require_surviving_admin_authority() {
     }
     pool.close().await;
 }
+
+/// On AlloyDB, `CREATE ROLE` gives an executor holding `alloydbsuperuser` no
+/// edges, whatever `createrole_self_grant` says, so a default-privilege grant
+/// for a role the plan creates needs authority the executor won't have.
+/// Preflight must report that rather than leave it to fail at apply. Only
+/// AlloyDB servers run this.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a superuser"]
+async fn creation_without_self_grant_edges_is_reported() {
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+        .await
+        .unwrap();
+    let alloydb: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'alloydbsuperuser')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    if !alloydb {
+        eprintln!("skipping: the server has no alloydbsuperuser role");
+        return;
+    }
+    for setting in ["inherit", "set, inherit"] {
+        pool.execute(
+            "BEGIN; CREATE ROLE csg_executor CREATEROLE;
+            GRANT alloydbsuperuser TO csg_executor;
+            SET LOCAL ROLE csg_executor",
+        )
+        .await
+        .unwrap();
+        sqlx::query("SELECT set_config('createrole_self_grant', $1, true)")
+            .bind(setting)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let changes = vec![
+            Change::CreateRole {
+                name: "csg_owner".into(),
+                state: RoleState::default(),
+            },
+            Change::SetDefaultPrivilege {
+                owner: "csg_owner".into(),
+                scope: DefaultPrivilegeScope::Global,
+                on_type: ObjectType::Table,
+                grantee: Grantee::Public,
+                privileges: [Privilege::Select].into(),
+            },
+        ];
+        check_plan(&pool, &changes, owner_issue(), setting).await;
+    }
+}

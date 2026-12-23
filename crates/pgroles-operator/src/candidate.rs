@@ -250,6 +250,7 @@ pub struct CandidatePlanning<'a> {
     /// Membership edges contributed by active ephemeral overlays — the
     /// difference between the policy's effective and declared desired graphs.
     pub overlay_edges: &'a [MembershipEdge],
+    pub existing_login_edges: &'a BTreeSet<MembershipEdge>,
     pub gate: ParentGate,
 }
 
@@ -651,11 +652,13 @@ struct CandidateInputs {
     expanded: pgroles_core::manifest::ExpandedManifest,
     desired: pgroles_core::model::RoleGraph,
     inspect_config: pgroles_inspect::InspectConfig,
+    unmanaged_overlays: BTreeSet<MembershipEdge>,
 }
 
 fn candidate_inputs(
     candidate: &PostgresPolicyCandidate,
     overlay_edges: &[MembershipEdge],
+    existing_login_edges: &BTreeSet<MembershipEdge>,
 ) -> Result<CandidateInputs, ReconcileError> {
     let manifest = candidate.spec.content.to_policy_manifest();
     let expanded = pgroles_core::manifest::expand_manifest(&manifest)?;
@@ -666,13 +669,19 @@ fn candidate_inputs(
 
     // Compose the same ephemeral overlay the policy composed. Without it an
     // authoritative candidate would propose revoking every live ephemeral
-    // membership — noise that is not the candidate's content. Edges whose
-    // roles the candidate does not declare are left out: the candidate is
-    // removing that role, which the pair intersection below reports as an
-    // overlap rather than silently planning around.
+    // membership. An unmanaged subject can stay outside candidate scope.
+    // Omitting a declared role or explicitly retiring a subject leaves its
+    // edge out so the resulting revocation surfaces as an overlap.
     let mut overlay_roles: BTreeSet<String> = BTreeSet::new();
+    let mut unmanaged_overlays = BTreeSet::new();
     for edge in overlay_edges {
-        if !desired.roles.contains_key(&edge.role) || !desired.roles.contains_key(&edge.member) {
+        let declared_subject = desired.roles.contains_key(&edge.member);
+        let existing_login = existing_login_edges.contains(edge)
+            && !manifest
+                .retirements
+                .iter()
+                .any(|retirement| retirement.role == edge.member);
+        if !desired.roles.contains_key(&edge.role) || !(declared_subject || existing_login) {
             continue;
         }
         if desired
@@ -683,7 +692,12 @@ fn candidate_inputs(
             continue;
         }
         overlay_roles.insert(edge.role.clone());
-        overlay_roles.insert(edge.member.clone());
+        if declared_subject {
+            overlay_roles.insert(edge.member.clone());
+        }
+        if existing_login {
+            unmanaged_overlays.insert(edge.clone());
+        }
         desired.memberships.insert(edge.clone());
     }
 
@@ -711,6 +725,7 @@ fn candidate_inputs(
         expanded,
         desired,
         inspect_config,
+        unmanaged_overlays,
     })
 }
 
@@ -797,9 +812,13 @@ async fn shared_inspection(
                 && !not_planned.contains_key(&candidate.name_any())
         })
         .filter_map(|candidate| {
-            candidate_inputs(candidate, planning.overlay_edges)
-                .ok()
-                .map(|inputs| inputs.inspect_config)
+            candidate_inputs(
+                candidate,
+                planning.overlay_edges,
+                planning.existing_login_edges,
+            )
+            .ok()
+            .map(|inputs| inputs.inspect_config)
         })
         .collect();
     if configs.is_empty() {
@@ -831,13 +850,17 @@ async fn shared_inspection(
 async fn plan_candidate(
     ctx: &OperatorContext,
     policy: &PostgresPolicy,
-    candidate: &PostgresPolicyCandidate,
+    candidate: &mut PostgresPolicyCandidate,
     planning: &CandidatePlanning<'_>,
     overlay_pairs: &BTreeSet<EffectPair>,
     shared: &SharedInspection,
 ) -> Result<CandidateOutcome, ReconcileError> {
     let namespace = candidate.namespace().ok_or(ReconcileError::NoNamespace)?;
-    let inputs = candidate_inputs(candidate, planning.overlay_edges)?;
+    let inputs = candidate_inputs(
+        candidate,
+        planning.overlay_edges,
+        planning.existing_login_edges,
+    )?;
 
     // Resolve the execution context. Everything after this point runs against
     // `target`, which is the parent's connection unless `spec.target` overrides
@@ -850,7 +873,7 @@ async fn plan_candidate(
         candidate,
         overlay_pairs,
         &target,
-        &inputs,
+        inputs,
         &namespace,
         shared,
     )
@@ -864,31 +887,48 @@ async fn plan_candidate(
 async fn plan_against_target(
     ctx: &OperatorContext,
     policy: &PostgresPolicy,
-    candidate: &PostgresPolicyCandidate,
+    candidate: &mut PostgresPolicyCandidate,
     overlay_pairs: &BTreeSet<EffectPair>,
     target: &CandidateTargetContext<'_>,
-    inputs: &CandidateInputs,
+    inputs: CandidateInputs,
     namespace: &str,
     shared: &SharedInspection,
 ) -> Result<CandidateOutcome, ReconcileError> {
-    let content = &candidate.spec.content;
     let CandidateInputs {
         manifest,
         expanded,
-        desired,
+        mut desired,
         inspect_config,
+        unmanaged_overlays,
     } = inputs;
-    let inspection = shared.inspect(target, inspect_config).await?;
+    let inspection = shared.inspect(target, &inspect_config).await?;
     if let Some(message) = inspection.diagnostics.blocking_message() {
         return Err(ReconcileError::UnsatisfiableWildcardGrant(message));
     }
     let current = inspection.graph;
+    let conflicts = crate::ephemeral::retain_live_unmanaged_memberships(
+        &mut desired,
+        &current,
+        &unmanaged_overlays,
+    );
+    if conflicts.needs_update(
+        candidate
+            .status
+            .as_ref()
+            .map_or(&[], |s| s.conditions.as_slice()),
+    ) {
+        write_status(ctx, candidate, |status| {
+            conflicts.report(&mut status.conditions)
+        })
+        .await?;
+    }
+    let content = &candidate.spec.content;
 
-    crate::reconciler::validate_referenced_schemas_exist(target.pool(), expanded).await?;
+    crate::reconciler::validate_referenced_schemas_exist(target.pool(), &expanded).await?;
 
     let reconciliation_mode: pgroles_core::diff::ReconciliationMode =
         content.reconciliation_mode.into();
-    if pgroles_core::diff::additive_ignores_absence_assertions(desired, reconciliation_mode) {
+    if pgroles_core::diff::additive_ignores_absence_assertions(&desired, reconciliation_mode) {
         tracing::warn!(
             candidate = %candidate.name_any(),
             "additive reconciliation ignores every absence assertion \
@@ -898,12 +938,13 @@ async fn plan_against_target(
     }
     let mut changes = crate::reconciler::policy_changes(
         &current,
-        desired,
-        manifest,
-        expanded,
+        &desired,
+        &manifest,
+        &expanded,
         reconciliation_mode,
     );
 
+    conflicts.exclude_changes(&mut changes);
     // Read-only password resolution. Generated Secrets are named for the
     // parent policy because that is what promotion would create; nothing is
     // written here in any state.
@@ -957,7 +998,11 @@ async fn plan_against_target(
     let candidate_pairs = effect_pairs(&changes);
     let overlapping = intersecting_pairs(&candidate_pairs, overlay_pairs);
 
-    let sql_ctx = crate::reconciler::detect_sql_context(target.pool(), inspect_config).await?;
+    let sql_ctx = crate::reconciler::detect_sql_context(target.pool(), &inspect_config)
+        .await?
+        .with_implicit_membership_grantor(
+            pgroles_inspect::implicit_membership_grantor(target.pool(), &changes).await?,
+        );
     let content_digest = content_digest(candidate);
     // The base pin: the policy content this plan is being computed against.
     // Promotion refuses to adopt a plan pinned to any other base, so an
@@ -975,7 +1020,7 @@ async fn plan_against_target(
         policy,
         &changes,
         &sql_ctx,
-        inspect_config,
+        &inspect_config,
         content.reconciliation_mode,
         target.identity(),
         target.target_identity(),
@@ -2450,8 +2495,10 @@ mod tests {
                         length: None,
                         secret_name: None,
                         secret_key: None,
+                        adopt_existing_secret: None,
                     },
                 }),
+                pending_pin: None,
             },
         )]);
         let changes = vec![pgroles_core::diff::Change::CreateRole {
@@ -2499,6 +2546,8 @@ mod tests {
         for writer in [
             "ensure_generated_secret",
             "materialize_pending_generated_secrets",
+            "pin_generated_secret_uid",
+            "pin_trusted_generated_secrets",
             "execute_changes_in_transaction",
             "execute_plan",
         ] {
@@ -2529,7 +2578,7 @@ mod tests {
             }))
             .expect("content");
             let proposal = candidate("reader-change", content);
-            let inputs = candidate_inputs(&proposal, &[]).expect("inputs");
+            let inputs = candidate_inputs(&proposal, &[], &BTreeSet::new()).expect("inputs");
             let mut current = inputs.desired.clone();
             current.grant_absences.clear();
             current.grants.insert(
@@ -2629,7 +2678,8 @@ mod tests {
                       { "name": "owner" }]
         }))
         .expect("content");
-        let inputs = candidate_inputs(&candidate("reader-change", content), &[]).expect("inputs");
+        let inputs = candidate_inputs(&candidate("reader-change", content), &[], &BTreeSet::new())
+            .expect("inputs");
         let mut current = inputs.desired.clone();
         current.memberships.insert(MembershipEdge {
             role: "owner".into(),
@@ -2704,10 +2754,10 @@ mod tests {
         let overlay = vec![MembershipEdge {
             role: "app_owner".to_string(),
             member: "grafana".to_string(),
-            inherit: true,
+            inherit: false,
             admin: false,
         }];
-        let inputs = candidate_inputs(&candidate, &overlay).expect("inputs");
+        let inputs = candidate_inputs(&candidate, &overlay, &BTreeSet::new()).expect("inputs");
 
         assert!(
             inputs
@@ -2733,6 +2783,56 @@ mod tests {
             inputs.inspect_config.privilege_schemas,
             vec!["reporting".to_string()]
         );
+        assert!(!inputs.desired.memberships.contains(&overlay[0]));
+
+        let unmanaged = BTreeSet::from_iter(overlay.iter().cloned());
+        let inputs = candidate_inputs(&candidate, &overlay, &unmanaged).expect("inputs");
+        assert!(inputs.desired.memberships.contains(&overlay[0]));
+        assert!(
+            !inputs
+                .inspect_config
+                .managed_roles
+                .contains(&"grafana".to_string())
+        );
+
+        // A proposal may start declaring the subject, but cannot recreate
+        // its missing temporary grant when that login has been replaced.
+        let mut declaring = candidate.clone();
+        declaring.spec.content.roles.push(
+            serde_json::from_value(serde_json::json!({"name":"grafana","external":true}))
+                .expect("external role"),
+        );
+        let declared = candidate_inputs(&declaring, &overlay, &unmanaged).expect("inputs");
+        assert_eq!(declared.unmanaged_overlays, unmanaged);
+
+        let mut current = pgroles_core::model::RoleGraph::default();
+        let mut live_edge = overlay[0].clone();
+        live_edge.inherit = true;
+        live_edge.admin = true;
+        current.memberships.insert(live_edge.clone());
+
+        let mut desired = inputs.desired;
+        let conflicts = crate::ephemeral::retain_live_unmanaged_memberships(
+            &mut desired,
+            &current,
+            &inputs.unmanaged_overlays,
+        );
+        let mut conditions = Vec::new();
+        conflicts.report(&mut conditions);
+        assert_eq!(conditions[0].condition_type, "EphemeralMembershipConflict");
+        assert!(desired.memberships.contains(&overlay[0]));
+        assert!(!desired.memberships.contains(&live_edge));
+
+        let mut desired = candidate_inputs(&candidate, &overlay, &unmanaged)
+            .expect("inputs")
+            .desired;
+        current.memberships.clear();
+        crate::ephemeral::retain_live_unmanaged_memberships(
+            &mut desired,
+            &current,
+            &inputs.unmanaged_overlays,
+        );
+        assert!(!desired.memberships.contains(&overlay[0]));
     }
 
     /// The union of two candidates' scopes contains both, which is exactly the
@@ -2749,9 +2849,13 @@ mod tests {
                 }],
             }))
             .expect("candidate content");
-            candidate_inputs(&candidate("orders-change-x7k2p", content), &[])
-                .expect("inputs")
-                .inspect_config
+            candidate_inputs(
+                &candidate("orders-change-x7k2p", content),
+                &[],
+                &BTreeSet::new(),
+            )
+            .expect("inputs")
+            .inspect_config
         };
 
         let first = make("reporting_reader", "reporting");

@@ -80,7 +80,10 @@ operator:
   # `PLAN_RETENTION_APPLIED_CEILING` (default `200`), `PLAN_RETENTION_DECIDED`
   # (default `10`, Failed and Rejected shared) and `PLAN_RETENTION_SUPERSEDED`
   # (default `3`) — and an invalid value refuses operator startup with the
-  # variable named.
+  # variable named; `EPHEMERAL_REQUEST_RETENTION_UNENTITLED` (default `5`) and
+  # `EPHEMERAL_REQUEST_RETENTION_UNENTITLED_CEILING` (default `200`) bound how
+  # many requests denied for a missing `use` entitlement are kept, per requester
+  # and per namespace, validated at startup the same way.
   env:
     - name: RUST_LOG
       value: "info,pgroles_operator=debug"
@@ -124,6 +127,10 @@ operator:
     #   value: "10"
     # - name: PLAN_RETENTION_SUPERSEDED
     #   value: "3"
+    # - name: EPHEMERAL_REQUEST_RETENTION_UNENTITLED
+    #   value: "5"
+    # - name: EPHEMERAL_REQUEST_RETENTION_UNENTITLED_CEILING
+    #   value: "200"
 
   # -- Annotations to add to the operator pod.
   podAnnotations: {}

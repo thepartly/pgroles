@@ -86,3 +86,16 @@ pub const MAX_SCHEMA_PROFILES: u32 = 64;
 
 /// Top-level `retirements` entries.
 pub const MAX_RETIREMENTS: u32 = 512;
+
+/// Roles in the fully expanded policy: `roles` plus one per schema × profile
+/// binding. OpenAPI cannot express this product, so only core validation
+/// enforces it.
+pub const MAX_EXPANDED_ROLES: u32 = 8192;
+
+/// Grants in the fully expanded policy: `grants` plus each binding's profile
+/// grants.
+pub const MAX_EXPANDED_GRANTS: u32 = 65536;
+
+/// Default-privilege blocks in the fully expanded policy:
+/// `default_privileges` plus one per binding whose profile declares any.
+pub const MAX_EXPANDED_DEFAULT_PRIVILEGES: u32 = 4096;

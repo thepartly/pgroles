@@ -11,11 +11,12 @@ use std::time::Duration;
 use futures::FutureExt;
 use k8s_openapi::api::core::v1::{ConfigMap, Pod, Secret};
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
+use kube::core::{ApiResource, DynamicObject};
 use kube::runtime::wait::{await_condition, conditions};
 use kube::{Client, Resource, ResourceExt};
 use pgroles_operator::crd::{
-    PlanPhase, PolicyCondition, PostgresPolicy, PostgresPolicyCandidate, PostgresPolicyPlan,
-    REQUESTED_RECONCILE_ANNOTATION, SqlCompression,
+    EphemeralAccessPolicy, EphemeralAccessRequest, PlanPhase, PolicyCondition, PostgresPolicy,
+    PostgresPolicyCandidate, PostgresPolicyPlan, REQUESTED_RECONCILE_ANNOTATION, SqlCompression,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -31,6 +32,8 @@ const POLICY_LABEL: &str = "pgroles.io/policy";
 pub struct Scenario {
     pub client: Client,
     pub db: PgPool,
+    access_policies: Mutex<Vec<String>>,
+    requests: Mutex<Vec<String>>,
     policies: Mutex<Vec<String>>,
     candidates: Mutex<Vec<String>>,
     secrets: Mutex<Vec<String>>,
@@ -51,6 +54,8 @@ where
     let scenario = Arc::new(Scenario {
         client,
         db,
+        access_policies: Mutex::default(),
+        requests: Mutex::default(),
         policies: Mutex::default(),
         candidates: Mutex::default(),
         secrets: Mutex::default(),
@@ -71,7 +76,18 @@ where
 
 /// The cluster's PostgreSQL, reached through a port-forward to `postgres-0`
 /// that this process owns, so no `kubectl` subprocess is involved.
+///
+/// `PGROLES_E2E_DATABASE_URL` replaces the port-forward with a direct
+/// connection, for running the scenarios against an operator and a PostgreSQL
+/// that are not in the cluster (an API server with no nodes, for example).
 async fn connect_postgres(client: Client) -> PgPool {
+    if let Ok(url) = std::env::var("PGROLES_E2E_DATABASE_URL") {
+        return PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("PostgreSQL at PGROLES_E2E_DATABASE_URL");
+    }
     let pods: Api<Pod> = Api::namespaced(client, NAMESPACE);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -181,6 +197,26 @@ impl Scenario {
             .unwrap();
     }
 
+    pub async fn create_access_policy(
+        &self,
+        policy: EphemeralAccessPolicy,
+    ) -> Api<EphemeralAccessPolicy> {
+        let api = Api::namespaced(self.client.clone(), NAMESPACE);
+        api.create(&PostParams::default(), &policy).await.unwrap();
+        self.access_policies.lock().unwrap().push(policy.name_any());
+        api
+    }
+
+    pub async fn create_request(
+        &self,
+        request: EphemeralAccessRequest,
+    ) -> Api<EphemeralAccessRequest> {
+        let api = Api::namespaced(self.client.clone(), NAMESPACE);
+        api.create(&PostParams::default(), &request).await.unwrap();
+        self.requests.lock().unwrap().push(request.name_any());
+        api
+    }
+
     pub async fn create_policy(&self, name: &str, spec: Value) -> PostgresPolicy {
         let policy = PostgresPolicy::new(
             name,
@@ -207,12 +243,13 @@ impl Scenario {
             spec["target"] =
                 json!({"connectionRef": {"secretName": secret, "key": "DATABASE_URL"}});
         }
-        let candidate = PostgresPolicyCandidate::new(
-            name,
-            serde_json::from_value(spec).expect("a well-formed candidate spec"),
-        );
+        // Preserve omitted fields as a submitted manifest would. A typed
+        // round trip inserts explicit null role options, which break CEL
+        // spec equality on Kubernetes 1.31 during owner-reference updates.
+        let resource = ApiResource::erase::<PostgresPolicyCandidate>(&());
+        let candidate = DynamicObject::new(name, &resource).data(json!({"spec":spec}));
         self.candidates.lock().unwrap().push(name.to_string());
-        self.candidates()
+        Api::<DynamicObject>::namespaced_with(self.client.clone(), NAMESPACE, &resource)
             .create(&PostParams::default(), &candidate)
             .await
             .unwrap();
@@ -490,6 +527,22 @@ impl Scenario {
     }
 
     async fn cleanup(&self) {
+        let requests = self.requests.lock().unwrap().clone();
+        for name in requests {
+            delete_and_wait(
+                &Api::<EphemeralAccessRequest>::namespaced(self.client.clone(), NAMESPACE),
+                &name,
+            )
+            .await;
+        }
+        let access_policies = self.access_policies.lock().unwrap().clone();
+        for name in access_policies {
+            delete_and_wait(
+                &Api::<EphemeralAccessPolicy>::namespaced(self.client.clone(), NAMESPACE),
+                &name,
+            )
+            .await;
+        }
         let candidates = self.candidates.lock().unwrap().clone();
         for name in candidates {
             delete_and_wait(&self.candidates(), &name).await;
@@ -562,7 +615,7 @@ pub fn is_actionable(plan: &PostgresPolicyPlan) -> bool {
         .is_some_and(|s| matches!(s.phase, PlanPhase::Pending | PlanPhase::Approved))
 }
 
-async fn delete_and_wait<K>(api: &Api<K>, name: &str)
+pub async fn delete_and_wait<K>(api: &Api<K>, name: &str)
 where
     K: Resource + Clone + DeserializeOwned + std::fmt::Debug + Send + 'static,
 {

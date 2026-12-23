@@ -397,6 +397,7 @@ fn noteworthy_failure_reason(
     let mapped_reason = match reason {
         "InvalidSpec" => "InvalidSpec",
         "SecretMissing" | "SecretFetchFailed" => "SecretFetchFailed",
+        "UntrustedGeneratedSecret" => "UntrustedGeneratedSecret",
         "DatabaseConnectionFailed" => "DatabaseConnectionFailed",
         "GcpAuthFailed" => "GcpAuthFailed",
         "InsufficientPrivileges" => "InsufficientPrivileges",

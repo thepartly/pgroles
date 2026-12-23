@@ -1982,6 +1982,7 @@ schemas:
 roles:
   - name: a-ro
   - name: b-ro
+  - name: filler
 grants:
   - role: a-ro
     privileges: [SELECT]
@@ -2007,6 +2008,7 @@ grants:
                 ..Default::default()
             },
         );
+        assert!(report.round_trip_ok);
         assert!(report.profiles.is_empty());
     }
 
