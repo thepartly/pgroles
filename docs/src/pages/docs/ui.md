@@ -56,7 +56,7 @@ access side by side. Choose what it shows:
 |---|---|
 | use the tables | Reading, changing and deleting rows, now or after `SET ROLE`. |
 | own or hand out | Owning the schema or its tables, creating tables, and giving access to others through `ADMIN` or a grant option. |
-| use the next table | What a table gets when it is created now, from default privileges. |
+| use the next table | What a table gets when one of the listed roles creates it now, from default privileges. |
 
 Click a square to see the memberships and grants behind it, a login to list all
 its access, or a schema to split it into tables. Tables with the same owner and
@@ -67,8 +67,12 @@ An orange corner points out what the squares alone would hide:
 - Under **use the tables**, the login could give itself more, because it owns the
   table or has `ADMIN` on a role with more access.
 - Under **use the next table**, the login can use a table that is there today but
-  gets nothing on the next one. Default privileges belong to the role that
-  creates the table, so look at which role that is.
+  gets nothing on the next one by a listed creator. Default privileges belong to
+  the role that creates the table, so look at which role that is.
+
+The listed creators are the owner of the schema, owners of its tables and roles
+with default privileges. The page also names the other roles that can create
+tables there. Nobody but the creator has a grant on those tables.
 
 {% callout title="What the map leaves out" %}
 It covers tables, views, materialized views and foreign tables. It doesn't cover
@@ -78,9 +82,11 @@ drawn. Row security can hide rows from someone who may read a table, and the
 page says where it is on.
 {% /callout %}
 
-You can also open the review file from `pgroles diff`. It stays on your machine.
-Review files don't name tables, owners or schema usage, so a grant on one table
-looks the same as a grant on all of them.
+You can also open the review file from `pgroles diff`, or the JSON from
+`pgroles graph`. It stays on your machine. A review shows the access there would
+be **after** its plan has run, not what the database allows now, and the page
+labels it that way. These files don't say who may use a schema or `SET ROLE`, who
+is a superuser, who owns what, or which tables a grant covers.
 
 ## What happens when you decide
 

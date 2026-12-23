@@ -188,6 +188,7 @@ footer{max-width:1360px;margin:auto;padding:0 clamp(14px,2.5vw,32px) 28px;color:
       <div class="field"><label for="order">Order</label><select id="order"><option value="alike">Similar access together</option><option value="name">By name</option></select></div>
       <div class="actions"><button type="button" id="open-file">Open a review file…</button><input type="file" id="file" accept=".json" hidden></div>
     </div>
+    <div class="note warn" id="map-recorded" role="note" hidden></div>
     <div id="map-missing" hidden></div>
     <div id="map-body" hidden>
       <div class="wide">
@@ -749,9 +750,12 @@ const drawDeclared = policy => {
   const names = [...new Set([...schemas.map(({ name }) => name), ...grants.map(({ object }) => object.type === 'schema' ? object.name : object.schema), ...defaults.map(({ schema }) => schema)].filter(Boolean))].sort();
   const members = [...new Set(memberships.flatMap(({ members }) => members.map(({ name }) => name)))].filter(name => !known.has(name)).map(name => ({ name, isMember: true }));
   const people = [...roles, ...members].sort((a, b) => !!b.login - !!a.login || a.name.localeCompare(b.name));
-  const absent = [...grants.filter(rule => !isGiven(rule)).map(({ role, privileges, object }) => `${role} never has ${lower(privileges)} on ${onWhat(object)}${object.schema ? ` in ${object.schema}` : ''}`),
-    ...defaults.flatMap(({ owner, schema, grant }) => grant.filter(rule => !isGiven(rule)).map(({ role, privileges, on_type }) => `${role} never gets ${lower(privileges)} on a ${KINDS[on_type] ?? on_type} that ${owner} creates${schema ? ` in ${schema}` : ''}`)),
-    ...retirements.map(({ role, reassign_owned_to }) => `${role} is removed${reassign_owned_to ? `, and what it owns goes to ${reassign_owned_to}` : ''}`)];
+  const isAdditive = policy.reconciliation === 'additive';
+  const absent = [...grants.filter(rule => !isGiven(rule)).map(({ role, privileges, object }) => `${isAdditive ? 'Not revoked, as the policy is additive: ' : 'Revokes '}${lower(privileges)} on ${onWhat(object)}${object.schema ? ` in ${object.schema}` : ''} from ${role}`),
+    ...defaults.flatMap(({ owner, schema, grant }) => grant.filter(rule => !isGiven(rule)).map(({ role, privileges, on_type }) => `${isAdditive ? 'Not revoked, as the policy is additive: ' : 'Revokes '}the default that gives ${role} ${lower(privileges)} on a ${KINDS[on_type] ?? on_type} that ${owner ?? 'the default owner'} creates${schema ? ` in ${schema}` : ''}`)),
+    ...retirements.map(({ role, terminate_sessions, reassign_owned_to, drop_owned }) => policy.reconciliation === 'authoritative'
+      ? `Drops the role ${role}` + [terminate_sessions && 'ends its sessions', reassign_owned_to && `gives what it owns to ${reassign_owned_to}`, drop_owned && 'drops what it still owns and takes away its grants'].filter(Boolean).map((step, i) => (i ? ', then ' : '. First ') + step).join('')
+      : `Keeps the role ${role}, although the policy retires it, as reconciliation is ${policy.reconciliation}`)];
   const everywhere = [...grants.filter(rule => isGiven(rule) && rule.object.type === 'database').map(({ role, privileges, object }) => `${role} can ${lower(privileges)} on database ${object.name}`),
     ...defaults.filter(({ schema }) => !schema).flatMap(({ owner, grant }) => grant.filter(isGiven).map(({ role, privileges, on_type }) => `${role} gets ${lower(privileges)} on every ${KINDS[on_type] ?? on_type} that ${owner} creates, in any schema`))];
   const lines = (title, key, texts) => texts.length > 0 && h('section', {}, h('h3', {}, title), some(key, texts, text => h('p', {}, text)));
@@ -759,10 +763,11 @@ const drawDeclared = policy => {
     some('schemas', names, name => drawDeclaredSchema(found, name), 8),
     lines('In the whole database', 'everywhere', everywhere),
     people.length > 0 && h('section', {}, h('h3', {}, plural(people.length, 'role')), some('roles', people, drawDeclaredRole(found), 20)),
-    lines('Removed or kept away', 'absent', absent));
+    lines('Revoked and retired', 'absent', absent),
+    absent.length > 0 && h('p.small.soft', {}, policy.mode === 'observe' && 'The policy only observes, so none of this runs. ', 'Only what a role was granted directly is revoked. It can still have the same access as an owner, or through PUBLIC or another role.'));
 };
-const EVERY = policy => { const { interval } = declarations.get(versionOf(policy)) ?? {}; return interval ? ` every ${interval}` : ''; };
-const KEEPS = { authoritative: 'It takes away access that it manages and doesn’t declare.', additive: 'It only ever adds access.', adopt: 'It manages the roles it declares, and never drops others.' };
+const howOften = policy => { const { interval } = declarations.get(versionOf(policy)) ?? {}; return interval ? ` every ${interval}` : ''; };
+const KEEPS = { authoritative: 'It takes away access that it manages and doesn’t declare.', additive: 'It only ever adds access.', adopt: 'It takes away access that it manages and doesn’t declare, but never drops a role.' };
 const drawPolicy = () => {
   const { items } = all.policies;
   const policy = items.find(({ name }) => name === chosenPolicy) ?? items[0];
@@ -776,8 +781,8 @@ const drawPolicy = () => {
   const open = plans.filter(({ state }) => state !== 'past'), lent = all.accessPolicies.items.filter(({ database }) => database === policy.name);
   $('policy').replaceChildren(h('div.detail', {},
     h('div.row', {}, h('h2', {}, policy.name), h('span.state.' + policy.tone, {}, policy.state)),
-    h('p.say', {}, policy.mode === 'observe' ? `The operator compares the database with this policy${EVERY(policy)}, and never changes it.`
-      : `The operator compares the database with this policy${EVERY(policy)}. ${policy.approval === 'manual' ? 'Changes wait until someone approves the plan.' : 'It makes the changes by itself.'} ${KEEPS[policy.reconciliation] ?? ''}`),
+    h('p.say', {}, policy.mode === 'observe' ? `The operator compares the database with this policy${howOften(policy)}, and never changes it.`
+      : `The operator compares the database with this policy${howOften(policy)}. ${policy.approval === 'manual' ? 'Changes wait until someone approves the plan.' : 'It makes the changes by itself.'} ${KEEPS[policy.reconciliation] ?? ''}`),
     policy.message && h('p.note.warn', {}, policy.message),
     policy.notices.map(({ type, message }) => h('div.note.warn', {}, h('b', {}, type), message && h('p', {}, message))),
     policy.warnings.map(text => h('p.note', {}, text)),

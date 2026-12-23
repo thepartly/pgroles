@@ -268,6 +268,7 @@ fn small() -> AccessMap {
         memberships,
         schemas: vec![billing, orders, reference],
         vague: false,
+        recorded: None,
     }
 }
 
@@ -416,5 +417,6 @@ fn large() -> AccessMap {
         memberships,
         schemas,
         vague: false,
+        recorded: None,
     }
 }

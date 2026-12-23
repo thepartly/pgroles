@@ -120,6 +120,7 @@ pub async fn read_access_map_on(conn: &mut PgConnection) -> Result<AccessMap, sq
         memberships,
         schemas,
         vague: false,
+        recorded: None,
     })
 }
 
