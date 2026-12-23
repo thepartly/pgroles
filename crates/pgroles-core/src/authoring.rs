@@ -233,6 +233,9 @@ fn diagnostic_from_manifest_error(yaml: &str, error: ManifestError) -> PolicyDia
         ManifestError::DatabaseGrantMissingName => {
             ("database_grant_missing_name", Some("grants"), None)
         }
+        ManifestError::IncompleteGrantTarget { .. } => {
+            ("incomplete_grant_target", Some("grants"), None)
+        }
         ManifestError::PredefinedRoleNotExternal { .. } => {
             ("predefined_role_not_external", Some("roles"), None)
         }

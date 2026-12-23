@@ -7168,3 +7168,27 @@ fn azure_auth_cli_flag_and_environment_select_provider() {
             .stderr(predicate::str::contains("without a password"));
     }
 }
+
+#[test]
+fn scope_enforcement_decides_whether_a_violation_warns_or_fails() {
+    let fragment = "policy: { name: team }\nscope: { roles: [app] }\nroles: [{ name: app }]\n\
+                    memberships: [{ role: pg_read_all_data, members: [{ name: app }] }]\n";
+    for (enforcement, succeeds) in [("warn", true), ("strict", false)] {
+        let (_dir, bundle_path) = write_temp_bundle(
+            &format!("scope_enforcement: {enforcement}\nsources:\n  - file: team.yaml\n"),
+            &[("team.yaml", fragment)],
+        );
+        let assert = pgroles_cmd()
+            .env_remove("RUST_LOG")
+            .args(["validate", "--bundle", bundle_path.to_str().unwrap()])
+            .assert()
+            .stderr(predicate::str::contains(
+                "\"team\" declares members of role \"pg_read_all_data\"",
+            ));
+        if succeeds {
+            assert.success();
+        } else {
+            assert.failure();
+        }
+    }
+}

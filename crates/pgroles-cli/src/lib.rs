@@ -74,6 +74,12 @@ pub fn validate_bundle_file(path: &Path) -> Result<ValidatedBundle> {
     let composed =
         composition::compose_bundle(&bundle, &documents).map_err(|err| anyhow::anyhow!("{err}"))?;
 
+    for violation in &composed.scope_violations {
+        tracing::warn!(
+            "{violation}. Set `scope_enforcement: strict` in the bundle root to reject this."
+        );
+    }
+
     Ok(ValidatedBundle {
         bundle,
         documents,
