@@ -215,6 +215,7 @@ fn kind_named(name: &str) -> GroupKind {
         "functions" => GroupKind::Functions,
         "procedures" => GroupKind::Procedures,
         "trigger functions" => GroupKind::TriggerFunctions,
+        "event trigger functions" => GroupKind::EventTriggerFunctions,
         "foreign servers" => GroupKind::ForeignServers,
         "foreign-data wrappers" => GroupKind::ForeignDataWrappers,
         _ => GroupKind::Tables,
@@ -369,8 +370,8 @@ async fn read_tables(conn: &mut PgConnection) -> Result<Groups, sqlx::Error> {
 async fn read_functions(conn: &mut PgConnection, found: &mut Groups) -> Result<(), sqlx::Error> {
     let rows: Vec<GroupRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT p.pronamespace::int8 AS schema, \
-                CASE WHEN p.prorettype IN ('trigger'::regtype, 'event_trigger'::regtype) \
-                          THEN 'trigger functions' \
+                CASE WHEN p.prorettype = 'trigger'::regtype THEN 'trigger functions' \
+                     WHEN p.prorettype = 'event_trigger'::regtype THEN 'event trigger functions' \
                      WHEN p.prokind = 'p' THEN 'procedures' ELSE 'functions' END AS kind, \
                 pg_get_userbyid(p.proowner)::text AS owner, false AS row_security, \
                 p.prosecdef AS as_owner, min(p.oid::int8) AS sample, \

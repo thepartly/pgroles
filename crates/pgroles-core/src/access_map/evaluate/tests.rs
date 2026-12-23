@@ -164,6 +164,7 @@ fn functions_need_usage_on_the_schema_and_are_shown_apart_from_tables() {
         add_public(groups, GroupKind::Functions, "EXECUTE", false);
         add_public(groups, GroupKind::Functions, "EXECUTE", true);
         add_public(groups, GroupKind::TriggerFunctions, "EXECUTE", true);
+        add_public(groups, GroupKind::EventTriggerFunctions, "EXECUTE", true);
         Access::new(map)
     };
     let outside = functions(Vec::new());
@@ -178,7 +179,7 @@ fn functions_need_usage_on_the_schema_and_are_shown_apart_from_tables() {
         .map(|cell| cell.now)
         .collect();
     let as_owner = bits::EXECUTE | bits::AS_OWNER;
-    assert_eq!(masks, [0, bits::EXECUTE, as_owner, bits::IN_TRIGGERS]);
+    assert_eq!(masks, [0, bits::EXECUTE, as_owner, bits::IN_TRIGGERS, 0]);
     let of = |lens| {
         let why = inside.explain(0, 0, None, lens).expect("a report");
         why.reasons

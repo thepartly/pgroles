@@ -114,9 +114,11 @@ pub enum GroupKind {
     /// Aggregates and window functions too.
     Functions,
     Procedures,
-    /// PostgreSQL calls these for a trigger, or for an event trigger. Nobody
-    /// else can.
+    /// PostgreSQL calls these for a trigger. Nobody else can.
     TriggerFunctions,
+    /// The same for an event trigger. Only superusers can create those, so
+    /// `EXECUTE` is of no use to anyone.
+    EventTriggerFunctions,
     ForeignServers,
     ForeignDataWrappers,
     /// The tables that someone creates next.

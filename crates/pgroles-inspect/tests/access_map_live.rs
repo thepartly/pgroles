@@ -416,10 +416,12 @@ async fn ask_postgres(
     let tables = "SELECT c.oid, n.oid AS schema, n.nspname || '.' || c.relname AS name, c.relowner \
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
          WHERE n.nspname ~ '^(map_|public$)' AND c.relkind = 'r'";
-    // What is not a table: functions, foreign servers and wrappers.
+    // What is not a table: functions, foreign servers and wrappers. `EXECUTE` on
+    // a function for event triggers allows nothing.
     let others = "SELECT 'f' AS kind, p.oid, n.oid AS schema, p.proowner AS owner, \
              n.nspname || '.' || p.proname || '()' AS name, \
-             CASE WHEN p.prosecdef AND p.prorettype <> 'trigger'::regtype \
+             CASE WHEN p.prorettype = 'event_trigger'::regtype THEN '{}'::text[] \
+                  WHEN p.prosecdef AND p.prorettype <> 'trigger'::regtype \
                   THEN ARRAY['EXECUTE', 'AS_OWNER'] ELSE ARRAY['EXECUTE'] END AS privileges \
          FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
          WHERE n.nspname ~ '^(map_|public$)' AND p.proname ~ '^map_' \
@@ -488,7 +490,8 @@ async fn ask_postgres(
         format!(
             "SELECT a.rolname || ' passes ' || o.privileges[1] || ' ' || o.name \
              FROM ({logins}) a, ({others}) o \
-             WHERE {reaches} AND NOT pg_has_role(a.oid, o.owner, 'USAGE') AND {passes}"
+             WHERE o.privileges <> '{{}}' AND {reaches} \
+             AND NOT pg_has_role(a.oid, o.owner, 'USAGE') AND {passes}"
         ),
         "SELECT 'anyone creates in ' || n.nspname || ': ' || a.rolname \
              FROM pg_roles a, pg_namespace n \
@@ -698,6 +701,7 @@ async fn handing_out_part_of_the_access_counts() {
                          JOIN pg_namespace n ON n.oid = p.pronamespace \
                          JOIN pg_roles r ON r.rolname = '{recipient}' AND NOT r.rolsuper \
                          WHERE n.nspname ~ '^map_' AND has_schema_privilege(r.oid, n.oid, 'USAGE') \
+                         AND p.prorettype <> 'event_trigger'::regtype \
                          AND has_function_privilege(r.oid, p.oid, 'EXECUTE') \
                          UNION SELECT 'outside.' || s.srvname FROM pg_foreign_server s \
                          JOIN pg_roles r ON r.rolname = '{recipient}' AND NOT r.rolsuper \
@@ -770,4 +774,26 @@ async fn anyone_who_may_connect_can_read_the_map() {
     run(&mut conn, "ROLLBACK").await;
     found.roles.retain(|role| role.name != "map_nobody");
     assert_eq!(found, expected);
+}
+
+#[tokio::test]
+#[ignore = "needs a PostgreSQL superuser in DATABASE_URL"]
+async fn only_superusers_can_use_functions_for_event_triggers() {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let mut conn = PgConnection::connect(&url).await.expect("connect");
+    run(&mut conn, "BEGIN").await;
+    for sql in [
+        "CREATE ROLE map_event_owner LOGIN",
+        "CREATE SCHEMA map_event AUTHORIZATION map_event_owner",
+        "SET LOCAL ROLE map_event_owner",
+        "CREATE FUNCTION map_event.f() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'",
+        "RESET ROLE",
+    ] {
+        run(&mut conn, sql).await;
+    }
+    let create = "CREATE EVENT TRIGGER map_event ON ddl_command_end EXECUTE FUNCTION map_event.f()";
+    assert!(works(&mut conn, create).await);
+    let as_owner = format!("SET LOCAL ROLE map_event_owner; {create}");
+    assert!(!works(&mut conn, &as_owner).await);
+    run(&mut conn, "ROLLBACK").await;
 }

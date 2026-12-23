@@ -61,8 +61,8 @@ a column of their own. Choose what it shows:
 | call functions, use foreign servers | `EXECUTE` on functions, procedures and trigger functions, and `USAGE` on foreign servers and foreign-data wrappers. |
 
 Click a square to see the memberships and grants behind it, a login to list all
-its access, or a schema to split it into what it holds. Tables or functions with the same
-owner and grants share a column. Arrow keys, Enter and Escape work too.
+its access, or a schema to split it into what it holds. Tables or functions with
+the same owner and grants share a column. Arrow keys, Enter and Escape work too.
 
 An orange corner points out what the squares alone would hide:
 
@@ -83,20 +83,22 @@ creator, and of roles like `pg_read_all_data`, may still have access.
 PostgreSQL lets everyone call a new function, so most squares under **call
 functions, use foreign servers** are pale. Look for the dark ones: there the login
 can call a `SECURITY DEFINER` function, which runs with the rights of its owner.
-The page also lists the ones that `PUBLIC` may call.
+The page also lists the ones that `PUBLIC` may call, and says when the owner is a
+superuser.
 
 `EXECUTE` on a trigger function only allows adding triggers that run it, together
 with `TRIGGER` on a table. A trigger that is there runs for whoever changes the
-table, with or without `EXECUTE`. See
+table, with or without `EXECUTE`. Only superusers can create event triggers, so
+the functions for those are only under **own or hand out**. See
 [Grants](/docs/grants).
 
 {% callout title="What the map leaves out" %}
 It covers tables, views, materialized views, foreign tables, functions, foreign
 servers and foreign-data wrappers. It doesn't cover sequences, other databases,
 user mappings, default privileges on functions, which triggers a table has, or
-what a function or view does with its owner's rights. Logins that may not connect to the database are named but not
-drawn. Row security can hide rows from someone who may read a table, and the
-page says where it is on.
+what a function or view does with its owner's rights. Logins that may not connect
+to the database are named but not drawn. Row security can hide rows from someone
+who may read a table, and the page says where it is on.
 {% /callout %}
 
 You can also open the review file from `pgroles diff`, or the JSON from

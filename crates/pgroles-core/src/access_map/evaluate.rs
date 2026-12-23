@@ -95,6 +95,7 @@ impl GroupKind {
             | Self::TriggerFunctions
             | Self::ForeignServers
             | Self::ForeignDataWrappers => matches!(lens, Lens::Functions | Lens::Control),
+            Self::EventTriggerFunctions => lens == Lens::Control,
             Self::NewTables => lens == Lens::Future,
         }
     }
@@ -107,6 +108,7 @@ impl GroupKind {
     fn uses(self, as_owner: bool) -> u16 {
         match self {
             Self::TriggerFunctions => bits::IN_TRIGGERS,
+            Self::EventTriggerFunctions => 0,
             Self::Functions | Self::Procedures if as_owner => bits::EXECUTE | bits::AS_OWNER,
             Self::Functions | Self::Procedures => bits::EXECUTE,
             Self::ForeignServers | Self::ForeignDataWrappers => bits::USAGE,
