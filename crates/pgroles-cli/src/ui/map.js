@@ -13,7 +13,7 @@ const MORE_USES = [['truncate', 16], ['reference', 32], ['add triggers', 64], ['
 const MARKS = [...USES, ['+', 'do more', 240]];
 /** What the map can be about: its title, letters and colours, and what each colour means. */
 const SHOWS = {
-  access: { title: 'use the tables', letters: MARKS, ink: 'l', levels: ['read, or only reference, add triggers or maintain', 'insert or update', 'delete or truncate, on at least one table'], corner: 'could give itself more, as the owner or through ADMIN' },
+  access: { title: 'use the tables', letters: MARKS, ink: 'l', levels: ['read, or only reference, add triggers or maintain', 'insert or update', 'delete or truncate, on at least one table'], corner: 'could give itself more, as an owner or through ADMIN or a grant option' },
   control: { title: 'own or hand out', letters: [['O', 'own', OWNS], ['H', 'hand out access', HANDS_OUT], ['C', 'create tables', CREATES]], ink: 'c', levels: ['create tables', 'hand out access, through ADMIN or a grant option', 'own the schema or a table in it'] },
   future: { title: 'use the next table', letters: MARKS, ink: 'l', levels: ['read, or only reference, add triggers or maintain', 'insert or update', 'delete or truncate'], corner: 'has access today, but gets none on the next table by a listed creator' },
 };
@@ -452,17 +452,19 @@ const plural = (n, one, many = one + 's') => `${n.toLocaleString()} ${n === 1 ? 
 const pick = picked => { view.picked = picked; drawWhy(); paint(); };
 const reason = (what, why) => h('div', {}, h('p', {}, what), h('p.small.soft', {}, capital(why)));
 const NEEDS = { usage: 'Whoever gets it also needs USAGE on the schema', privileges: 'It only gives USAGE on the schema, so it helps whoever has privileges on the tables' };
-const handOver = ({ role, others, path, createrole, via, set, needs }) => {
+const handOver = ({ role, others, path, createrole, via, set, needs, creates }) => {
   const who = createrole ? `${path.at(-1)} has CREATEROLE` : path.length === 1 && !via ? 'it has ADMIN on it' : `${path.at(-1)} has ADMIN on it`;
-  return [`Can give ${role} to ${others ? 'others' : 'itself or others'}`, [who, via && `after giving itself ${via}`, set && `after SET ROLE ${set}`].filter(Boolean).join(', ') + (NEEDS[needs] ? `. ${NEEDS[needs]}` : '')];
+  return [`Can give ${role} to ${others ? 'others' : 'itself or others'}`, [who, via && `after giving itself ${via}`, set && `after SET ROLE ${set}`].filter(Boolean).join(', ') + (creates ? '. It lets them create tables here' : '') + (NEEDS[needs] ? `. ${NEEDS[needs]}` : '')];
 };
 /** What the login controls in a place. */
-const drawControl = (s, g, { owns, ownsSchema, creates, grants, hands }) => {
+const drawControl = (s, g, { owns, ownsSchema, creates, grantsUsage, grantsCreate, grants, hands }) => {
   const names = some => g == null && some.length === model.placesOf(s, 'access').length ? 'every table' : and(some.map(g => tableName(s, g)));
   const shown = [
     ownsSchema && reason('Owns the schema. It can drop what is in it, and decide who may use it.', through(ownsSchema)),
     ...owns.map(owned => reason(`Owns ${names(owned.places)}. It can change or drop that, and give anyone access.`, through(owned))),
     creates && reason('Can create tables here.', through(creates)),
+    grantsUsage && reason('Can let others use the schema. That helps whoever has privileges on the tables.', `with a grant option, ${through(grantsUsage)}`),
+    grantsCreate && reason('Can let others create tables here.', `with a grant option, ${through(grantsCreate)}`),
     ...grants.map(grant => reason(`Can let others ${and(verbs(grant.mask))} ${grant.columns ? 'some columns of ' : ''}${names(grant.places)}.`, `with a grant option, ${through(grant)}`)),
     ...hands.slice(0, 5).map(hand => reason(...handOver(hand))),
     hands.length > 5 && h('p.small.soft', {}, `It can also hand out ${plural(hands.length - 5, 'other role')} with access here.`),
@@ -472,7 +474,7 @@ const drawControl = (s, g, { owns, ownsSchema, creates, grants, hands }) => {
 /** Those who can create a table here, but have no column for it. */
 const drawOthers = s => {
   const { count, names } = model.schemas[s].otherCreators;
-  return !model.vague && h('p.small.soft', {}, count > 0 && `${few([...names, ...Array(count - names.length).fill('')])} can create tables here too. No default privileges apply to ${count === 1 ? 'it' : 'them'}, so those tables start out with access for their creator alone. `,
+  return !model.vague && h('p.small.soft', {}, count > 0 && `${few([...names, ...Array(count - names.length).fill('')])} can create tables here too. No default privileges apply to ${count === 1 ? 'it' : 'them'}, so nobody else is granted anything on those tables. Members of the creator, and of roles like pg_read_all_data, may still have access. `,
     'Superusers can create tables anywhere.');
 };
 /** What the login gets when a table is created here next. */
@@ -500,7 +502,7 @@ const drawWhy = async () => {
     const { reasons = [], control, blocked, superuser } = answer ?? {}, wanted = model.placesOf(s, lens);
     const controls = control && drawControl(s, places[g]?.future ? null : g, control);
     const paths = lens !== 'control' ? reasons.map(({ path }) => path) : !control ? []
-      : [...control.owns, control.ownsSchema, control.creates, ...control.grants, ...control.hands.filter(({ via, createrole }) => !via && !createrole).map(({ role, path }) => ({ path: [...path, role] }))].filter(Boolean).map(({ path }) => path);
+      : [...control.owns, control.ownsSchema, control.creates, control.grantsUsage, control.grantsCreate, ...control.grants, ...control.hands.filter(({ via, createrole }) => !via && !createrole).map(({ role, path }) => ({ path: [...path, role] }))].filter(Boolean).map(({ path }) => path);
     const hidden = reasons.length > 0 && [...new Set(reasons.flatMap(({ places }) => places))].filter(g => places[g].rowSecurity);
     const uses = lens !== 'control' && [
       h('div.routes', {}, reasons.map(({ mask, places: some, ...why }) => reason(
@@ -521,7 +523,7 @@ const drawWhy = async () => {
     places.sort((a, b) => model.level(l, b, null, lens).most - model.level(l, a, null, lens).most || a - b);
     const { hands = [], ownsDatabase, reasons = {} } = answer ?? {}, direct = hands.filter(({ via }) => !via);
     const say = { access: () => `Reaches ${plural(places.length, 'schema')} of ${model.schemas.length}, and can change rows in ${places.filter(s => model.level(l, s).most > 1).length}.`,
-      control: () => places.length ? `Has some control over ${plural(places.length, 'schema')} of ${model.schemas.length}.` : 'Owns nothing here, and can’t hand out access.',
+      control: () => places.length ? `Has some control over ${plural(places.length, 'schema')} of ${model.schemas.length}.` : hands.length ? 'Owns no schema or table here. The roles it can hand out give no access to the tables here now.' : 'Owns no schema or table here, and can’t give others access to one.',
       future: () => places.length ? `Can use new tables by listed creators in ${plural(places.length, 'schema')} of ${model.schemas.length}.` : 'Gets no access to new tables by the listed creators.' }[lens];
     const why = s => lens === 'control' ? inWords(l, { s, g: null }) : [...new Set((reasons[s] ?? []).map(because))].join('; ');
     parts.push(h('h2', {}, login), recorded() && h('p.soft', {}, capital(recorded().tag)), model.logins[l].superuser ? h('p.note.warn', {}, SUPER) : [h('p', {}, say()), drawWeb(login, []),
@@ -537,7 +539,7 @@ const drawWhy = async () => {
         : !model.vague && h('p.small.soft', {}, 'Tables with the same owner and grants share a column.'),
       owner != null && h('dl.facts', {}, h('dt', {}, 'Owner'), h('dd', {}, owner), h('dt', {}, 'Can create'), h('dd', {}, few(create.map(role => role ?? 'PUBLIC')) || 'nobody'),
         model.placesOf(s, lens).map(g => [h('dt', {}, places[g].future ? 'New tables' : places[g].count === 1 ? places[g].type.slice(0, -1) : `${places[g].count} ${places[g].type}`),
-          h('dd', {}, places[g].future ? [places[g].owner, h('span.soft', {}, places[g].grants.some(({ role }) => role !== places[g].owner) ? ' gives ' + few(places[g].grants.filter(({ role }) => role !== places[g].owner).map(({ role, privileges }) => `${role ?? 'PUBLIC'} ${and(privileges.map(name => name.toLowerCase()))}`)) : ' gives nobody else access')] : [tableName(s, g), h('span.soft', {}, `, owned by ${places[g].owner}`)])])));
+          h('dd', {}, places[g].future ? [places[g].owner, h('span.soft', {}, places[g].grants.some(({ role }) => role !== places[g].owner) ? ' gives ' + few(places[g].grants.filter(({ role }) => role !== places[g].owner).map(({ role, privileges }) => `${role ?? 'PUBLIC'} ${and(privileges.map(name => name.toLowerCase()))}`)) : ' grants nobody else anything')] : [tableName(s, g), h('span.soft', {}, `, owned by ${places[g].owner}`)])])));
   } else {
     const at = { access: 2, control: 3, future: 1 }[lens], what = { access: 'can change rows in', control: 'owns something in', future: 'can use new tables by a listed creator in' }[lens];
     const wide = [...model.logins.keys()].map(l => ({ l, n: model.all(l) ? model.schemas.length : Object.keys(model.logins[l].reach).filter(s => model.level(l, s, null, lens).most >= at).length })).filter(({ n }) => n).sort((a, b) => b.n - a.n).slice(0, 8);

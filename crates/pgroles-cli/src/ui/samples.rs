@@ -119,6 +119,8 @@ fn schema(name: &str, owner: &str, usage: &[&str], create: &[&str]) -> MapSchema
         owner: Some(owner.to_string()),
         usage: holders(usage),
         create: holders(create),
+        grantable_usage: Default::default(),
+        grantable_create: Default::default(),
         groups: Vec::new(),
         future: Vec::new(),
     }

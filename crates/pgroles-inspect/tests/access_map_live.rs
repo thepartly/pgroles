@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use pgroles_core::access_map::{Access, AccessMap, Lens, bits};
+use pgroles_core::access_map::{Access, AccessMap, Lens, Route, bits};
 use pgroles_inspect::access_map::{read_access_map, read_access_map_on};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -62,6 +62,20 @@ fn ask_pgroles(map: &AccessMap) -> BTreeSet<String> {
             }
             if reach.is_some_and(|reach| reach.schema.control & bits::OWNS != 0) {
                 facts.insert(format!("{name} owns {}", schema.name));
+            }
+            let whole = access.explain(l, s, None, Lens::Control);
+            let whole = whole.expect("a schema").control;
+            let is_itself = |route: &Option<Route>| {
+                let route = route.as_ref();
+                route.is_some_and(|route| route.set.is_none())
+            };
+            for (what, route) in [
+                ("USAGE", &whole.grants_usage),
+                ("CREATE", &whole.grants_create),
+            ] {
+                if is_itself(route) || is_itself(&whole.owns_schema) {
+                    facts.insert(format!("{name} opens {} for {what}", schema.name));
+                }
             }
             for (g, place) in schema.places.iter().enumerate() {
                 // Some servers ship with views in the schema public.
@@ -231,7 +245,16 @@ async fn make_up(conn: &mut PgConnection, dice: &mut StdRng, has_options: bool) 
         for _ in 0..5 {
             let to = grantee(dice);
             let what = ["USAGE", "USAGE", "CREATE, USAGE", "CREATE"][dice.random_range(0..4)];
-            run(conn, &format!("GRANT {what} ON SCHEMA {schema} TO {to}")).await;
+            let option = if to != "PUBLIC" && dice.random_bool(0.3) {
+                "WITH GRANT OPTION"
+            } else {
+                ""
+            };
+            run(
+                conn,
+                &format!("GRANT {what} ON SCHEMA {schema} TO {to} {option}"),
+            )
+            .await;
         }
         for table in 0..4 {
             let table = format!("{schema}.t{table}");
@@ -374,6 +397,25 @@ async fn ask_postgres(
         }
     }
     for login in facts(conn, &format!("SELECT rolname::text FROM ({logins}) l")).await {
+        for schema in ["map_a", "map_b", "map_c", "public"] {
+            for what in ["USAGE", "CREATE"] {
+                // Without a grant option this may only warn, so look at the result.
+                run(conn, "SAVEPOINT opening").await;
+                let grant =
+                    format!("SET LOCAL ROLE {login}; GRANT {what} ON SCHEMA {schema} TO newcomer");
+                let granted = format!(
+                    "SELECT x.privilege_type FROM pg_namespace n, aclexplode(n.nspacl) x \
+                     WHERE n.nspname = '{schema}' AND x.grantee = 'newcomer'::regrole"
+                );
+                if works(conn, &grant).await {
+                    run(conn, &format!("{grant}; RESET ROLE")).await;
+                    if !facts(conn, &granted).await.is_empty() {
+                        found.insert(format!("{login} opens {schema} for {what}"));
+                    }
+                }
+                run(conn, "ROLLBACK TO opening").await;
+            }
+        }
         run(conn, "SAVEPOINT before").await;
         take_all_it_can(conn, &login, has_options).await;
         let actors = format!(
@@ -389,7 +431,8 @@ async fn ask_postgres(
                      unnest(ARRAY['{privileges}']) p \
                      WHERE NOT a.rolsuper AND t.name NOT LIKE '%.new by %' \
                      AND (has_schema_privilege(a.oid, n.oid, 'USAGE') \
-                          OR pg_has_role(a.oid, n.nspowner, 'USAGE')) \
+                          OR EXISTS (SELECT FROM ({actors}) x WHERE NOT x.rolsuper \
+                              AND has_schema_privilege(x.oid, n.oid, 'USAGE WITH GRANT OPTION'))) \
                      AND (has_table_privilege(a.oid, t.oid, p) OR ({columns}) \
                           OR pg_has_role(a.oid, t.relowner, 'USAGE')) \
                      UNION SELECT '{login} could be a superuser' FROM ({actors}) a WHERE a.rolsuper"
@@ -474,7 +517,7 @@ async fn the_access_map_agrees_with_postgresql() {
     }
     // Guards against comparing nothing with nothing.
     let kinds = [
-        "columns", "could", "creates", "hands", "now", "owns", "passes", "set", "switches",
+        "columns", "could", "creates", "hands", "now", "opens", "owns", "passes", "set", "switches",
     ];
     assert_eq!(said, kinds.map(String::from).into());
     assert!(told > 1000, "only {told} facts");
@@ -514,7 +557,11 @@ async fn handing_out_part_of_the_access_counts() {
                          WHERE c.relkind = 'r' AND n.nspname ~ '^map_' \
                          AND has_schema_privilege(r.oid, n.oid, 'USAGE') \
                          AND (has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
-                              OR has_any_column_privilege(r.oid, c.oid, 'SELECT, UPDATE'))"
+                              OR has_any_column_privilege(r.oid, c.oid, 'SELECT, UPDATE')) \
+                         UNION ALL SELECT n.nspname || '.' \
+                         FROM pg_namespace n JOIN pg_roles r ON r.rolname = '{recipient}' \
+                         WHERE NOT r.rolsuper AND n.nspname ~ '^map_' \
+                         AND has_schema_privilege(r.oid, n.oid, 'CREATE')"
                     );
                     let before: BTreeSet<_> = facts(&mut conn, &reach).await.into_iter().collect();
                     run(&mut conn, "SAVEPOINT given").await;
@@ -541,12 +588,10 @@ async fn handing_out_part_of_the_access_counts() {
                             !place.future && place.names.iter().any(|other| other == name)
                         });
                         let why = access.explain(l, s, place, Lens::Control).expect("a place");
-                        if !why
-                            .control
-                            .hands
-                            .iter()
-                            .any(|found| found.role == hands.role)
-                        {
+                        // Without a table, it is about creating them.
+                        if !why.control.hands.iter().any(|found| {
+                            found.role == hands.role && (!name.is_empty() || found.creates)
+                        }) {
                             left_out.push(format!(
                                 "seed {seed}: {} gives {recipient} {table} with {}",
                                 login.name, hands.role
