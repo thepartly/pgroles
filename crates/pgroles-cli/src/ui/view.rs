@@ -548,7 +548,9 @@ pub fn awaits_decision(request: &Value) -> bool {
 /// What the request was resolved to, which is what an approval attests to.
 ///
 /// `policies` are found by UID: another policy may have taken the name since.
-fn bundle(request: &Value, policies: &[Value]) -> Option<Value> {
+/// Not everyone who asks or approves may list them. The version of the access
+/// policy that was resolved says the same name.
+fn bundle(request: &Value, policies: &[Value], access_policies: &[Value]) -> Option<Value> {
     let resolved = request
         .pointer("/status/resolvedAccess")
         .filter(|resolved| resolved.is_object())?;
@@ -556,8 +558,19 @@ fn bundle(request: &Value, policies: &[Value]) -> Option<Value> {
     let target = policies
         .iter()
         .find(|policy| uid.is_some() && text(policy, "/metadata/uid") == uid);
+    let source = access_policies.iter().find(|policy| {
+        let is_same = |at, recorded| {
+            let recorded = resolved.get(recorded);
+            recorded.is_some() && policy.pointer(at) == recorded
+        };
+        is_same("/metadata/uid", "accessPolicyUid")
+            && is_same("/metadata/generation", "accessPolicyGeneration")
+    });
+    let database = target
+        .map(name)
+        .or_else(|| text(source?, "/spec/postgresPolicyRef/name"));
     Some(json!({
-        "database": target.map(name),
+        "database": database,
         "databaseUid": uid,
         "fingerprint": text(resolved, "/targetDatabaseFingerprint"),
         "existingLogin": text(resolved, "/subjectMode").as_deref() == Some("ExistingLogin"),
@@ -599,6 +612,7 @@ fn also_given_by(request: &Value, requests: &[Value]) -> Vec<String> {
 pub fn request(
     request: &Value,
     policies: &[Value],
+    access_policies: &[Value],
     requests: &[Value],
     me: &str,
     may_decide: Allowed,
@@ -640,7 +654,7 @@ pub fn request(
         "justification": text(request, "/spec/justification"),
         "duration": text(request, "/status/resolvedAccess/grantedDuration")
             .or_else(|| text(request, "/spec/requestedDuration")),
-        "bundle": bundle(request, policies),
+        "bundle": bundle(request, policies, access_policies),
         "retained": request
             .pointer("/status/retainedMemberships")
             .cloned()
@@ -826,7 +840,7 @@ mod tests {
             "status": {"phase": "PendingApproval"},
         });
         assert_eq!(deciding_verb(&object), "approve-unentitled");
-        let refused = |me, may| request(&object, &[], &[], me, may, None)["refused"].clone();
+        let refused = |me, may| request(&object, &[], &[], &[], me, may, None)["refused"].clone();
         assert!(refused("ana", Some(true)).is_string());
         assert!(refused("ben", Some(true)).is_null());
         assert!(refused("ben", Some(false)).is_string());
@@ -846,13 +860,32 @@ mod tests {
     }
 
     #[test]
+    fn the_database_has_a_name_without_reading_its_policy() {
+        let mut object = resolved("r", "Active", "b", true);
+        object["status"]["resolvedAccess"]["accessPolicyUid"] = json!("incident-1");
+        object["status"]["resolvedAccess"]["accessPolicyGeneration"] = json!(3);
+        let database = |uid: &str, generation: i64| {
+            let access = json!({
+                "metadata": {"name": "incident", "uid": uid, "generation": generation},
+                "spec": {"postgresPolicyRef": {"name": "billing"}},
+            });
+            let shown = request(&object, &[], &[access], &[], "ana", None, None);
+            shown["bundle"]["database"].clone()
+        };
+        assert_eq!(database("incident-1", 3), "billing");
+        // Another version may be about another database.
+        assert!(database("incident-1", 4).is_null());
+        assert!(database("incident-2", 3).is_null());
+    }
+
+    #[test]
     fn requests_for_different_bundles_do_not_look_the_same() {
         let named = |name: &str, uid: &str| json!({"metadata": {"name": name, "uid": uid}});
         // The policy that was resolved is gone, and another has its name.
         let policies = [named("orders", "new"), named("billing", "b")];
         let shown = |target, inherit| {
             let object = resolved("r", "PendingApproval", target, inherit);
-            request(&object, &policies, &[], "ana", None, None)["bundle"].clone()
+            request(&object, &policies, &[], &[], "ana", None, None)["bundle"].clone()
         };
         assert_eq!(shown("b", true)["database"], "billing");
         assert!(shown("old", true)["database"].is_null());
@@ -870,7 +903,7 @@ mod tests {
             resolved("elsewhere", "Active", "b", true),
             resolved("over", "Ended", "a", true),
         ];
-        let shown = request(&requests[0], &[], &requests, "ana", None, None);
+        let shown = request(&requests[0], &[], &[], &requests, "ana", None, None);
         assert_eq!(shown["alsoGivenBy"], json!(["same"]));
     }
 }
