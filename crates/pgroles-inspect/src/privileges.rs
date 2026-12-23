@@ -30,7 +30,7 @@ use crate::{
 use pgroles_core::manifest::{ObjectType, Privilege};
 use pgroles_core::model::{GrantKey, GrantState, Grantee};
 
-use crate::PublicObjectScope;
+use crate::{InspectError, PublicObjectScope};
 
 /// A raw ACL row returned by our `aclexplode()` queries.
 ///
@@ -405,7 +405,7 @@ pub async fn fetch_privileges(
     pool: &PgPool,
     managed_schemas: &[&str],
     managed_roles: &[&str],
-) -> Result<BTreeMap<GrantKey, GrantState>, sqlx::Error> {
+) -> Result<BTreeMap<GrantKey, GrantState>, InspectError> {
     Ok(fetch_privileges_with_wildcards(
         pool,
         managed_schemas,
@@ -850,7 +850,7 @@ pub(crate) async fn fetch_privileges_with_wildcards(
     wildcard_grants: &[WildcardGrantPattern],
     public_scopes: &[PublicObjectScope],
     foreign_scope: &ForeignScope,
-) -> Result<PrivilegeInspectionResult, sqlx::Error> {
+) -> Result<PrivilegeInspectionResult, InspectError> {
     let wildcard_scopes = wildcard_scopes_of(wildcard_grants);
     let raw = read_raw_privileges(
         pool,
@@ -867,7 +867,7 @@ pub(crate) async fn fetch_privileges_with_wildcards(
         wildcard_grants,
         public_scopes,
         foreign_scope,
-    );
+    )?;
     let grantability = if derived.unsatisfied.is_empty() {
         None
     } else {
@@ -923,7 +923,7 @@ pub(crate) fn derive_privileges(
     wildcard_grants: &[WildcardGrantPattern],
     public_scopes: &[PublicObjectScope],
     foreign_scope: &ForeignScope,
-) -> DerivedPrivileges {
+) -> Result<DerivedPrivileges, InspectError> {
     // (role, object type, schema) -> privileges and object names.
     type ForeignKey = (String, ObjectType, Option<String>);
     let mut unmanaged_foreign: BTreeMap<ForeignKey, (BTreeSet<Privilege>, BTreeSet<String>)> =
@@ -1059,6 +1059,8 @@ pub(crate) fn derive_privileges(
         entry_grantors.extend(public_entry_grantors);
     }
 
+    reject_objects_named_wildcard(&grants, &inherent, &inventory)?;
+
     let unsatisfied = if has_wildcards {
         unsatisfied_wildcard_grants(&grants, &inventory, wildcard_grants)
     } else {
@@ -1066,7 +1068,7 @@ pub(crate) fn derive_privileges(
     };
     wildcard_stats.unsatisfied_grants = unsatisfied.len();
 
-    DerivedPrivileges {
+    Ok(DerivedPrivileges {
         grants,
         inherent,
         entry_grantors,
@@ -1088,6 +1090,35 @@ pub(crate) fn derive_privileges(
                 },
             )
             .collect(),
+    })
+}
+
+/// A grant key named `*` means every object of the type, so an object with
+/// that very name can't be told apart from a wildcard. Exporting or revoking
+/// what a role holds on it would reach every other object in the schema.
+fn reject_objects_named_wildcard(
+    grants: &BTreeMap<GrantKey, GrantState>,
+    inherent: &BTreeSet<GrantKey>,
+    inventory: &BTreeMap<(ObjectType, String), BTreeSet<String>>,
+) -> Result<(), InspectError> {
+    let granted = grants
+        .keys()
+        .filter(|key| {
+            key.name.as_deref() == Some("*")
+                && !matches!(key.object_type, ObjectType::Schema | ObjectType::Database)
+                && !inherent.contains(key)
+        })
+        .map(|key| (key.object_type, key.schema.clone()));
+    let selected = inventory
+        .iter()
+        .filter(|(_, names)| names.contains("*"))
+        .map(|((object_type, schema), _)| (*object_type, Some(schema.clone())));
+    match granted.chain(selected).next() {
+        Some((object_type, schema)) => Err(InspectError::ObjectNamedWildcard {
+            object_type,
+            schema,
+        }),
+        None => Ok(()),
     }
 }
 
@@ -3109,6 +3140,7 @@ mod tests {
     fn live_config(schema: &str, role: &str) -> crate::InspectConfig {
         crate::InspectConfig {
             routine_grants: Vec::new(),
+            relation_targets: BTreeSet::new(),
             membership_grantors: Vec::new(),
             managed_roles: vec![role.to_string()],
             managed_schemas: vec![],
@@ -3294,6 +3326,7 @@ mod inherent_tests {
 
             let config = InspectConfig {
                 routine_grants: Vec::new(),
+                relation_targets: BTreeSet::new(),
                 managed_roles: vec!["inh_owner".to_string()],
                 managed_schemas: vec!["inh_schema".to_string()],
                 privilege_schemas: vec!["inh_schema".to_string()],

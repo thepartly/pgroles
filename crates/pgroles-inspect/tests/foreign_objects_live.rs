@@ -11,8 +11,8 @@ use pgroles_core::manifest::{ObjectType, expand_manifest, parse_manifest};
 use pgroles_core::model::RoleGraph;
 use pgroles_core::sql::{SqlContext, render_statements_with_context};
 use pgroles_inspect::{
-    InspectAllConfig, InspectConfig, InspectionResult, RawInspection, fetch_owned_relations,
-    fetch_relation_inventory, inspect_all, inspect_with_diagnostics,
+    InspectAllConfig, InspectConfig, InspectError, InspectionResult, RawInspection,
+    fetch_owned_relations, fetch_relation_inventory, inspect_all, inspect_with_diagnostics,
 };
 use sqlx::{Executor, PgPool};
 
@@ -429,8 +429,154 @@ grants:
     let unmanaged = raw.derive(&f.pool, &without).await.unwrap();
     assert!(unmanaged.graph.grants.is_empty());
     assert_eq!(unmanaged.diagnostics.unmanaged_foreign_grants.len(), 1);
+    f.cleanup().await;
+}
 
-    let narrow = RawInspection::read(&f.pool, &without).await.unwrap();
-    assert!(!narrow.covers(&with_servers));
+/// Without the check, a rule with the wrong type is granted by one apply and
+/// revoked by the next.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL"]
+async fn a_rule_must_say_whether_its_table_is_foreign() {
+    let f = Fixture::new().await;
+    let policy = |role: &str, ensure: &str, object_type: &str, table: &str| {
+        f.policy(&format!(
+            r#"
+roles: [{{name: reader_ID}}]
+grants:
+  - {{role: {role}, ensure: {ensure}, privileges: [SELECT], object: {{type: {object_type}, schema: app_ID, name: "{table}"}}}}
+"#
+        ))
+        .1
+    };
+    for (role, ensure) in [
+        ("reader_ID", "present"),
+        ("reader_ID", "absent"),
+        ("PUBLIC", "present"),
+    ] {
+        for (object_type, table, foreign) in [
+            ("foreign_table", "local", false),
+            ("table", "remote_a", true),
+            ("view", "Remote B", true),
+        ] {
+            let config = policy(role, ensure, object_type, table);
+            let error = inspect_with_diagnostics(&f.pool, &config)
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                matches!(error, InspectError::ForeignTableMismatch { is_foreign, .. } if is_foreign == foreign),
+                "{error}"
+            );
+        }
+    }
+
+    // One policy's mistake must not fail the read it shares with others.
+    let wrong = policy("reader_ID", "present", "foreign_table", "local");
+    let right = policy("reader_ID", "present", "table", "local");
+    let raw = RawInspection::read(&f.pool, &InspectConfig::union_of([&wrong, &right]))
+        .await
+        .unwrap();
+    assert!(raw.derive(&f.pool, &wrong).await.is_err());
+    raw.derive(&f.pool, &right).await.unwrap();
+    let narrow = RawInspection::read(&f.pool, &right).await.unwrap();
+    assert!(!narrow.covers(&wrong));
+
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL"]
+async fn server_grants_are_reported_without_any_schema() {
+    let f = Fixture::new().await;
+    f.run(
+        r#"
+        GRANT USAGE ON FOREIGN SERVER "one_ID" TO "other_ID";
+        GRANT USAGE ON FOREIGN DATA WRAPPER "fdw_ID" TO "other_ID";
+        "#,
+    )
+    .await;
+    let (desired, config) = f.policy("roles: [{name: other_ID}]");
+    let found = f.inspect(&config).await;
+    assert!(diff(&found.graph, &desired).is_empty());
+    let reported: BTreeSet<_> = found
+        .diagnostics
+        .unmanaged_foreign_grants
+        .iter()
+        .map(|grant| grant.object_type)
+        .collect();
+    assert_eq!(
+        reported,
+        BTreeSet::from([ObjectType::ForeignServer, ObjectType::ForeignDataWrapper])
+    );
+    f.cleanup().await;
+}
+
+/// Exported or revoked by name, `*` would reach every object in the schema.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL"]
+async fn an_object_named_like_a_wildcard_is_refused() {
+    let mut f = Fixture::new().await;
+    // `inspect_all` reads the whole database, so this object needs its own.
+    f.run(r#"CREATE DATABASE "star_ID""#).await;
+    let options = f.pool.connect_options().as_ref().clone();
+    let options = options.database(&f.name("star_ID"));
+    let main = std::mem::replace(&mut f.pool, PgPool::connect_with(options).await.unwrap());
+    f.run(
+        r#"
+        CREATE SCHEMA "app_ID";
+        CREATE FOREIGN DATA WRAPPER "fdw_ID";
+        CREATE SERVER "one_ID" FOREIGN DATA WRAPPER "fdw_ID";
+        CREATE TABLE "app_ID".secret (id int);
+        "#,
+    )
+    .await;
+    let all = InspectAllConfig {
+        exclude_system_roles: true,
+    };
+    let (_, config) = f.policy(
+        r#"
+roles: [{name: reader_ID}]
+schemas: [{name: app_ID}]
+grants:
+  - {role: reader_ID, privileges: [USAGE], object: {type: foreign_server, name: one_ID}}
+  - {role: reader_ID, privileges: [SELECT], object: {type: foreign_table, schema: app_ID, name: "*"}}
+"#,
+    );
+    for (create, grant, drop) in [
+        (
+            r#"CREATE TABLE "app_ID"."*" (id int)"#,
+            r#"GRANT SELECT ON "app_ID"."*" TO "reader_ID""#,
+            r#"DROP TABLE "app_ID"."*""#,
+        ),
+        (
+            r#"CREATE FOREIGN TABLE "app_ID"."*" (id int) SERVER "one_ID""#,
+            r#"GRANT SELECT ON "app_ID"."*" TO "reader_ID""#,
+            r#"DROP FOREIGN TABLE "app_ID"."*""#,
+        ),
+        (
+            r#"CREATE SERVER "*" FOREIGN DATA WRAPPER "fdw_ID""#,
+            r#"GRANT USAGE ON FOREIGN SERVER "*" TO "reader_ID""#,
+            r#"DROP SERVER "*""#,
+        ),
+    ] {
+        f.run(create).await;
+        // Nobody holds anything on it, so there is nothing to export.
+        inspect_all(&f.pool, &all).await.unwrap();
+        f.run(grant).await;
+        for error in [
+            inspect_all(&f.pool, &all).await.err(),
+            inspect_with_diagnostics(&f.pool, &config).await.err(),
+        ] {
+            assert!(
+                matches!(error, Some(InspectError::ObjectNamedWildcard { .. })),
+                "{create}: {error:?}"
+            );
+        }
+        f.run(drop).await;
+    }
+
+    let star = std::mem::replace(&mut f.pool, main);
+    star.close().await;
+    f.run(r#"DROP DATABASE "star_ID""#).await;
     f.cleanup().await;
 }

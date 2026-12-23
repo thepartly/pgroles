@@ -1755,18 +1755,29 @@ fn validate_database_grant_targets(grants: &[Grant]) -> Result<(), ManifestError
 }
 
 /// Foreign servers and foreign-data wrappers live outside any schema, have no
-/// `ALL ... IN SCHEMA` form, and carry only `USAGE`. Anything else would reach
-/// PostgreSQL as an invalid or misdirected statement.
+/// `ALL ... IN SCHEMA` form, and carry only `USAGE`. Foreign tables carry what
+/// tables do. Anything else would reach PostgreSQL as an invalid or misdirected
+/// statement, and a name PostgreSQL truncates would reach a different object.
 fn validate_foreign_grant_targets(grants: &[Grant]) -> Result<(), ManifestError> {
     for grant in grants {
         let object = &grant.object;
-        if !matches!(
-            object.object_type,
-            ObjectType::ForeignServer | ObjectType::ForeignDataWrapper
-        ) {
-            continue;
-        }
-        let problem = if object.schema.is_some() {
+        let is_table = match object.object_type {
+            ObjectType::ForeignTable => true,
+            ObjectType::ForeignServer | ObjectType::ForeignDataWrapper => false,
+            _ => continue,
+        };
+        let too_long = object
+            .name
+            .as_ref()
+            .is_some_and(|name| name.len() > MAX_IDENTIFIER as usize);
+        let problem = if too_long {
+            "has a name over 63 bytes, which PostgreSQL would cut short"
+        } else if is_table {
+            if grant.privileges.iter().all(|p| is_table_privilege(*p)) {
+                continue;
+            }
+            "accepts only SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES and TRIGGER"
+        } else if object.schema.is_some() {
             "must not have a schema and cannot be used in a profile; declare it under top-level \
              `grants` with only a `name`"
         } else if object.name.as_deref().is_none_or(|name| name == "*") {
@@ -1787,6 +1798,23 @@ fn validate_foreign_grant_targets(grants: &[Grant]) -> Result<(), ManifestError>
         });
     }
     Ok(())
+}
+
+fn is_table_privilege(privilege: Privilege) -> bool {
+    match privilege {
+        Privilege::Select
+        | Privilege::Insert
+        | Privilege::Update
+        | Privilege::Delete
+        | Privilege::Truncate
+        | Privilege::References
+        | Privilege::Trigger => true,
+        Privilege::Execute
+        | Privilege::Usage
+        | Privilege::Create
+        | Privilege::Connect
+        | Privilege::Temporary => false,
+    }
 }
 
 /// Every other grant names its schema, and schema objects also a name or `*`.
@@ -4036,23 +4064,67 @@ schemas:
     }
 
     #[test]
-    fn profiles_accept_foreign_tables_but_not_servers() {
-        let expand = |object: &str| {
+    fn foreign_table_privileges_and_foreign_names_are_validated() {
+        let expand = |privilege: &str, object: &str| {
             expand_manifest(
                 &parse_manifest(&format!(
-                    "profiles:\n  reader:\n    grants:\n      - {{privileges: [USAGE], object: {object}}}\n\
+                    "roles: [{{name: app}}]\ngrants:\n  - {{role: app, privileges: [{privilege}], \
+                     object: {object}}}"
+                ))
+                .unwrap(),
+            )
+        };
+        let table = "{type: foreign_table, schema: s, name: remote}";
+        for privilege in [
+            "SELECT",
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+            "TRUNCATE",
+            "REFERENCES",
+            "TRIGGER",
+        ] {
+            expand(privilege, table).unwrap();
+        }
+        for privilege in ["USAGE", "EXECUTE", "CREATE"] {
+            let error = expand(privilege, table).unwrap_err().to_string();
+            assert!(error.contains("accepts only SELECT"), "{error}");
+        }
+
+        // PostgreSQL counts bytes: 32 two-byte characters are one too many.
+        let fits = "é".repeat(31);
+        let too_long = "é".repeat(32);
+        for (privilege, target) in [
+            ("SELECT", "type: foreign_table, schema: s"),
+            ("USAGE", "type: foreign_server"),
+            ("USAGE", "type: foreign_data_wrapper"),
+        ] {
+            expand(privilege, &format!("{{{target}, name: {fits}}}")).unwrap();
+            let error = expand(privilege, &format!("{{{target}, name: {too_long}}}"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("over 63 bytes"), "{error}");
+        }
+    }
+
+    #[test]
+    fn profiles_accept_foreign_tables_but_not_servers() {
+        let expand = |privilege: &str, object: &str| {
+            expand_manifest(
+                &parse_manifest(&format!(
+                    "profiles:\n  reader:\n    grants:\n      - {{privileges: [{privilege}], object: {object}}}\n\
                      schemas: [{{name: app, profiles: [reader]}}]"
                 ))
                 .unwrap(),
             )
         };
-        let expanded = expand("{type: foreign_table, name: '*'}").unwrap();
+        let expanded = expand("SELECT", "{type: foreign_table, name: '*'}").unwrap();
         assert_eq!(
             expanded.grants[0].object.object_type,
             ObjectType::ForeignTable
         );
         assert_eq!(expanded.grants[0].object.schema.as_deref(), Some("app"));
-        let error = expand("{type: foreign_server, name: remote}").unwrap_err();
+        let error = expand("USAGE", "{type: foreign_server, name: remote}").unwrap_err();
         assert!(
             error.to_string().contains("cannot be used in a profile"),
             "{error}"

@@ -150,7 +150,8 @@ pub enum ScopeViolation {
     )]
     PublicDatabaseGrantOutOfScope { document: String, database: String },
 
-    // The rule names no database, so claiming any one is what authorizes it.
+    // The rule names no database. A document that claims one is checked against
+    // the connected database later.
     #[error(
         "policy document \"{document}\" declares privileges on {object_type} \"{name}\" for \"{grantee}\", which it does not own — move the rule to the document that owns \"{grantee}\", or add the database to the `scope.databases` of the one document that manages it"
     )]
@@ -160,6 +161,29 @@ pub enum ScopeViolation {
         name: String,
         grantee: String,
     },
+
+    // Only known once connected: see `ComposedPolicy::check_connected_database`.
+    #[error(
+        "policy document \"{document}\" declares privileges on {object_type} \"{name}\" for \"{grantee}\", which it does not own, and its `scope.databases` does not list \"{connected}\", the connected database"
+    )]
+    ForeignGrantInUnclaimedDatabase {
+        document: String,
+        connected: String,
+        object_type: ObjectType,
+        name: String,
+        grantee: String,
+    },
+}
+
+/// A foreign server or wrapper grant that rests on its document's
+/// `scope.databases` alone, because the document does not own the grantee.
+#[derive(Debug, Clone)]
+struct DatabaseReliantGrant {
+    document: String,
+    databases: BTreeSet<String>,
+    object_type: ObjectType,
+    name: String,
+    grantee: String,
 }
 
 fn format_violations(violations: &[ScopeViolation]) -> String {
@@ -300,9 +324,44 @@ pub struct ComposedPolicy {
     pub managed_change_surface: ManagedChangeSurface,
     /// Always empty under [`ScopeEnforcement::Strict`].
     pub scope_violations: Vec<ScopeViolation>,
+    scope_enforcement: ScopeEnforcement,
+    database_reliant_grants: Vec<DatabaseReliantGrant>,
 }
 
 impl ComposedPolicy {
+    /// Check the grants whose authority depends on which database they reach.
+    ///
+    /// A foreign server rule names no database, so composition can't tell
+    /// whether the document claimed the right one. Call this once connected and
+    /// before planning. Returns the violations to warn about, or an error under
+    /// [`ScopeEnforcement::Strict`].
+    pub fn check_connected_database(
+        &self,
+        connected: &str,
+    ) -> Result<Vec<ScopeViolation>, CompositionError> {
+        let violations: Vec<ScopeViolation> = self
+            .database_reliant_grants
+            .iter()
+            .filter(|grant| !grant.databases.contains(connected))
+            .map(|grant| ScopeViolation::ForeignGrantInUnclaimedDatabase {
+                document: grant.document.clone(),
+                connected: connected.to_string(),
+                object_type: grant.object_type,
+                name: grant.name.clone(),
+                grantee: grant.grantee.clone(),
+            })
+            .collect();
+        if self.scope_enforcement == ScopeEnforcement::Strict && !violations.is_empty() {
+            return Err(CompositionError::ScopeViolations(violations));
+        }
+        Ok(violations)
+    }
+
+    /// Whether [`Self::check_connected_database`] has anything to check.
+    pub fn depends_on_connected_database(&self) -> bool {
+        !self.database_reliant_grants.is_empty()
+    }
+
     pub fn report_context(&self) -> BundleReportContext<'_> {
         BundleReportContext {
             ownership: &self.ownership,
@@ -403,6 +462,8 @@ pub fn compose_bundle(
         managed_scope,
         managed_change_surface,
         scope_violations,
+        scope_enforcement: bundle.scope_enforcement,
+        database_reliant_grants: claims.database_reliant_grants,
     })
 }
 
@@ -414,6 +475,7 @@ pub fn compose_bundle(
 struct ScopeClaims {
     roles: BTreeMap<String, String>,
     databases: BTreeMap<String, String>,
+    database_reliant_grants: Vec<DatabaseReliantGrant>,
 }
 
 impl ScopeClaims {
@@ -447,12 +509,14 @@ impl ScopeClaims {
         let fragment = &document.fragment;
 
         // Roles generated from the document's schema bindings are its own.
+        // `PUBLIC` is every role, so listing it in `scope.roles` owns nothing.
         let owned_roles: BTreeSet<&str> = fragment
             .scope
             .roles
             .iter()
             .map(String::as_str)
             .chain(expanded.roles.iter().map(|role| role.name.as_str()))
+            .filter(|role| *role != "PUBLIC")
             .collect();
 
         for role in &owned_roles {
@@ -507,9 +571,6 @@ impl ScopeClaims {
         }
 
         // Foreign servers and wrappers belong to the database, not a schema.
-        if !fragment.scope.databases.is_empty() {
-            return;
-        }
         let foreign_grants: BTreeSet<(ObjectType, &str, &str)> = fragment
             .grants
             .iter()
@@ -525,9 +586,20 @@ impl ScopeClaims {
             })
             .collect();
         for (object_type, name, grantee) in foreign_grants {
-            if !owned_roles.contains(grantee) {
+            if owned_roles.contains(grantee) {
+                continue;
+            }
+            if fragment.scope.databases.is_empty() {
                 violations.push(ScopeViolation::ForeignGrantOutOfScope {
                     document: label.to_string(),
+                    object_type,
+                    name: name.to_string(),
+                    grantee: grantee.to_string(),
+                });
+            } else {
+                self.database_reliant_grants.push(DatabaseReliantGrant {
+                    document: label.to_string(),
+                    databases: fragment.scope.databases.iter().cloned().collect(),
                     object_type,
                     name: name.to_string(),
                     grantee: grantee.to_string(),
@@ -1848,6 +1920,69 @@ grants:
                 []
             );
         }
+    }
+
+    #[test]
+    fn listing_public_as_a_role_owns_nothing() {
+        for object in [
+            "{ type: foreign_server, name: remote }",
+            "{ type: foreign_data_wrapper, name: remote }",
+        ] {
+            let violations = team_violations(&format!(
+                "scope: {{ roles: [PUBLIC] }}\ngrants:\n  - {{ role: PUBLIC, privileges: [USAGE], object: {object} }}\n"
+            ));
+            assert!(
+                matches!(
+                    &violations[..],
+                    [ScopeViolation::ForeignGrantOutOfScope { grantee, .. }] if grantee == "PUBLIC"
+                ),
+                "{violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_database_claim_covers_foreign_servers_of_that_database_only() {
+        let compose = |enforcement: &str| {
+            let bundle = parse_policy_bundle(&format!(
+                "scope_enforcement: {enforcement}\nsources: [{{ file: team.yaml }}]\n"
+            ))
+            .unwrap();
+            let team = document(
+                "team.yaml",
+                r#"
+policy: { name: team }
+scope: { roles: [team_app], databases: [appdb] }
+roles: [{ name: team_app }]
+grants:
+  - { role: team_app, privileges: [USAGE], object: { type: foreign_server, name: own } }
+  - { role: PUBLIC, privileges: [USAGE], object: { type: foreign_server, name: shared } }
+"#,
+            );
+            compose_bundle(&bundle, &[team]).unwrap()
+        };
+        let expected = [ScopeViolation::ForeignGrantInUnclaimedDatabase {
+            document: "team".to_string(),
+            connected: "otherdb".to_string(),
+            object_type: ObjectType::ForeignServer,
+            name: "shared".to_string(),
+            grantee: "PUBLIC".to_string(),
+        }];
+
+        let warned = compose("warn");
+        assert!(warned.depends_on_connected_database());
+        assert_eq!(warned.check_connected_database("appdb").unwrap(), []);
+        assert_eq!(
+            warned.check_connected_database("otherdb").unwrap(),
+            expected
+        );
+
+        let strict = compose("strict");
+        assert_eq!(strict.check_connected_database("appdb").unwrap(), []);
+        assert!(matches!(
+            strict.check_connected_database("otherdb"),
+            Err(CompositionError::ScopeViolations(violations)) if violations == expected
+        ));
     }
 
     #[test]

@@ -243,7 +243,8 @@ Review effective and transitive privileges, not role names alone.
   than the new membership suggests.
 - Column-level grants are outside desired-state reconciliation. Read inspection
   warnings and review them separately.
-- `type: table` never covers foreign tables; use `foreign_table`. Foreign
+- `type: table` never covers foreign tables; use `foreign_table`. Naming a
+  relation with the wrong one of the two is an error once connected. Foreign
   tables, `foreign_server` and `foreign_data_wrapper` are each managed only once
   a rule for a role names the kind. Read `UnmanagedForeignGrant` warnings: until
   then a clean diff leaves such privileges in place. The first such rule also

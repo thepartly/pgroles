@@ -185,6 +185,10 @@ and a profile cannot grant on them.
 privileges are different: PostgreSQL treats a foreign table as a table there, so
 `on_type: table` also applies to foreign tables created later.
 
+A rule that names one relation must give its real kind. `type: foreign_table` on
+an ordinary table, or `type: table` on a foreign table, stops `diff`, `apply`
+and the operator with an error.
+
 pgroles leaves privileges on foreign objects alone until the manifest names that
 kind in a rule for a role:
 

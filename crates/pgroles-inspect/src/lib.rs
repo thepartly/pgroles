@@ -17,6 +17,7 @@ mod memberships;
 mod preflight;
 mod privileges;
 mod public_grants;
+mod relation_kinds;
 mod roles;
 mod routines;
 mod safety;
@@ -97,6 +98,29 @@ pub enum InspectError {
          pgroles reconciles database ACLs only for the connected database"
     )]
     DatabaseTargetMismatch { target: String, connected: String },
+    #[error(
+        "{declared} rule for {schema:?}.{name:?}: {}",
+        if *.is_foreign {
+            "this relation is a foreign table; use `type: foreign_table`"
+        } else {
+            "this relation is not a foreign table; use its real type"
+        }
+    )]
+    ForeignTableMismatch {
+        schema: String,
+        name: String,
+        declared: pgroles_core::manifest::ObjectType,
+        is_foreign: bool,
+    },
+    #[error(
+        "a {object_type}{} is literally named \"*\", which a policy reads as every object of that \
+         type; rename it, or revoke what managed roles hold on it",
+        .schema.as_ref().map(|schema| format!(" in schema {schema:?}")).unwrap_or_default()
+    )]
+    ObjectNamedWildcard {
+        object_type: pgroles_core::manifest::ObjectType,
+        schema: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -465,6 +489,8 @@ pub(crate) struct DefaultPrivScopePattern {
 pub struct InspectConfig {
     /// Routine rules to resolve by catalog identity before planning.
     pub(crate) routine_grants: Vec<pgroles_core::manifest::Grant>,
+    /// Relations named by some rule, whose type must match the catalog.
+    pub(crate) relation_targets: BTreeSet<relation_kinds::RelationTarget>,
     /// The role names that the manifest manages (created by pgroles).
     /// Privileges and memberships are filtered to only include these roles.
     pub managed_roles: Vec<String>,
@@ -636,6 +662,11 @@ impl InspectConfig {
                 .filter(|grant| grant.object.object_type == ObjectType::Function)
                 .cloned()
                 .collect(),
+            relation_targets: expanded
+                .grants
+                .iter()
+                .filter_map(relation_kinds::RelationTarget::from_grant)
+                .collect(),
             managed_roles: managed_roles.into_iter().collect(),
             membership_grantors: membership_grantors.into_iter().collect(),
             managed_schemas: managed_schemas.clone().into_iter().collect(),
@@ -701,6 +732,11 @@ impl InspectConfig {
                 .routine_grants
                 .into_iter()
                 .filter(|grant| grant.object.schema.as_deref().is_some_and(has_bindings))
+                .collect(),
+            relation_targets: base
+                .relation_targets
+                .into_iter()
+                .filter(|target| has_bindings(&target.schema))
                 .collect(),
             managed_roles: scope.roles.iter().cloned().collect(),
             membership_grantors: base.membership_grantors.clone(),
@@ -776,6 +812,7 @@ impl InspectConfig {
         I: IntoIterator<Item = &'a InspectConfig>,
     {
         let mut routine_grants = Vec::new();
+        let mut relation_targets = BTreeSet::new();
         let mut managed_roles: BTreeSet<String> = BTreeSet::new();
         let mut managed_schemas: BTreeSet<String> = BTreeSet::new();
         let mut privilege_schemas: BTreeSet<String> = BTreeSet::new();
@@ -800,6 +837,7 @@ impl InspectConfig {
         for config in configs {
             foreign_scope.merge(&config.foreign_scope);
             routine_grants.extend(config.routine_grants.iter().cloned());
+            relation_targets.extend(config.relation_targets.iter().cloned());
             managed_roles.extend(config.managed_roles.iter().cloned());
             membership_grantors.extend(config.membership_grantors.iter().cloned());
             managed_schemas.extend(config.managed_schemas.iter().cloned());
@@ -831,6 +869,7 @@ impl InspectConfig {
 
         Self {
             routine_grants,
+            relation_targets,
             managed_roles: managed_roles.into_iter().collect(),
             membership_grantors: membership_grantors.into_iter().collect(),
             managed_schemas: managed_schemas.into_iter().collect(),

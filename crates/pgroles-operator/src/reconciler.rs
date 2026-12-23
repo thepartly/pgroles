@@ -765,7 +765,9 @@ fn inspect_error_is_non_transient(error: &pgroles_inspect::InspectError) -> bool
             routine_target_is_invalid(source) || sqlx_error_is_non_transient(source)
         }
         pgroles_inspect::InspectError::ConflictingRoutineRules { .. }
-        | pgroles_inspect::InspectError::UnresolvedRoutine { .. } => true,
+        | pgroles_inspect::InspectError::UnresolvedRoutine { .. }
+        | pgroles_inspect::InspectError::ForeignTableMismatch { .. }
+        | pgroles_inspect::InspectError::ObjectNamedWildcard { .. } => true,
         // A scope the shared snapshot never read: a programming error in the
         // caller, not something a retry can fix.
         pgroles_inspect::InspectError::ScopeNotCovered(_)
@@ -4045,6 +4047,8 @@ impl ReconcileError {
                 pgroles_inspect::InspectError::DatabaseTargetMismatch { .. } => {
                     "InvalidDatabaseTarget"
                 }
+                pgroles_inspect::InspectError::ForeignTableMismatch { .. }
+                | pgroles_inspect::InspectError::ObjectNamedWildcard { .. } => "InvalidGrantTarget",
             },
             ReconcileError::SqlExec(error) => match classify_sqlx_error(error) {
                 SqlErrorKind::InsufficientPrivileges => "InsufficientPrivileges",
@@ -5463,6 +5467,29 @@ mod tests {
             unreachable!()
         };
         assert_eq!(error.reason(), "InvalidDatabaseTarget");
+    }
+
+    #[test]
+    fn grant_targets_the_database_contradicts_are_slow_errors() {
+        for error in [
+            pgroles_inspect::InspectError::ForeignTableMismatch {
+                schema: "app".to_string(),
+                name: "orders".to_string(),
+                declared: pgroles_core::manifest::ObjectType::ForeignTable,
+                is_foreign: false,
+            },
+            pgroles_inspect::InspectError::ObjectNamedWildcard {
+                object_type: pgroles_core::manifest::ObjectType::Table,
+                schema: Some("app".to_string()),
+            },
+        ] {
+            let error = finalizer::Error::ApplyFailed(ReconcileError::Inspect(error));
+            assert_eq!(retry_class(&error), RetryClass::Slow);
+            let finalizer::Error::ApplyFailed(error) = error else {
+                unreachable!()
+            };
+            assert_eq!(error.reason(), "InvalidGrantTarget");
+        }
     }
 
     #[test]

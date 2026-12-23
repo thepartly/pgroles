@@ -179,9 +179,13 @@ A fragment may give access to what it owns to any role. It may not grant, or ass
 | Members of a role, including `pg_*` roles | Own the role being granted. The member may belong to anyone |
 | Database privileges for a role | Own the grantee, or list the database in `scope.databases` |
 | Database privileges for `PUBLIC` | List the database in `scope.databases` |
-| Privileges on a foreign server or foreign-data wrapper for a role | Own the grantee, or list the database in `scope.databases` |
-| Privileges on a foreign server or foreign-data wrapper for `PUBLIC` | List the database in `scope.databases` |
+| Privileges on a foreign server or foreign-data wrapper for a role | Own the grantee, or list the connected database in `scope.databases` |
+| Privileges on a foreign server or foreign-data wrapper for `PUBLIC` | List the connected database in `scope.databases` |
 | A role in `scope.roles` | No other fragment owns it |
+
+Listing `PUBLIC` in `scope.roles` owns nothing.
+
+A foreign server rule doesn't name a database, so `validate` and `render-bundle` can only check that the fragment lists some database. Commands that connect also check that it lists the one they connect to.
 
 `scope_enforcement` in the bundle root decides what happens when a fragment breaks one of these rules:
 

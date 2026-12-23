@@ -45,6 +45,7 @@ use crate::memberships::{MembershipRow, fetch_memberships};
 use crate::privileges::{
     self, RawGrantability, RawPrivilegeState, fetch_column_level_grants, fetch_database_privileges,
 };
+use crate::relation_kinds::RelationKinds;
 use crate::roles::{RoleRow, fetch_roles};
 use crate::{
     ColumnLevelGrantDiagnostic, DefaultPrivScopePattern, InspectConfig, InspectError,
@@ -80,6 +81,7 @@ async fn bounded_cpu<T: Send + 'static>(
 pub struct RawInspection {
     scope: InspectConfig,
     routines: crate::routines::RoutineCatalog,
+    relation_kinds: RelationKinds,
     roles: Vec<RoleRow>,
     memberships: Vec<MembershipRow>,
     schemas: Vec<SchemaRow>,
@@ -128,6 +130,10 @@ impl RawInspection {
         record("routine_targets", started);
         let resolved_scope = routines.resolve_public_scopes(scope);
 
+        let started = Instant::now();
+        let relation_kinds = RelationKinds::read(pool, &scope.relation_targets).await?;
+        record("relation_kinds", started);
+
         let role_refs: Vec<&str> = scope.managed_roles.iter().map(String::as_str).collect();
         let schema_refs: Vec<&str> = scope.managed_schemas.iter().map(String::as_str).collect();
         let privilege_schema_refs: Vec<&str> =
@@ -167,9 +173,11 @@ impl RawInspection {
         // PUBLIC rows are scoped by the objects a manifest names instead of by
         // managed schema, so a manifest whose only PUBLIC rule targets the
         // database has PUBLIC state to read with no privilege schemas at all.
+        // Foreign servers and wrappers belong to no schema either, and roles
+        // may hold privileges on them that no rule mentions.
         let (privileges, column_level_grants) = if privilege_schema_refs.is_empty()
             && scope.public_object_scopes.is_empty()
-            && scope.foreign_scope == privileges::ForeignScope::default()
+            && role_refs.is_empty()
         {
             (
                 RawPrivilegeState {
@@ -236,6 +244,7 @@ impl RawInspection {
         Ok(Self {
             scope: scope.clone(),
             routines,
+            relation_kinds,
             roles,
             memberships,
             schemas,
@@ -274,6 +283,16 @@ impl RawInspection {
     fn uncovered_axis(&self, config: &InspectConfig) -> Option<String> {
         if let Some((schema, name)) = self.routines.missing_target(config) {
             return Some(format!("routine {schema}.{name} was not resolved"));
+        }
+        if let Some(target) = config
+            .relation_targets
+            .difference(&self.scope.relation_targets)
+            .next()
+        {
+            return Some(format!(
+                "the kind of relation {}.{} was not read",
+                target.schema, target.name
+            ));
         }
         let roles: BTreeSet<&str> = self
             .scope
@@ -314,11 +333,6 @@ impl RawInspection {
 
         if config.include_database_privileges && !self.scope.include_database_privileges {
             return Some("database privileges were not read".to_string());
-        }
-        if (config.foreign_scope.servers || config.foreign_scope.wrappers)
-            && !(self.scope.foreign_scope.servers || self.scope.foreign_scope.wrappers)
-        {
-            return Some("foreign server and wrapper privileges were not read".to_string());
         }
         let database_targets: BTreeSet<&str> = self
             .scope
@@ -438,6 +452,7 @@ impl RawInspection {
         }
 
         self.routines.validate(config)?;
+        self.relation_kinds.validate(&config.relation_targets)?;
         let resolved_config = self.routines.resolve_public_scopes(config);
         let config = &resolved_config;
 
@@ -543,11 +558,11 @@ impl RawInspection {
 
         // --- Object privileges (+ wildcard expansion and diagnostics) ---
         // A PUBLIC rule names its own target, so one aimed at the database
-        // carries no schema and must still be derived. So must a rule on a
-        // foreign server.
+        // carries no schema and must still be derived. So must what roles hold
+        // on foreign servers and wrappers, declared or not.
         if !privilege_schemas.is_empty()
             || !config.public_object_scopes.is_empty()
-            || config.foreign_scope != privileges::ForeignScope::default()
+            || !managed_roles.is_empty()
         {
             let derive_started = Instant::now();
             let derived = if let Some(snapshot) = offload.as_ref() {
@@ -565,7 +580,7 @@ impl RawInspection {
                         &config.foreign_scope,
                     )
                 })
-                .await?
+                .await??
             } else {
                 privileges::derive_privileges(
                     &self.privileges,
@@ -574,7 +589,7 @@ impl RawInspection {
                     &config.wildcard_grants,
                     &config.public_object_scopes,
                     &config.foreign_scope,
-                )
+                )?
             };
             stats
                 .phase_durations
@@ -888,6 +903,7 @@ mod tests {
     ) -> InspectConfig {
         InspectConfig {
             routine_grants: Vec::new(),
+            relation_targets: BTreeSet::new(),
             managed_roles: roles.iter().map(|r| r.to_string()).collect(),
             membership_grantors: Vec::new(),
             managed_schemas: schemas.iter().map(|s| s.to_string()).collect(),
@@ -983,6 +999,7 @@ mod tests {
 
         RawInspection {
             routines: crate::routines::RoutineCatalog::default(),
+            relation_kinds: RelationKinds::default(),
             scope,
             roles: vec![role_row("alice"), role_row("bob")],
             memberships: vec![
@@ -1313,7 +1330,8 @@ mod tests {
             &wildcard("bob", "ops"),
             &[],
             &privileges::ForeignScope::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             derived.unsatisfied.len(),
             1,
@@ -1391,6 +1409,7 @@ mod tests {
         // proving the union config contains both members proves coverage.
         let snapshot = RawInspection {
             routines: crate::routines::RoutineCatalog::default(),
+            relation_kinds: RelationKinds::default(),
             scope: union,
             roles: Vec::new(),
             memberships: Vec::new(),

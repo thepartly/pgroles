@@ -2031,6 +2031,55 @@ roles:
 
     #[test]
     #[ignore]
+    fn strict_bundle_rejects_foreign_server_grants_in_an_unclaimed_database() {
+        let server = unique_name("bundle_server");
+        let diff = |enforcement: &str, database: &str| {
+            let (dir, bundle) = write_temp_bundle(
+                &format!(
+                    "scope_enforcement: {enforcement}\nsources: [{{ file: platform.yaml }}]\n"
+                ),
+                &[(
+                    "platform.yaml",
+                    &format!(
+                        r#"
+policy: {{ name: platform }}
+scope: {{ databases: [{database}] }}
+grants:
+  - role: PUBLIC
+    ensure: absent
+    privileges: [USAGE]
+    object: {{ type: foreign_server, name: {server} }}
+"#
+                    ),
+                )],
+            );
+            let output = pgroles_cmd()
+                .args([
+                    "diff",
+                    "--bundle",
+                    bundle.to_str().unwrap(),
+                    "--database-url",
+                    &database_url(),
+                ])
+                .assert();
+            drop(dir);
+            output
+        };
+        let elsewhere = "does not list \"pgroles_test\", the connected database";
+
+        diff("strict", "wrong_db")
+            .failure()
+            .stderr(predicate::str::contains(elsewhere));
+        diff("warn", "wrong_db")
+            .success()
+            .stderr(predicate::str::contains(elsewhere));
+        diff("strict", "pgroles_test")
+            .success()
+            .stderr(predicate::str::contains(elsewhere).not());
+    }
+
+    #[test]
+    #[ignore]
     fn diff_rejects_database_grant_for_a_different_database() {
         let other_database = unique_name("other_database");
         let manifest = write_temp_manifest(&format!(
