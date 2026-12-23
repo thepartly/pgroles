@@ -3507,6 +3507,11 @@ pub fn absence_assertions_ignored_condition() -> PolicyCondition {
 /// Roles named in an `UndeclaredAccess` message before the rest are counted.
 const UNDECLARED_ACCESS_ROLE_LIMIT: usize = 20;
 
+/// Places named for each of those roles before the rest are counted. With
+/// PostgreSQL's 63-byte names, the two limits bound the message to under 10 KB
+/// however many schemas a policy spans.
+const UNDECLARED_ACCESS_PLACE_LIMIT: usize = 5;
+
 /// Helper to create an `UndeclaredAccess` condition.
 ///
 /// The message names roles and schemas but not object counts, so creating a
@@ -3527,8 +3532,18 @@ pub fn undeclared_access_condition(
                     (None, _) => "future objects in any schema",
                 })
                 .collect();
-            let places: Vec<&str> = places.into_iter().collect();
-            format!("{} ({})", grantee.role, places.join(", "))
+            let mut named: Vec<String> = places
+                .iter()
+                .take(UNDECLARED_ACCESS_PLACE_LIMIT)
+                .map(ToString::to_string)
+                .collect();
+            if places.len() > UNDECLARED_ACCESS_PLACE_LIMIT {
+                named.push(format!(
+                    "and {} more",
+                    places.len() - UNDECLARED_ACCESS_PLACE_LIMIT
+                ));
+            }
+            format!("{} ({})", grantee.role, named.join(", "))
         })
         .collect();
     if grantees.len() > UNDECLARED_ACCESS_ROLE_LIMIT {
@@ -3543,8 +3558,10 @@ pub fn undeclared_access_condition(
         reason: Some("UndeclaredRolesHoldAccess".to_string()),
         message: Some(format!(
             "Roles that no policy on this database declares hold direct access: {}. The operator \
-             does not change their access. Declare a role with `external: true` to keep it, or \
-             list it under `retirements` to remove it.",
+             does not revoke it, but can remove such a role from a role the policy declares. To \
+             keep a role, declare it with `external: true` and the grants, default privileges and \
+             memberships it needs, then review the plan: `adopt` and `authoritative` can revoke \
+             what you leave out. To remove one, list it under `retirements`.",
             roles.join("; ")
         )),
         last_transition_time: Some(now_rfc3339()),

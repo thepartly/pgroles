@@ -242,6 +242,7 @@ impl RawInspection {
                 pool,
                 &scope.privilege_schemas,
                 scope.include_database_privileges,
+                &scope.default_priv_scopes,
                 accounted,
             )
             .await?;
@@ -716,6 +717,7 @@ impl RawInspection {
                 &self.undeclared,
                 &privilege_schemas,
                 config.include_database_privileges,
+                &config.default_priv_scopes,
                 accounted,
             );
         }

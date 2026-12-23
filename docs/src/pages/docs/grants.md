@@ -25,6 +25,18 @@ The preferred key is `object`. pgroles still accepts a quoted legacy `"on"` key 
 The grantee must be `PUBLIC` or a role declared under `roles:`. pgroles only inspects the privileges of declared roles, so a grant to an undeclared role could never converge, and validation rejects it. Declare roles that another system manages with `external: true`. The examples below leave out the `roles:` entries for brevity.
 {% /callout %}
 
+## Naming the target
+
+| `type` | `schema` | `name` |
+| --- | --- | --- |
+| `schema` | leave out | the schema |
+| `database` | leave out | the connected database |
+| `type` | required | one type; `"*"` is not supported |
+| anything else | required | one object, or `"*"` for all of that type |
+
+Validation rejects any other combination. In a profile, leave out `schema`, and
+leave out `name` too for a `schema` target: the schema comes from the binding.
+
 ## Function signatures
 
 Name individual functions and procedures by their input argument types:

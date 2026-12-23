@@ -440,7 +440,7 @@ The `--mode` flag controls how aggressively pgroles converges the database. Both
 
 ### authoritative (default)
 
-Full convergence of the roles the manifest declares. Access they hold beyond the manifest is revoked, and roles listed under `retirements` are dropped. A role the manifest does not name is never changed, in any mode; `diff` and `apply` [warn about those that hold access](/docs/adoption#undeclared-roles).
+Full convergence of the roles the manifest declares. Access they hold beyond the manifest is revoked, and roles listed under `retirements` are dropped. A role the manifest does not name keeps its own privileges in every mode, though `authoritative` and `adopt` remove it from roles the manifest manages; `diff` and `apply` [warn about those that hold access](/docs/adoption#undeclared-roles).
 
 ```shell
 pgroles apply --database-url postgres://localhost/mydb --mode authoritative

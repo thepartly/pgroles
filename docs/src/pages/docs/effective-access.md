@@ -37,7 +37,8 @@ use them. One route is shown for each privilege, so removing it can uncover
 another. Run the command again after a change.
 
 `--type` selects another kind of object, `--name "*"` covers every object of that
-type in the schema, and `--format json` prints the same data for scripts.
+type in the schema, and `--format json` prints the same data for scripts. For
+types, `"*"` leaves out the row type of each table and generated array types.
 
 ## Check it in CI
 

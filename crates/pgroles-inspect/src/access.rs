@@ -91,12 +91,17 @@ fn kind_of(object_type: ObjectType) -> Kind {
             holds: "has_function_privilege(a.oid, o.oid, p.privilege)",
             holds_column: "false",
         },
+        // A wildcard covers what a manifest can name: not a relation's row type
+        // or a generated array type, which has no privileges of its own.
         ObjectType::Type => Kind {
             objects: "SELECT t.oid, t.typname::text AS name, n.oid AS schema_oid, \
                       t.typowner AS owner, coalesce(t.typacl, acldefault('T', t.typowner)) AS acl \
                       FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
+                      LEFT JOIN pg_class c ON c.oid = t.typrelid \
                       WHERE n.nspname = $1 AND (t.typname = $2 OR ($2 = '*' \
-                      AND t.typname NOT LIKE '\\_%' AND t.typtype <> 'p'))",
+                      AND t.typtype <> 'p' AND (t.typrelid = 0 OR c.relkind = 'c') \
+                      AND NOT EXISTS (SELECT 1 FROM pg_type element \
+                                      WHERE element.typarray = t.oid)))",
             holds: "has_type_privilege(a.oid, o.oid, p.privilege)",
             holds_column: "false",
         },
@@ -158,6 +163,8 @@ struct RoleMap {
 struct ObjectSources {
     owner: String,
     grantees: BTreeSet<(Option<String>, Privilege)>,
+    /// Grants on single columns. They never explain access to the whole object.
+    column_grantees: BTreeSet<(Option<String>, Privilege)>,
 }
 
 /// Reads effective access, sharing one view of the role graph across targets.
@@ -279,7 +286,7 @@ impl<'a> AccessReader<'a> {
                     by_object.get_mut(&row.object),
                     row.privilege.as_deref().and_then(parse_privilege),
                 ) {
-                    entry.grantees.insert((row.grantee, privilege));
+                    entry.column_grantees.insert((row.grantee, privilege));
                 }
             }
         }
@@ -333,10 +340,13 @@ impl<'a> AccessReader<'a> {
             else {
                 continue;
             };
+            let held = Held {
+                object_type: target.object_type,
+                privilege,
+                columns_only: row.columns_only,
+            };
             access.entry(row.object).or_default().push(EffectiveAccess {
-                route: self
-                    .roles
-                    .explain(&row.login, &row.actor, privilege, sources),
+                route: self.roles.explain(&row.login, &row.actor, held, sources),
                 role: row.login,
                 privilege,
                 columns_only: row.columns_only,
@@ -376,6 +386,14 @@ fn parse_privilege(name: &str) -> Option<Privilege> {
         "TEMPORARY" => Privilege::Temporary,
         _ => return None,
     })
+}
+
+/// A privilege PostgreSQL reports, whose route is to be explained.
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    object_type: ObjectType,
+    privilege: Privilege,
+    columns_only: bool,
 }
 
 impl RoleMap {
@@ -419,7 +437,7 @@ impl RoleMap {
         &self,
         login: &str,
         actor: &str,
-        privilege: Privilege,
+        held: Held,
         sources: &ObjectSources,
     ) -> AccessRoute {
         let switches = login != actor;
@@ -439,10 +457,13 @@ impl RoleMap {
             };
         }
 
+        let grantees = if held.columns_only {
+            &sources.column_grantees
+        } else {
+            &sources.grantees
+        };
         let granted = |grantee: Option<&str>| {
-            sources
-                .grantees
-                .contains(&(grantee.map(str::to_string), privilege))
+            grantees.contains(&(grantee.map(str::to_string), held.privilege))
         };
         let found = self.walk(
             actor,
@@ -455,7 +476,7 @@ impl RoleMap {
                         AccessSource::Grant
                     })
                 } else {
-                    grants_by_itself(role, privilege).then_some(AccessSource::Predefined)
+                    grants_by_itself(role, held).then_some(AccessSource::Predefined)
                 }
             },
         );
@@ -476,12 +497,23 @@ impl RoleMap {
 }
 
 /// Whether a predefined role carries the privilege without an ACL entry.
-fn grants_by_itself(role: &str, privilege: Privilege) -> bool {
-    match role {
-        "pg_read_all_data" => matches!(privilege, Privilege::Select | Privilege::Usage),
-        "pg_write_all_data" => matches!(
+///
+/// Both roles act on relations, sequences included, and add `USAGE` on schemas.
+/// They give nothing on a type or routine.
+fn grants_by_itself(role: &str, held: Held) -> bool {
+    let privilege = held.privilege;
+    match (role, held.object_type) {
+        ("pg_read_all_data" | "pg_write_all_data", ObjectType::Schema) => {
+            privilege == Privilege::Usage
+        }
+        (
+            _,
+            ObjectType::Schema | ObjectType::Database | ObjectType::Function | ObjectType::Type,
+        ) => false,
+        ("pg_read_all_data", _) => privilege == Privilege::Select,
+        ("pg_write_all_data", _) => matches!(
             privilege,
-            Privilege::Insert | Privilege::Update | Privilege::Delete | Privilege::Usage
+            Privilege::Insert | Privilege::Update | Privilege::Delete
         ),
         _ => false,
     }
@@ -507,7 +539,41 @@ mod tests {
                 .iter()
                 .map(|grantee| (grantee.map(str::to_string), Privilege::Select))
                 .collect(),
+            column_grantees: BTreeSet::new(),
         }
+    }
+
+    const SELECT_TABLE: Held = Held {
+        object_type: ObjectType::Table,
+        privilege: Privilege::Select,
+        columns_only: false,
+    };
+
+    #[test]
+    fn predefined_roles_explain_only_what_they_carry() {
+        let carries = |role: &str, object_type, privilege| {
+            grants_by_itself(
+                role,
+                Held {
+                    object_type,
+                    privilege,
+                    columns_only: false,
+                },
+            )
+        };
+        let read = "pg_read_all_data";
+        let write = "pg_write_all_data";
+        assert!(carries(read, ObjectType::View, Privilege::Select));
+        assert!(carries(read, ObjectType::Sequence, Privilege::Select));
+        assert!(carries(read, ObjectType::Schema, Privilege::Usage));
+        assert!(carries(write, ObjectType::Schema, Privilege::Usage));
+        assert!(carries(write, ObjectType::Sequence, Privilege::Update));
+        assert!(!carries(read, ObjectType::Type, Privilege::Usage));
+        assert!(!carries(read, ObjectType::Sequence, Privilege::Usage));
+        assert!(!carries(read, ObjectType::Table, Privilege::Update));
+        assert!(!carries(write, ObjectType::Table, Privilege::Select));
+        assert!(!carries(write, ObjectType::Schema, Privilege::Create));
+        assert!(!carries("other", ObjectType::Table, Privilege::Select));
     }
 
     #[test]
@@ -527,9 +593,7 @@ mod tests {
             BTreeSet::from(["root".to_string()]),
         );
         let explain = |login: &str, actor: &str, from: &ObjectSources| {
-            roles
-                .explain(login, actor, Privilege::Select, from)
-                .to_string()
+            roles.explain(login, actor, SELECT_TABLE, from).to_string()
         };
         let readers = sources("own", &[Some("own"), Some("readers"), None]);
         assert_eq!(

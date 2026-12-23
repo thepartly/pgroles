@@ -5905,6 +5905,30 @@ mod tests {
     }
 
     #[test]
+    fn undeclared_access_condition_stays_small_across_many_schemas() {
+        let grantees: Vec<_> = (0..20)
+            .map(|role| pgroles_inspect::UndeclaredGrantee {
+                role: format!("{role:0>63}"),
+                can_login: true,
+                access: (0..2500)
+                    .map(|schema| pgroles_inspect::UndeclaredAccess {
+                        schema: Some(format!("{schema:0>63}")),
+                        kind: pgroles_inspect::UndeclaredAccessKind::Table,
+                        privileges: BTreeSet::from(["SELECT".to_string()]),
+                        objects: 1,
+                        example: "orders".to_string(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let message = crate::crd::undeclared_access_condition(&grantees)
+            .message
+            .unwrap();
+        assert!(message.contains("and 2495 more"), "{message}");
+        assert!(message.len() < 10_000, "{} bytes", message.len());
+    }
+
+    #[test]
     fn conflict_detection_ignores_invalid_peer_policies() {
         let resource = valid_role_policy("valid-policy", "analytics", "shared-db-secret");
         let identity = DatabaseIdentity::from_connection("default", &resource.spec.connection);

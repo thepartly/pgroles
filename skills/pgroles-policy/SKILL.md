@@ -271,8 +271,10 @@ Before completing a change:
 1. run `pgroles validate`
 2. render bundles before reviewing their effective policy
 3. inspect `pgroles graph` and the complete SQL diff
-4. read the undeclared-role warning from `diff`: those roles hold access the plan
-   will not change. Declare each with `external: true`, or retire it
+4. read the undeclared-role warning from `diff`: the plan does not revoke
+   that access. Declare each with `external: true` plus the grants, default
+   privileges and memberships it should keep, or retire it, then diff again:
+   `adopt` and `authoritative` can revoke what the declaration leaves out
 5. confirm external roles and referenced undeclared schemas already exist
 6. verify executor authority for each SQL phase: `ADMIN` manages role
    memberships, `INHERIT` makes owner privileges available, and `SET` permits

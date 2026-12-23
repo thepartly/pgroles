@@ -254,3 +254,35 @@ async fn a_shared_snapshot_judges_each_policy_by_its_own_targets() {
         "revoking temporary access must not depend on unrelated objects"
     );
 }
+
+#[tokio::test]
+#[ignore]
+async fn a_granted_type_with_a_leading_underscore_is_seen() {
+    let fixture = Fixture::new("underscore").await;
+    let role = format!("{}_role", fixture.schema);
+    let s = &fixture.schema;
+    fixture
+        .run(&format!(
+            "CREATE TYPE {s}._hidden AS ENUM ('a'); CREATE ROLE {role};
+             REVOKE USAGE ON TYPE {s}._hidden FROM PUBLIC;
+             GRANT USAGE ON TYPE {s}._hidden TO {role};"
+        ))
+        .await;
+    let yaml = format!(
+        "roles: [{{name: {role}}}]
+grants: [{{role: {role}, privileges: [USAGE], object: {{type: type, schema: {s}, name: _hidden}}}}]"
+    );
+    let expanded = expand_manifest(&parse_manifest(&yaml).unwrap()).unwrap();
+    let result = inspect_with_diagnostics(
+        &fixture.pool,
+        &InspectConfig::from_expanded(&expanded, false),
+    )
+    .await;
+    fixture
+        .run(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
+        .await;
+    fixture.drop().await;
+
+    let grants = result.unwrap().graph.grants;
+    assert_eq!(grants.len(), 1, "an unseen grant is planned on every run");
+}

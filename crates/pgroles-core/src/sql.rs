@@ -1029,10 +1029,10 @@ fn sql_object_type_plural(object_type: ObjectType) -> &'static str {
         ObjectType::Table | ObjectType::View | ObjectType::MaterializedView => "TABLES",
         ObjectType::Sequence => "SEQUENCES",
         ObjectType::Function => "ROUTINES",
-        // PostgreSQL has no ALL TYPES IN SCHEMA syntax. Type grants should use
-        // specific object names, not wildcards. If we get here the manifest is
-        // likely misconfigured, but produce the closest valid SQL anyway.
-        ObjectType::Type => "TABLES",
+        // PostgreSQL has no ALL TYPES IN SCHEMA syntax, and manifest validation
+        // rejects a type wildcard. Any keyword it does accept here would grant
+        // on other objects, so render one it refuses.
+        ObjectType::Type => "TYPES",
         // Schema/Database don't use ALL ... IN SCHEMA syntax
         ObjectType::Schema | ObjectType::Database => "TABLES",
     }

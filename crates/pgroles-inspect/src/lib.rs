@@ -157,8 +157,9 @@ pub struct InspectionDiagnostics {
     pub column_level_grants: Vec<ColumnLevelGrantDiagnostic>,
     /// Roles outside the policy that hold direct access in its schemas. Filled
     /// only for a config built with
-    /// [`InspectConfig::reporting_undeclared_access`]. Advisory: pgroles never
-    /// changes the access of a role the policy does not declare.
+    /// [`InspectConfig::reporting_undeclared_access`]. Advisory: a plan never
+    /// revokes these privileges, though it can remove such a role from a role
+    /// the policy manages.
     pub undeclared_grantees: Vec<UndeclaredGrantee>,
 }
 

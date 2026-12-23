@@ -108,7 +108,7 @@ spec:
 | `additive` | Only grant, never revoke — safe for incremental adoption, and it leaves pre-existing role attributes/comments unchanged |
 | `adopt` | Manage declared roles fully, but drop no roles |
 
-No mode changes a role the policy does not name. The `UndeclaredAccess` condition lists those that [hold access in its schemas](/docs/adoption#undeclared-roles).
+No mode revokes privileges from a role the policy does not name, though `adopt` and `authoritative` remove it from roles the policy manages. The `UndeclaredAccess` condition lists those that [hold access in its schemas](/docs/adoption#undeclared-roles).
 
 This is the same behavior as the CLI `--mode` flag. See the [CLI reconciliation modes](/docs/cli#reconciliation-modes) section for detailed semantics.
 

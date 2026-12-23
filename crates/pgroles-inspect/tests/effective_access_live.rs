@@ -298,3 +298,92 @@ async fn wildcards_overloads_and_other_kinds_resolve() {
             .any(|access| access.role == direct && access.route.to_string() == "granted to PUBLIC")
     );
 }
+
+#[tokio::test]
+#[ignore]
+async fn a_type_wildcard_covers_underscored_names_but_not_generated_types() {
+    let fixture = Fixture::new("types").await;
+    fixture
+        .run(
+            "CREATE TYPE $_s.clean AS ENUM ('a'); CREATE TYPE $_s._secret AS ENUM ('a');
+             CREATE TYPE $_s.pair AS (a int); CREATE DOMAIN $_s.code AS text;
+             REVOKE USAGE ON TYPE $_s.clean, $_s._secret, $_s.pair, $_s.code FROM PUBLIC;
+             GRANT USAGE ON TYPE $_s._secret TO $_direct;",
+        )
+        .await;
+    let found = AccessReader::new(&fixture.pool)
+        .await
+        .unwrap()
+        .read(
+            &fixture.target(ObjectType::Type, "*"),
+            &BTreeSet::from([Privilege::Usage]),
+        )
+        .await
+        .unwrap();
+    let holders: BTreeMap<String, Vec<String>> = found
+        .into_iter()
+        .map(|object| {
+            let roles = object
+                .access
+                .into_iter()
+                .filter_map(|access| {
+                    let name = access.role.strip_prefix(&format!("{}_", fixture.prefix))?;
+                    ["direct", "reads_all"]
+                        .contains(&name)
+                        .then(|| name.to_string())
+                })
+                .collect();
+            (object.object.name.unwrap(), roles)
+        })
+        .collect();
+    fixture.drop().await;
+
+    assert_eq!(
+        holders,
+        BTreeMap::from([
+            ("_secret".to_string(), vec!["direct".to_string()]),
+            ("clean".to_string(), vec![]),
+            ("code".to_string(), vec![]),
+            ("pair".to_string(), vec![]),
+        ])
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_route_leads_to_what_actually_gives_the_access() {
+    let fixture = Fixture::new("route").await;
+    fixture
+        .run(
+            "CREATE TYPE $_s.open AS ENUM ('a');
+             GRANT $_readers TO $_column;",
+        )
+        .await;
+    let cards = fixture.target(ObjectType::Table, "cards");
+    let whole = fixture.access(&cards, Privilege::Select).await;
+    let open = fixture
+        .access(&fixture.target(ObjectType::Type, "open"), Privilege::Usage)
+        .await;
+    fixture.run("REVOKE $_readers FROM $_column").await;
+    let columns = fixture.access(&cards, Privilege::Select).await;
+    let readers = fixture.sql("$_readers");
+    let column = fixture.sql("$_column");
+    fixture.drop().await;
+
+    assert!(!whole["column"].columns_only);
+    assert_eq!(
+        whole["column"].route.to_string(),
+        format!("granted to \"{readers}\", via {column} > {readers}"),
+        "a grant on one column does not give the whole table"
+    );
+    assert!(columns["column"].columns_only);
+    assert_eq!(
+        columns["column"].route.to_string(),
+        "granted directly".to_string()
+    );
+    assert_eq!(
+        open["reads_all"].route.to_string(),
+        "granted to PUBLIC".to_string(),
+        "pg_read_all_data gives nothing on types"
+    );
+}

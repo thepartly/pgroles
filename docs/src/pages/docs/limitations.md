@@ -9,7 +9,8 @@ What pgroles does not cover, so you know where the edges of the declared-state m
 
 ## Roles outside the manifest
 
-pgroles never changes a role the manifest does not name. It reports those that
+pgroles never revokes privileges from a role the manifest does not name, though
+it can remove that role from roles the manifest manages. It reports those that
 hold direct access in the managed schemas; see
 [undeclared roles](/docs/adoption#undeclared-roles).
 

@@ -232,3 +232,38 @@ async fn a_shared_read_answers_each_policy_separately() {
         "a read that left a role out cannot answer for a policy that would report it"
     );
 }
+
+#[tokio::test]
+#[ignore]
+async fn a_policy_of_global_defaults_reports_other_holders_of_the_same_defaults() {
+    let fixture = Fixture::new("global").await;
+    fixture
+        .run(
+            "ALTER DEFAULT PRIVILEGES FOR ROLE $_owner GRANT SELECT ON TABLES TO $_app, $_rogue;
+             ALTER DEFAULT PRIVILEGES FOR ROLE $_owner GRANT USAGE ON SEQUENCES TO $_rogue;
+             ALTER DEFAULT PRIVILEGES FOR ROLE $_table_owner GRANT DELETE ON TABLES TO $_rogue;",
+        )
+        .await;
+    let yaml = "roles: [{name: $_owner}, {name: $_app}]
+default_privileges:
+  - owner: $_owner
+    scope: {type: global}
+    grant: [{role: $_app, privileges: [SELECT], on_type: table}]"
+        .replace("$_", &format!("{}_", fixture.prefix));
+    let config = InspectConfig::from_expanded(
+        &expand_manifest(&parse_manifest(&yaml).unwrap()).unwrap(),
+        false,
+    )
+    .reporting_undeclared_access([]);
+    let found = fixture.find(&config).await;
+    fixture.drop().await;
+
+    let rogue = &found["rogue"];
+    assert_eq!(found.len(), 1);
+    assert_eq!(rogue.access.len(), 1, "{rogue}");
+    assert_eq!(
+        rogue.access[0].privileges,
+        BTreeSet::from(["SELECT".to_string()]),
+        "only the declared owner and type are this policy's business"
+    );
+}

@@ -419,7 +419,7 @@ pub async fn fetch_object_inventory(
         FROM pg_type t
         JOIN pg_namespace n ON n.oid = t.typnamespace
         WHERE n.nspname = ANY($1)
-          AND t.typname NOT LIKE '\_%'
+          AND NOT EXISTS (SELECT 1 FROM pg_type element WHERE element.typarray = t.oid)
           AND t.typtype <> 'p'
 
         ORDER BY schema_name, obj_type, object_name
@@ -562,7 +562,7 @@ async fn fetch_object_inventory_for_wildcards(
         JOIN wildcard_scope scope
           ON scope.schema_name = n.nspname
          AND scope.obj_type = 'type'
-        WHERE t.typname NOT LIKE '\_%'
+        WHERE NOT EXISTS (SELECT 1 FROM pg_type element WHERE element.typarray = t.oid)
           AND t.typtype <> 'p'
           AND n.nspname = ANY($12)
 
@@ -1222,7 +1222,7 @@ pub(crate) async fn read_raw_public_privileges(
                     COALESCE(t.typacl, acldefault('T'::"char", t.typowner))
                 ) AS acl
                 WHERE n.nspname = ANY($1)
-                  AND t.typname NOT LIKE '\_%'
+                  AND NOT EXISTS (SELECT 1 FROM pg_type element WHERE element.typarray = t.oid)
                   AND t.typtype <> 'p'
                   AND acl.grantee = 0
                 ORDER BY n.nspname, t.typname
@@ -1621,7 +1621,7 @@ async fn fetch_wildcard_grantability(
         CROSS JOIN LATERAL (
             SELECT pg_has_role(current_user, t.typowner, 'USAGE') AS can_grant_as_owner
         ) owner_grant
-        WHERE t.typname NOT LIKE '\_%'
+        WHERE NOT EXISTS (SELECT 1 FROM pg_type element WHERE element.typarray = t.oid)
           AND t.typtype <> 'p'
           AND n.nspname = ANY($12)
 
@@ -1984,8 +1984,8 @@ async fn fetch_function_privileges(
 /// Fetch privileges on types/domains.
 ///
 /// Uses `pg_type` joined with `pg_namespace`.
-/// We filter out internal/array types (typname not starting with '_',
-/// typtype not 'p' for pseudo-types).
+/// Skips generated array types, which `typarray` on the element type marks (the
+/// leading underscore is only a naming convention), and pseudo-types.
 /// Only explicit ACLs are inspected. NULL ACLs produce no rows.
 /// Owner-grantee entries are kept and tagged (see `fetch_relation_privileges`).
 async fn fetch_type_privileges(
@@ -2008,7 +2008,7 @@ async fn fetch_type_privileges(
         CROSS JOIN LATERAL aclexplode(t.typacl) AS acl
         JOIN pg_roles grantee ON grantee.oid = acl.grantee
         WHERE n.nspname = ANY($1)
-          AND t.typname NOT LIKE '\_%'
+          AND NOT EXISTS (SELECT 1 FROM pg_type element WHERE element.typarray = t.oid)
           AND t.typtype <> 'p'
           AND grantee.rolname = ANY($2)
         "#,

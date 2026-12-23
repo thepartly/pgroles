@@ -2865,15 +2865,17 @@ fn undeclared_access_warning(undeclared: &[pgroles_inspect::UndeclaredGrantee]) 
     }
     let mut warning = format!(
         "Warning: {} role(s) the manifest does not declare hold direct access in the schemas it \
-         manages. pgroles does not change their access:",
+         manages. The plan does not revoke it, but can remove such a role from a role the manifest \
+         declares:",
         undeclared.len()
     );
     for grantee in undeclared {
         let _ = write!(warning, "\n  - {grantee}");
     }
     warning.push_str(
-        "\nTo keep a role that another system manages, declare it with `external: true`. To remove \
-         one, list it under `retirements`. See \
+        "\nTo keep a role, declare it with `external: true` and the grants, default privileges and \
+         memberships it needs, then review the plan: `adopt` and `authoritative` can revoke what \
+         you leave out. To remove one, list it under `retirements`. See \
          https://thepartly.github.io/pgroles/docs/adoption/#undeclared-roles",
     );
     Some(warning)

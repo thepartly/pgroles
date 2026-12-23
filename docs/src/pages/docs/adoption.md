@@ -91,7 +91,7 @@ and its grants, and so does a role someone created by hand.
 hold direct privileges in the schemas it manages:
 
 ```text
-Warning: 2 role(s) the manifest does not declare hold direct access in the schemas it manages. pgroles does not change their access:
+Warning: 2 role(s) the manifest does not declare hold direct access in the schemas it manages. The plan does not revoke it, but can remove such a role from a role the manifest declares:
   - "alice" (can log in): USAGE on schema "app"; DELETE, SELECT on 12 tables in "app" such as invoices
   - "etl_vendor" (can log in): SELECT on table "app".orders
 ```
@@ -99,17 +99,27 @@ Warning: 2 role(s) the manifest does not declare hold direct access in the schem
 The operator reports the same roles in the `UndeclaredAccess` condition, leaving
 out any that another policy on the same database names. `Ready` is not affected.
 
-Decide each role once:
+The privileges in the report stay. Membership is different: if an undeclared
+role belongs to a role the manifest manages, `adopt` and `authoritative` remove
+it from that role, as they do any member the manifest does not list.
 
-| You want to | Declare |
+Decide each role once. `external: true` alone only stops pgroles creating,
+altering or dropping the role. It also makes its access the manifest's business,
+so whatever you leave out can be revoked. Declare each part it should keep:
+
+| It holds | To keep it, declare |
 | --- | --- |
-| Keep a role another system manages, with exactly these grants | `external: true`, and its grants under `grants` |
-| Keep it and whatever it holds | `external: true`, and [preserve its undeclared grants](/docs/manifest-reference#preserving-undeclared-grants) |
-| Take its access away but leave the role | `external: true` and no grants |
-| Remove the role | an entry under [`retirements`](/docs/manifest-reference#retirements) |
+| Privileges on schemas and objects | the grants under `grants`, or [preserve its undeclared grants](/docs/manifest-reference#preserving-undeclared-grants) |
+| Default privileges on future objects | the same rules under `default_privileges` |
+| Membership in a role the manifest manages | the role as a member under `memberships` |
 
-The last two revoke access, in `adopt` or `authoritative` mode for the revokes
-and `authoritative` for the drop. Review the plan first.
+To take its access away but leave the role, declare it `external: true` with
+none of these. To remove the role, add it under
+[`retirements`](/docs/manifest-reference#retirements).
+
+Read the plan from `pgroles diff` before applying. In `adopt` and
+`authoritative` modes it shows every revoke and membership removal; `additive`
+makes none. Only `authoritative` drops a role.
 
 Once the list is empty, keep it empty in CI:
 
@@ -118,7 +128,8 @@ pgroles diff -f pgroles.yaml --database-url $DATABASE_URL --fail-on-undeclared
 ```
 
 The report covers grants on schemas, relations, columns, functions and types,
-and default privileges. It covers the database when the manifest has a database
+and default privileges. In a manifest that names no schema, it covers the global
+default privileges the manifest has rules for. It covers the database when the manifest has a database
 grant. It leaves out `PUBLIC`, an object's owner, superusers and the managed
 services' equivalents, `pg_*` roles, and the role pgroles connects as. Those can
 hold access too, as can members of a role that is reported or declared. To see
