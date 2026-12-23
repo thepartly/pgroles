@@ -623,8 +623,14 @@ pub fn request(
     let mine = requested_by == me;
     let phase = text(request, "/status/phase").unwrap_or_else(|| "Pending".to_string());
     let escalated = requirement(request).as_deref() == Some("Escalated");
+    let decided = decision(request);
+    let is_denied = decided
+        .as_ref()
+        .is_some_and(|found| found["verb"] == "denied");
     let state = match phase.as_str() {
-        "PendingApproval" if decision(request).is_none() => "waiting",
+        // The operator has yet to act on it.
+        "PendingApproval" | "Pending" | "Applying" if is_denied => "denied",
+        "PendingApproval" if decided.is_none() => "waiting",
         "PendingApproval" | "Pending" | "Applying" => "starting",
         "Active" => "active",
         "Revoking" => "ending",
@@ -872,6 +878,16 @@ mod tests {
         assert_eq!(shown("Pending"), (json!("starting"), json!(false)));
         assert_eq!(shown("Applying"), (json!("starting"), json!(true)));
         assert_eq!(shown("Active"), (json!("active"), json!(false)));
+    }
+
+    #[test]
+    fn a_denied_request_never_looks_approved() {
+        for phase in ["Pending", "PendingApproval", "Applying"] {
+            let mut object = resolved("r", phase, "b", true);
+            object["status"]["conditions"] = json!([{"type": "Denied", "status": "True"}]);
+            let shown = request(&object, &[], &[], &[], "ana", None, None);
+            assert_eq!(shown["state"], "denied", "{phase}");
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::model::PUBLIC_ROLE;
 use crate::visual::EdgeKind;
 
 pub use evaluate::{
@@ -162,10 +163,6 @@ struct Edge {
     label: String,
 }
 
-fn is_public(name: &str) -> bool {
-    name.eq_ignore_ascii_case("PUBLIC")
-}
-
 /// Reads the graph in a review file.
 ///
 /// It doesn't say who may use a schema or whether a member may `SET ROLE`, so
@@ -179,7 +176,8 @@ pub fn from_review(file: serde_json::Value) -> Result<AccessMap, NotAReview> {
             .strip_prefix("role:")
             .or_else(|| id.strip_prefix("external:"))
             .unwrap_or(id);
-        (!is_public(name)).then(|| name.to_string())
+        // A role may be called `Public`, so the case matters.
+        (name != PUBLIC_ROLE).then(|| name.to_string())
     };
     let mut memberships = Vec::new();
     let mut schemas: BTreeMap<String, BTreeMap<&'static str, Vec<MapGrant>>> = BTreeMap::new();
@@ -200,15 +198,20 @@ pub fn from_review(file: serde_json::Value) -> Result<AccessMap, NotAReview> {
                 });
             }
             EdgeKind::Grant => {
-                let mut target = edge.target.split(':').skip(1);
-                let kind = match target.next() {
-                    Some("table") => "tables",
-                    Some("view") => "views",
-                    Some("materialized_view") => "materialized views",
-                    _ => continue,
-                };
-                let Some(schema) = target.next() else {
+                // `grant:table:{schema}:*`, where the schema can have a colon.
+                let target = edge.target.strip_prefix("grant:");
+                let Some((kind, schema)) = target
+                    .and_then(|target| target.strip_suffix(":*"))
+                    .and_then(|target| target.split_once(':'))
+                else {
                     continue;
+                };
+                let kind = match kind {
+                    "table" => "tables",
+                    "view" => "views",
+                    "materialized_view" => "materialized views",
+                    "foreign_table" => "foreign tables",
+                    _ => continue,
                 };
                 let grants = schemas.entry(schema.to_string()).or_default();
                 grants.entry(kind).or_default().push(MapGrant {
@@ -223,7 +226,7 @@ pub fn from_review(file: serde_json::Value) -> Result<AccessMap, NotAReview> {
     }
     let mut roles: Vec<MapRole> = nodes
         .into_iter()
-        .filter(|node| !is_public(&node.label))
+        .filter(|node| node.label != PUBLIC_ROLE)
         .filter_map(|node| {
             let is_external = node.kind == "external_principal";
             (is_external || node.kind == "role").then_some(MapRole {

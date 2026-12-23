@@ -156,6 +156,45 @@ fn a_review_file_says_which_role_holds_what() {
     assert!(from_review(json!({"nodes": 1})).is_err());
 }
 
+#[test]
+fn unusual_names_survive_a_review_file() {
+    let manifest = "\
+roles: [{name: Public, login: true}, {name: regular, login: true}]
+grants:
+  - {role: Public, privileges: [SELECT], object: {type: table, schema: vault, name: audit}}
+  - {role: regular, privileges: [SELECT], object: {type: table, schema: 'line:blue', name: t}}
+  - {role: regular, privileges: [INSERT], object: {type: table, schema: line, name: t}}
+  - {role: PUBLIC, privileges: [SELECT], object: {type: view, schema: open, name: v}}
+";
+    let manifest = crate::manifest::parse_manifest(manifest).expect("a manifest");
+    let expanded = crate::manifest::expand_manifest(&manifest).expect("a policy");
+    let graph = crate::model::RoleGraph::from_expanded(&expanded, None).expect("a graph");
+    let file = crate::visual::build_visual_graph(&graph, crate::visual::VisualSource::Desired);
+    let map = from_review(serde_json::to_value(file).expect("JSON")).expect("a review");
+    let mut found = Vec::new();
+    for schema in &map.schemas {
+        for grant in schema.groups.iter().flat_map(|group| &group.grants) {
+            let privileges: Vec<&str> = grant.privileges.iter().map(String::as_str).collect();
+            let to = grant.role.as_deref();
+            found.push((schema.name.as_str(), to, privileges.join(" ")));
+        }
+    }
+    found.sort();
+    let expected = [
+        ("line", Some("regular"), "INSERT"),
+        ("line:blue", Some("regular"), "SELECT"),
+        ("open", None, "SELECT"),
+        ("vault", Some("Public"), "SELECT"),
+    ];
+    assert_eq!(
+        found,
+        expected.map(|(s, to, what)| (s, to, what.to_string()))
+    );
+    let names: Vec<_> = Access::new(map).view().logins;
+    let names: Vec<_> = names.iter().map(|login| login.name.as_str()).collect();
+    assert_eq!(names, ["Public", "regular"]);
+}
+
 fn control(map: AccessMap) -> Control {
     let why = Access::new(map).explain(0, 0, None, Lens::Control);
     why.expect("a report").control

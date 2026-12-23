@@ -482,7 +482,7 @@ const drawPlan = () => {
   const isPast = plan.state === 'past';
   $('plan').replaceChildren(h('div.detail', {},
     h('div', {}, h('h2', {}, plan.policy), plan.candidate && h('p.soft', {}, 'Proposal ' + plan.candidate)),
-    h('p.say', {}, isPast ? `${PHASES[plan.phase] ?? plan.phase}${plan.appliedAt ? ', ' + clock(plan.appliedAt) : ''}.` : plan.effect),
+    h('p.say', {}, isPast ? `${plan.phase === 'Pending' && plan.decision ? 'The operator has yet to act on the decision' : PHASES[plan.phase] ?? plan.phase}${plan.appliedAt ? ', ' + clock(plan.appliedAt) : ''}.` : plan.effect),
     plan.decision && drawDecision(plan.decision),
     plan.superseded && h('p.note', {}, plan.superseded),
     plan.error && h('p.note.warn', {}, plan.error),
@@ -584,12 +584,13 @@ const drawRequest = request => {
     request.error && h('p.note.warn', {}, request.error),
     drawKept(request),
     request.deleting ? h('p.soft', {}, 'The operator is taking it back')
+      : state === 'denied' ? h('p.soft', {}, request.mayBeInEffect ? 'The access may be in effect until the operator takes it back' : 'It was not granted. The operator has yet to close the request')
       : state === 'starting' ? h('p.soft', {}, request.mayBeInEffect ? `${request.error ? 'The operator has not finished granting it' : 'The operator is granting it'}. The access may already be in effect` : request.phase === 'Pending' ? 'Not granted yet. The operator is working out the access' : 'Approved, but not granted yet')
       : state === 'ending' ? h('p.soft', {}, 'The time is over. The operator is taking it back') : null,
     !request.deleting && h('div.actions', {},
       isWaiting && !request.refused && h('button.go', { id: 'approve-' + name, onclick: () => decideRequest(request, true) }, 'Approve…'),
       isWaiting && !request.mine && !request.refused && h('button', { id: 'deny-' + name, onclick: () => decideRequest(request, false) }, 'Deny…'),
-      request.mayDelete && (request.mine || isActive) && state !== 'ending' && h('button', { id: 'end-' + name, onclick: () => endRequest(request) }, isActive ? 'End now…' : 'Withdraw…'),
+      request.mayDelete && (request.mine || isActive) && !['ending', 'denied'].includes(state) && h('button', { id: 'end-' + name, onclick: () => endRequest(request) }, isActive ? 'End now…' : 'Withdraw…'),
       isWaiting && request.refused && h('p.small.soft', {}, request.refused)));
 };
 const ENDS = { Ended: 'Ended', Denied: 'Denied', Cancelled: 'Cancelled', ApprovalExpired: 'Nobody decided in time', Revoked: 'Revoked', Failed: 'Failed' };
@@ -603,15 +604,17 @@ const drawPast = request => h('div.past', {},
 const drawRequests = () => {
   const list = all.requests.items;
   const of = (...states) => list.filter(({ state }) => states.includes(state)).sort(newest('created'));
-  const waiting = of('waiting'), coming = of('starting'), going = of('active', 'ending'), past = of('past').sort(newest('endedAt', 'created'));
+  const waiting = of('waiting'), coming = of('starting'), denied = of('denied'), going = of('active', 'ending'), past = of('past').sort(newest('endedAt', 'created'));
+  const isOpen = list.some(({ state }) => state !== 'past');
   const group = (title, some, one) => some.length > 0 && h('section.group', {}, h('h3', {}, title), some.map(one));
   $('requests').replaceChildren(...[missing(all.requests),
     group('Waiting for approval', waiting, drawRequest),
     group('Activation pending', coming, drawRequest),
+    group('Being denied', denied, drawRequest),
     group('Access right now', going, drawRequest),
-    !all.requests.missing && !waiting.length && !coming.length && !going.length && h('div.panel.empty', {}, h('h2', {}, 'Nobody has temporary access'), h('p.soft', {}, `Nothing is waiting for approval in ${space} either.`)),
+    !all.requests.missing && !isOpen && h('div.panel.empty', {}, h('h2', {}, 'Nobody has temporary access'), h('p.soft', {}, `Nothing is waiting for approval in ${space} either.`)),
     group('Earlier', past.slice(0, 20), drawPast)].filter(Boolean));
-  if (!waiting.length && !coming.length && !going.length && past.length) $('requests').firstElementChild.style.marginBottom = '22px';
+  if (!isOpen && past.length) $('requests').firstElementChild.style.marginBottom = '22px';
 };
 
 /** `uid` and `generation` are of the policy as it was when it was chosen. */
