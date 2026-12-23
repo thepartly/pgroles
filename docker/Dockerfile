@@ -23,7 +23,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/build/target \
     cargo build --release --package pgroles-cli && \
-    install -Dm755 /build/target/release/pgroles /out/pgroles
+    install -Dm755 /build/target/release/pgroles /out/pgroles && \
+    install -Dm755 /build/target/release/kubectl-pgroles /out/kubectl-pgroles
 
 FROM base AS builder-operator
 ARG OPERATOR_FEATURES=""

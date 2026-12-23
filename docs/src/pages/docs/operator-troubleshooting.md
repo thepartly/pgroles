@@ -372,9 +372,9 @@ explicitly because that inference is deprecated.
 If policy or database state changed after review, the approved plan may become
 `Superseded`. Review and approve the newly referenced plan. If a plan was
 rejected, its replacement is created on the next reconcile rather than in the
-same cycle. Reject a plan by writing a terminal `Denied` condition and
-`decidedBy` to its status subresource; see [plan and
-approval](/docs/operator-plan-approval#deciding-a-plan) for the exact command
+same cycle. Reject a plan with [`kubectl pgroles deny`](/docs/kubectl-plugin), or
+by writing a terminal `Denied` condition and `decidedBy` to its status
+subresource; see [plan and approval](/docs/operator-plan-approval#deciding-a-plan) for the exact command
 and the full lifecycle.
 
 A superseded plan names its cause in the `Superseded=True` condition message —
