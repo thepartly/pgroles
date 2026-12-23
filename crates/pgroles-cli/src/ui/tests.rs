@@ -33,9 +33,15 @@ fn cluster() -> Cluster {
         }),
     );
     request.value["metadata"]["uid"] = json!("uid-incident-1");
+    let spec = json!({"spec": {"postgresPolicyRef": {"name": "orders"}}});
+    let access = object("ephemeralaccesspolicies", "shop", "incident", 60, spec);
     Cluster {
         user: "ana".to_string(),
-        objects: vec![plan("shop", PLAN, "orders", 60, SQL, json!({})), request],
+        objects: vec![
+            plan("shop", PLAN, "orders", 60, SQL, json!({})),
+            request,
+            access,
+        ],
         ..Default::default()
     }
 }
@@ -431,8 +437,7 @@ async fn a_request_can_be_denied_before_it_is_resolved() {
 #[tokio::test]
 async fn a_new_request_is_made_as_the_caller() {
     let page = Page::new(cluster()).await;
-    let new =
-        json!({"policy": "incident", "subject": "ana", "duration": " ", "requestedBy": "ben"});
+    let new = json!({"policy": "incident", "policyUid": "uid-incident", "policyGeneration": 1, "subject": "ana", "duration": " ", "requestedBy": "ben"});
     let (code, body) = page.call("POST", "shop/requests", new).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     let body: Value = serde_json::from_str(&body).expect("JSON");
@@ -449,11 +454,26 @@ async fn a_new_request_is_made_as_the_caller() {
     );
 }
 
+#[tokio::test]
+async fn a_request_for_a_policy_that_was_replaced_is_not_made() {
+    let page = Page::new(cluster()).await;
+    for (uid, generation) in [("recreated", 1), ("uid-incident", 2)] {
+        let new = json!({
+            "policy": "incident", "policyUid": uid, "policyGeneration": generation, "subject": "ana",
+        });
+        let (code, body) = page.call("POST", "shop/requests", new).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    }
+    assert_eq!(page.cluster.lock().expect("no panics").made, 0);
+}
+
 /// PostgreSQL has room for both `ben` and `"ben "`.
 #[tokio::test]
 async fn the_role_of_a_new_request_is_kept_as_it_was_typed() {
     let page = Page::new(cluster()).await;
-    let new = json!({"policy": "incident", "subject": "ben "});
+    let new = json!({
+        "policy": "incident", "policyUid": "uid-incident", "policyGeneration": 1, "subject": "ben ",
+    });
     let (code, body) = page.call("POST", "shop/requests", new).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     let body: Value = serde_json::from_str(&body).expect("JSON");

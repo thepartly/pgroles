@@ -611,8 +611,13 @@ async fn decide_request(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct NewRequest {
     policy: String,
+    /// The version of the policy that was on the page. The request itself can
+    /// only name it, and another one may have the name by now.
+    policy_uid: String,
+    policy_generation: i64,
     subject: String,
     #[serde(default)]
     duration: String,
@@ -625,6 +630,18 @@ async fn create_request(
     Path(namespace): Path<String>,
     Json(new): Json<NewRequest>,
 ) -> Answer {
+    let policy = ui
+        .caller
+        .api(ACCESS_POLICIES, &namespace)
+        .get(&new.policy)
+        .await?;
+    if policy.metadata.uid.as_ref() != Some(&new.policy_uid)
+        || policy.metadata.generation != Some(new.policy_generation)
+    {
+        return Err(Refused::changed(
+            "This access policy is not what you looked at. Choose it again. Nothing was asked for.",
+        ));
+    }
     let mut spec = json!({
         "accessPolicyRef": {"name": new.policy},
         "subject": {"role": new.subject},

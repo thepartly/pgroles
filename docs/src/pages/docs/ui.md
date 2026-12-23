@@ -115,7 +115,9 @@ It also makes sure you decide what you read:
   duration and the database's identity.
 
 Role names are sent exactly as you type them. PostgreSQL treats `ben` and
-`"ben "` as different roles, so the page puts unusual names in quotes.
+`"ben "` as different roles, so the page puts unusual names in quotes. If an
+access policy is changed or replaced while you fill in a request for it, you
+have to choose it again.
 
 ## Permissions
 
