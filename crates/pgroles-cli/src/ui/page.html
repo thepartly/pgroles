@@ -212,7 +212,7 @@ const named = name => h('span.name', {}, /^[\w$.@-]+$/.test(name) ? name : quote
 const ago = time => h('span', { data: { ago: Date.parse(time) }, title: new Date(time).toLocaleString() });
 const clock = time => new Date(time).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 /** Joins text or elements, as `a, b and c`. */
-const and = words => words.flatMap((word, i) => [i && (i === words.length - 1 ? ' and ' : ', '), word]).filter(Boolean);
+const listed = words => words.flatMap((word, i) => [i && (i === words.length - 1 ? ' and ' : ', '), word]).filter(Boolean);
 const tick = () => {
   const now = Date.now();
   for (const el of document.querySelectorAll('[data-ago]')) {
@@ -448,7 +448,7 @@ const drawPlan = () => {
 const roles = request => {
   const edges = request.bundle ? request.bundle.memberships
     : all.accessPolicies.items.find(({ name }) => name === request.policy)?.memberships ?? [];
-  return edges.length ? and(edges.map(({ role }) => named(role))) : [request.policy];
+  return edges.length ? listed(edges.map(({ role }) => named(role))) : [request.policy];
 };
 const length = request => Number.isNaN(seconds(request.duration)) ? request.duration : exact(seconds(request.duration));
 const HOW = {
@@ -464,8 +464,14 @@ const drawBundle = ({ database, databaseUid, fingerprint, existingLogin, subject
     fingerprint && [h('dt', {}, 'Database identity'), h('dd.mono', {}, fingerprint)],
     existingLogin && [h('dt', {}, 'Login'), h('dd', {}, `Must be the existing login with OID ${subjectOid ?? 'not recorded'}`)],
     hash && [h('dt', {}, 'Bundle'), h('dd.mono', {}, hash)])];
+/** Which memberships give nothing until SET ROLE, for one line. */
+const onlySwitched = ({ memberships }) => {
+  const switched = memberships.filter(({ inherit }) => !inherit);
+  if (!switched.length) return null;
+  return switched.length === memberships.length ? ', only after SET ROLE' : [', ', ...listed(switched.map(({ role }) => named(role))), ' only after SET ROLE'];
+};
 const drawKept = ({ retained }) => retained.length > 0 && h('p.note.warn', {},
-  'Still in place, as the policy gives it too: ', and(retained.map(({ role, member }) => h('span', {}, named(role), ' for ', named(member)))), '.');
+  'Still in place, as the policy gives it too: ', listed(retained.map(({ role, member }) => h('span', {}, named(role), ' for ', named(member)))), '.');
 const decideRequest = (request, approved) => confirm({
   title: approved ? ['Approve ', ...roles(request), ' for ', named(request.subject), '?'] : `Deny the request by ${request.requestedBy}?`,
   body: [approved && h('p', {}, `It lasts ${length(request)}, starting when the operator grants it. The operator then takes it back.`),
@@ -500,7 +506,7 @@ const drawRequest = request => {
       isActive && until && h('span.left', { data: { until: Date.parse(until) }, title: 'Ends ' + clock(until) })),
     isActive && until && h('div.meter', { 'aria-hidden': true }, h('i', { data: { start: Date.parse(request.activatedAt), end: Date.parse(until) } })),
     request.bundle && h('p.small.soft', {}, `On the database of ${request.bundle.database ?? 'a policy that this page can’t find'}`,
-      request.bundle.memberships.some(({ inherit }) => !inherit) && ', only after SET ROLE'),
+      onlySwitched(request.bundle)),
     request.justification && h('p', {}, request.justification),
     h('p.small.soft', {}, 'Asked by ', request.requestedBy, ' ', ago(request.created), isWaiting && until && [', lapses in ', h('span', { data: { until: Date.parse(until) } })]),
     request.escalated && isWaiting && h('p.note.warn', {}, `${request.requestedBy} doesn’t hold the use verb for ${request.policy}. Approving makes an exception.`),
@@ -537,8 +543,14 @@ const drawRequests = () => {
   if (!waiting.length && !going.length && past.length) $('requests').firstElementChild.style.marginBottom = '22px';
 };
 
-const ask = { policy: '', duration: '' };
-const askPolicy = () => all.accessPolicies.items.find(({ name }) => name === ask.policy);
+/** `uid` and `generation` are of the policy as it was when it was chosen. */
+const ask = { policy: '', uid: null, generation: null, duration: '' };
+/** The chosen policy, unless it has been changed or replaced since. */
+const askPolicy = () => all.accessPolicies.items.find(({ name, uid, generation }) => name === ask.policy && uid === ask.uid && generation === ask.generation);
+const chooseAccess = policy => {
+  Object.assign(ask, { policy: policy?.name ?? '', uid: policy?.uid, generation: policy?.generation, duration: '' });
+  $('ask-duration').value = '';
+};
 const PRESETS = ['15m', '30m', '1h', '4h'];
 let sending = false;
 const syncAsk = () => {
@@ -549,13 +561,13 @@ const syncAsk = () => {
   $('ask-name').hidden = !subject || named(subject).textContent === subject;
   $('ask-name').replaceChildren('This asks for the role ', h('b.name', {}, quoted(subject)), subject !== subject.trim() ? ', including the space around it.' : ', exactly as written here.');
   if (!policy) {
-    $('ask-about').textContent = ask.policy ? `${ask.policy} is no longer here. Choose what to ask for again.` : '';
+    $('ask-about').textContent = ask.policy ? `${ask.policy} was changed or removed. Choose what to ask for again.` : '';
     $('ask-outcome').textContent = 'Choose what to ask for.';
     for (const button of $('ask-presets').children) button.disabled = true;
     $('ask-go').disabled = true;
     return;
   }
-  $('ask-about').replaceChildren(policy.description ? policy.description + ' ' : '', 'Gives ', ...and(policy.memberships.map(({ role, inherit }) => h('span', {}, named(role), !inherit && ' (with SET ROLE)'))), ` on ${policy.database}.`);
+  $('ask-about').replaceChildren(policy.description ? policy.description + ' ' : '', 'Gives ', ...listed(policy.memberships.map(({ role, inherit }) => h('span', {}, named(role), !inherit && ' (with SET ROLE)'))), ` on ${policy.database}.`);
   const max = seconds(policy.maximumDuration), typed = ask.duration || policy.defaultDuration || '', lasts = seconds(typed);
   for (const button of $('ask-presets').children) {
     button.disabled = seconds(button.textContent) > max;
@@ -576,23 +588,23 @@ const drawAsk = () => {
   const policies = all.accessPolicies.items;
   // Only a first choice is made here. If the chosen one is gone, another must
   // not take its place under what was already typed.
-  if (!ask.policy) ask.policy = (policies.find(({ unavailable }) => !unavailable) ?? policies[0])?.name ?? '';
-  $('ask-policy').replaceChildren(...(askPolicy() ? [] : [h('option', { value: ask.policy, selected: true, disabled: true }, 'Choose…')]), ...policies.map(({ name, displayName }) => h('option', { value: name, selected: name === ask.policy }, displayName ? `${displayName} (${name})` : name)));
+  if (!ask.policy) chooseAccess(policies.find(({ unavailable }) => !unavailable) ?? policies[0]);
+  $('ask-policy').replaceChildren(...(askPolicy() ? [] : [h('option', { value: '', selected: true, disabled: true }, 'Choose…')]), ...policies.map(({ name, displayName }) => h('option', { value: name, selected: name === askPolicy()?.name }, displayName ? `${displayName} (${name})` : name)));
   $('ask-subjects').replaceChildren(...(askPolicy()?.subjects ?? []).map(value => h('option', { value })));
   syncAsk();
 };
 $('ask-presets').append(...PRESETS.map(text => h('button', { type: 'button', onclick: () => { ask.duration = text; $('ask-duration').value = ''; syncAsk(); } }, text)));
-$('ask-policy').onchange = event => { Object.assign(ask, { policy: event.target.value, duration: '' }); $('ask-duration').value = ''; drawAsk(); };
+$('ask-policy').onchange = event => { chooseAccess(all.accessPolicies.items.find(({ name }) => name === event.target.value)); drawAsk(); };
 $('ask-subject').oninput = () => syncAsk();
 $('ask-duration').oninput = event => { ask.duration = event.target.value.replaceAll(' ', ''); syncAsk(); };
 $('ask').addEventListener('submit', async event => {
   event.preventDefault();
-  if (sending) return;
+  if (sending || !askPolicy()) return;
   sending = true;
   $('ask-refused').hidden = true;
   syncAsk();
   try {
-    await call('POST', at(space, 'requests'), { policy: ask.policy, subject: $('ask-subject').value, duration: ask.duration, justification: $('ask-why').value });
+    await call('POST', at(space, 'requests'), { policy: ask.policy, policyUid: ask.uid, policyGeneration: ask.generation, subject: $('ask-subject').value, duration: ask.duration, justification: $('ask-why').value });
     $('ask-why').value = '';
     tell('Asked');
   } catch (error) {
@@ -653,7 +665,7 @@ $('namespace').onchange = event => {
   chosen = null;
   all = null;
   // A role that was typed for one database may exist in another too.
-  Object.assign(ask, { policy: '', duration: '' });
+  chooseAccess(null);
   $('ask').reset();
   $('ask-refused').hidden = true;
   drawTabs();
