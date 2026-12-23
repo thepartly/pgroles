@@ -1,6 +1,6 @@
 ---
 title: Review in a terminal
-description: Install the kubectl pgroles plugin to read, approve and deny plans without a browser.
+description: Install the kubectl pgroles plugin to read and decide plans without a browser.
 ---
 
 Read a plan's SQL and decide it from the command line, or from a script. {% .lead %}
@@ -8,7 +8,7 @@ Read a plan's SQL and decide it from the command line, or from a script. {% .lea
 ---
 
 The `kubectl pgroles` plugin acts on the cluster as you, with your kubeconfig.
-It installs nothing in the cluster and has no permissions of its own.
+It installs nothing in the cluster and can do only what you can do.
 
 ## Install
 
@@ -87,7 +87,7 @@ record any name as the decider, with or without this plugin. See [Who may
 decide](/docs/operator-plan-approval#who-may-decide).
 {% /callout %}
 
-## Permissions
+## What approvers need
 
 `pgroles-plan-approver` covers reading and deciding plans. Large plans keep their
 SQL in a ConfigMap, which that role can't read, so approvers of large plans also
