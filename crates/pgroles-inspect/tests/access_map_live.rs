@@ -23,7 +23,7 @@ const PRIVILEGES: [&str; 7] = [
 fn ask_pgroles(map: &AccessMap) -> BTreeSet<String> {
     let access = Access::new(map.clone());
     let view = access.view();
-    let ours = |name: &str| name.starts_with("map_");
+    let ours = |name: &str| name.starts_with("map_") || name == "public";
     let names = PRIVILEGES.map(|name| (name, bits::of(name)));
     let mut facts = BTreeSet::new();
     for (l, login) in view.logins.iter().enumerate() {
@@ -179,13 +179,29 @@ async fn make_up(conn: &mut PgConnection, dice: &mut StdRng, has_options: bool) 
     }
     let reader = role(dice);
     run(conn, &format!("GRANT pg_read_all_data TO {reader}")).await;
-    for schema in ["map_a", "map_b", "map_c"] {
-        let owner = role(dice);
-        run(
-            conn,
-            &format!("CREATE SCHEMA {schema} AUTHORIZATION {owner}"),
-        )
-        .await;
+    // From PostgreSQL 15 the schema public belongs to whoever owns the database,
+    // through pg_database_owner. Before, everyone could create tables in it.
+    let database_owner = role(dice);
+    run(
+        conn,
+        &format!(
+            "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I OWNER TO {database_owner}', \
+             current_database()); END $$"
+        ),
+    )
+    .await;
+    if dice.random_bool(0.3) {
+        run(conn, "REVOKE ALL ON SCHEMA public FROM PUBLIC").await;
+    }
+    for schema in ["map_a", "map_b", "map_c", "public"] {
+        if schema != "public" {
+            let owner = role(dice);
+            run(
+                conn,
+                &format!("CREATE SCHEMA {schema} AUTHORIZATION {owner}"),
+            )
+            .await;
+        }
         for _ in 0..5 {
             let to = grantee(dice);
             let what = ["USAGE", "USAGE", "CREATE, USAGE", "CREATE"][dice.random_range(0..4)];
@@ -246,7 +262,7 @@ async fn ask_postgres(
     // The tables that the map says someone could create, created by them.
     for schema in &map.schemas {
         let name = &schema.name;
-        if !name.starts_with("map_") {
+        if !name.starts_with("map_") && name != "public" {
             continue;
         }
         for new in &schema.future {
@@ -266,7 +282,7 @@ async fn ask_postgres(
          WHERE rolname ~ '^map_' AND rolcanlogin AND NOT rolsuper";
     let tables = "SELECT c.oid, n.oid AS schema, n.nspname || '.' || c.relname AS name, c.relowner \
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-         WHERE n.nspname ~ '^map_' AND c.relkind = 'r'";
+         WHERE n.nspname ~ '^(map_|public$)' AND c.relkind = 'r'";
     let privileges = PRIVILEGES.join("','");
     let columns = "p IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES') \
          AND has_any_column_privilege(a.oid, t.oid, p)";
@@ -299,11 +315,11 @@ async fn ask_postgres(
         ),
         format!(
             "SELECT a.rolname || ' owns ' || n.nspname FROM ({logins}) a, pg_namespace n \
-             WHERE n.nspname ~ '^map_' AND pg_has_role(a.oid, n.nspowner, 'USAGE')"
+             WHERE n.nspname ~ '^(map_|public$)' AND pg_has_role(a.oid, n.nspowner, 'USAGE')"
         ),
         format!(
             "SELECT a.rolname || ' creates in ' || n.nspname FROM ({logins}) a, pg_namespace n \
-             WHERE n.nspname ~ '^map_' AND has_schema_privilege(a.oid, n.oid, 'CREATE')"
+             WHERE n.nspname ~ '^(map_|public$)' AND has_schema_privilege(a.oid, n.oid, 'CREATE')"
         ),
     ] {
         found.extend(facts(conn, &sql).await);

@@ -159,7 +159,7 @@ async fn read_memberships(
         member: owner.to_string(),
         role: "pg_database_owner".to_string(),
         inherit: true,
-        set: false,
+        set: true,
         admin: false,
     });
     Ok(memberships)
