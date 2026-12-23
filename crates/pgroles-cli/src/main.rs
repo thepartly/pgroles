@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -10,15 +9,15 @@ use clap::{Parser, Subcommand};
 use kube::api::{ApiResource, DynamicObject, Patch, PatchParams};
 use kube::core::GroupVersionKind;
 use kube::{Api, Client};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
 use tracing::{info, warn};
 
+use pgroles_cli::database::{self, DatabaseAuth};
 use pgroles_cli::{
     PlanSummary, candidate, format_bundle_plan_json, format_bundle_validation_result,
     format_managed_scope_summary, format_plan_json, format_plan_sql_with_context,
     format_rendered_bundle, format_role_graph_summary, format_validation_result,
-    inject_password_changes, read_manifest_file, resolve_passwords, validate_bundle_file,
+    inject_password_changes, read_manifest_file, resolve_passwords, ui, validate_bundle_file,
     validate_manifest,
 };
 use pgroles_core::diff::{ReconciliationMode, additive_ignores_absence_assertions, plan_changes};
@@ -59,11 +58,6 @@ struct DatabaseArgs {
     /// Obtain a short-lived password from a token provider.
     #[arg(long, value_enum, env = "PGROLES_DATABASE_AUTH")]
     auth: Option<DatabaseAuth>,
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum DatabaseAuth {
-    AzureWorkloadIdentity,
 }
 
 #[derive(Subcommand)]
@@ -242,11 +236,19 @@ enum Commands {
     /// Deciding a plan is deliberately not here: a decision is a status write
     /// gated by admission so `decidedBy` records an authenticated identity, and
     /// a CLI verb would blur who authenticated it. Approve and reject with
-    /// `kubectl` — see the plan-approval docs.
+    /// `kubectl` or `pgroles ui` — see the plan-approval docs.
     Candidate {
         #[command(subcommand)]
         command: CandidateCommands,
     },
+
+    /// Serve a page on this machine to review plans and handle temporary
+    /// access.
+    ///
+    /// It acts on the cluster as you, with your kubeconfig, and adds nothing
+    /// to it. RBAC and the admission policies decide what you may do, as they
+    /// do for `kubectl`.
+    Ui(ui::Options),
 
     /// Visualize the role graph structure.
     ///
@@ -579,6 +581,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     candidate::cmd_diff(&name, &namespace).await?
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Ui(options) => {
+            ui::cmd_ui(&options).await?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Graph { source } => match source {
@@ -2372,29 +2378,7 @@ fn write_output(content: &str, output: Option<&Path>) -> Result<()> {
 
 async fn connect_db(connection: &DatabaseArgs) -> Result<PgPool> {
     info!("connecting to database");
-    // The CLI is a one-shot tool, so prefer a single pooled connection. This
-    // avoids hopping across different backends when a hostname resolves to
-    // multiple PostgreSQL servers.
-    let options = match connection.auth {
-        None => PgConnectOptions::from_str(&connection.database_url)
-            .context("invalid PostgreSQL connection URL")?,
-        Some(DatabaseAuth::AzureWorkloadIdentity) => {
-            let options =
-                pgroles_inspect::azure_auth::connection_options(&connection.database_url)?;
-            let config = pgroles_inspect::azure_auth::WorkloadIdentityConfig::from_env()
-                .context("invalid Azure Workload Identity configuration")?;
-            let token = pgroles_inspect::azure_auth::AzureTokenSource::new(config)
-                .fetch()
-                .await
-                .context("could not acquire Azure PostgreSQL access token")?;
-            options.password(&token.value)
-        }
-    };
-    PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .context("failed to connect to database")
+    database::connect(&connection.database_url, connection.auth).await
 }
 
 #[derive(Debug, Clone)]

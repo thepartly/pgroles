@@ -208,6 +208,8 @@ value.
 
 ## Create a request
 
+Use the form in [`pgroles ui`](/docs/ui), or create the object yourself:
+
 ```yaml
 apiVersion: pgroles.io/v1alpha1
 kind: EphemeralAccessRequest
@@ -250,7 +252,8 @@ can create requests.
 
 `approval.mode: Required` waits for one terminal `Approved=True` or
 `Denied=True` condition. An approval must attest to the exact resolved bundle
-hash and duration. The condition and `status.decidedBy` are recorded together:
+hash and duration. [`pgroles ui`](/docs/ui) fills these in from the request you
+read. The condition and `status.decidedBy` are recorded together:
 
 ```json
 [
