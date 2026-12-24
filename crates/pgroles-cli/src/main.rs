@@ -12,6 +12,7 @@ use kube::{Api, Client};
 use sqlx::{PgPool, Row};
 use tracing::{info, warn};
 
+use pgroles_cli::cluster::client_in;
 use pgroles_cli::database::{self, DatabaseAuth};
 use pgroles_cli::{
     PlanSummary, candidate, format_bundle_plan_json, format_bundle_validation_result,
@@ -214,9 +215,10 @@ enum Commands {
         /// Resource to reconcile, either NAME or postgrespolicy/NAME.
         resource: String,
 
-        /// Kubernetes namespace containing the PostgresPolicy.
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
+        /// Kubernetes namespace containing the PostgresPolicy. Defaults to
+        /// the kubeconfig context's namespace.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
 
         /// Wait until the operator has run this request. Succeeds once
         /// status.lastHandledReconcileAt reflects it; fails with the Ready
@@ -233,10 +235,8 @@ enum Commands {
     /// Work with PostgresPolicyCandidates: propose content, review what the
     /// operator planned for it, and read the SQL approving it would run.
     ///
-    /// Deciding a plan is deliberately not here: a decision is a status write
-    /// gated by admission so `decidedBy` records an authenticated identity, and
-    /// a CLI verb would blur who authenticated it. Approve and reject with
-    /// `kubectl` or `pgroles ui` — see the plan-approval docs.
+    /// Decide a plan with `kubectl pgroles approve` or `kubectl pgroles deny`,
+    /// or with `pgroles ui`.
     Candidate {
         #[command(subcommand)]
         command: CandidateCommands,
@@ -307,9 +307,10 @@ enum CandidateCommands {
         #[arg(long)]
         replaces: Option<String>,
 
-        /// Kubernetes namespace.
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
+        /// Kubernetes namespace. Defaults to the kubeconfig context's
+        /// namespace.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
     },
 
     /// List the candidates filed against a policy.
@@ -318,9 +319,10 @@ enum CandidateCommands {
         #[arg(long)]
         policy: String,
 
-        /// Kubernetes namespace.
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
+        /// Kubernetes namespace. Defaults to the kubeconfig context's
+        /// namespace.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
     },
 
     /// Show one candidate in detail: its plan, the plan's decision and decider,
@@ -329,9 +331,10 @@ enum CandidateCommands {
         /// Name of the PostgresPolicyCandidate.
         name: String,
 
-        /// Kubernetes namespace.
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
+        /// Kubernetes namespace. Defaults to the kubeconfig context's
+        /// namespace.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
     },
 
     /// Show the reviewed plan's SQL — what approving this candidate would mean.
@@ -339,9 +342,10 @@ enum CandidateCommands {
         /// Name of the PostgresPolicyCandidate.
         name: String,
 
-        /// Kubernetes namespace.
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
+        /// Kubernetes namespace. Defaults to the kubeconfig context's
+        /// namespace.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
     },
 }
 
@@ -554,7 +558,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             wait,
             timeout,
         } => {
-            cmd_reconcile(&resource, &namespace, wait, &timeout).await?;
+            cmd_reconcile(&resource, namespace.as_deref(), wait, &timeout).await?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::RenderBundle {
@@ -570,15 +574,18 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     file,
                     replaces,
                     namespace,
-                } => candidate::cmd_create(&policy, &file, replaces.as_deref(), &namespace).await?,
+                } => {
+                    candidate::cmd_create(&policy, &file, replaces.as_deref(), namespace.as_deref())
+                        .await?
+                }
                 CandidateCommands::List { policy, namespace } => {
-                    candidate::cmd_list(&policy, &namespace).await?
+                    candidate::cmd_list(&policy, namespace.as_deref()).await?
                 }
                 CandidateCommands::Status { name, namespace } => {
-                    candidate::cmd_status(&name, &namespace).await?
+                    candidate::cmd_status(&name, namespace.as_deref()).await?
                 }
                 CandidateCommands::Diff { name, namespace } => {
-                    candidate::cmd_diff(&name, &namespace).await?
+                    candidate::cmd_diff(&name, namespace.as_deref()).await?
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -796,11 +803,15 @@ fn handled_reconcile_at_least(handled: &str, requested: &str) -> Result<bool> {
     Ok(handled >= requested)
 }
 
-async fn cmd_reconcile(resource: &str, namespace: &str, wait: bool, timeout: &str) -> Result<()> {
+async fn cmd_reconcile(
+    resource: &str,
+    namespace: Option<&str>,
+    wait: bool,
+    timeout: &str,
+) -> Result<()> {
     let target = parse_reconcile_target(resource)?;
-    let client = Client::try_default()
-        .await
-        .context("failed to create Kubernetes client")?;
+    let (client, namespace) = client_in(namespace).await?;
+    let namespace = namespace.as_str();
     let policies = match target.kind {
         ReconcileTargetKind::PostgresPolicy => postgres_policy_api(client, namespace),
     };

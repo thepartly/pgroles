@@ -345,6 +345,7 @@ jobs:
           ARCHIVE="pgroles-${TAG}-${{ matrix.target }}"
           mkdir -p "${ARCHIVE}"
           cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "${ARCHIVE}/"
+          cp "target/${{ matrix.target }}/release/kubectl-pgroles" "${ARCHIVE}/"
           cp README.md LICENSE* "${ARCHIVE}/" 2>/dev/null || true
           cp -R skills "${ARCHIVE}/"
           tar czf "${ARCHIVE}.tar.gz" "${ARCHIVE}"

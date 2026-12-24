@@ -146,7 +146,8 @@ produce either.
 
 Approve exactly the plan you reviewed. The decision is a terminal condition on
 the plan's status, written together with the identity that decided — the two
-must land in one write, and neither can be changed afterwards:
+must land in one write, and neither can be changed afterwards. The [`kubectl
+pgroles`](/docs/kubectl-plugin) plugin does this for you. With plain `kubectl`:
 
 ```bash
 kubectl patch pgplan "$PLAN" --namespace "$NAMESPACE" \
