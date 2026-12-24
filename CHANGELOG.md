@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-24
+
+### Highlights
+
+- **See and review access in a browser or terminal.** `pgroles ui` shows plans, temporary access and who can reach what, and `kubectl pgroles` reviews and decides plans. (#293, #294, #297, #300)
+- **Check effective access.** `pgroles access` answers who can use an object, and `diff`, `apply` and the operator report undeclared roles that hold access. (#292)
+- **Manage foreign tables, servers and wrappers.** (#298)
+- **Policies that could never converge are rejected with a reason,** instead of granting and revoking in turn or planning the same change forever. (#277, #292, #296)
+- **Generated passwords can no longer be chosen by a pre-created Secret.** (#288)
+
+### Upgrade notes
+
+- **Upgrade the CRDs, then the operator, then the reference admission policies.** See [Upgrading the operator](https://thepartly.github.io/pgroles/docs/operator-upgrades/) for the full list of changes to review.
+- **Two changes can revoke access at the first reconcile.** Additive policies now enforce `ensure: absent`, and `authoritative` and `adopt` policies now see undeclared grants on types whose names start with an underscore. Preview plans first, and avoid `approval: auto` during the upgrade.
+- **Some policies stop reconciling until they are corrected:** those that name an object of the wrong kind or that does not exist, or that grant to an undeclared role.
+
 ### Added
 
 - **`diff` and `apply` now report roles outside the manifest that hold access in the schemas it manages.** pgroles only reads the privileges of declared roles, so a role deleted from the manifest, or created by hand, kept its access while `diff` said the database was in sync. Both commands now list each such role with its privileges on standard error. Their privileges are not revoked and exit codes are unchanged, so clusters with roles managed elsewhere keep working. To accept such a role, declare it with `external: true` and the access it should keep, or retire it. `pgroles diff --fail-on-undeclared` exits with 2 while any remain. The operator lists them in the new `UndeclaredAccess` condition, leaving out roles named by other policies on the same database; `Ready` is not affected.
@@ -28,11 +44,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The reference Kyverno profile gains a `ValidatingPolicy` admitting at most three open requests per unentitled requester in a namespace, a rule reserving the `pgroles.io/keep` label for holders of `manage`, and a `pgroles-ephemeral-access-escalation-approver` ClusterRole. `scripts/check-kyverno-operator-exemption.sh` now also checks the ephemeral policy.
 
 - **Privileges on foreign tables, foreign servers and foreign-data wrappers can be managed**, with the object types `foreign_table`, `foreign_server` and `foreign_data_wrapper`. `pgroles generate` exports them. pgroles manages each kind only once a rule for a role names it (foreign tables per schema, servers and wrappers per database), so upgrading neither grants nor revokes anything on them. Until then `diff`, `apply` and the operator warn with `UnmanagedForeignGrant` about declared roles that hold such privileges. `type: table` with `name: "*"` still does not cover foreign tables. Apply the updated CRDs before using the new types in a `PostgresPolicy`.
+
 - Policy bundles can enforce scope on memberships, database privileges and role claims. A fragment could add itself to another fragment's role or to a `pg_*` role, grant or revoke database privileges for any role and for `PUBLIC`, and satisfy the remaining checks by listing another fragment's role in `scope.roles`. Set `scope_enforcement: strict` in the bundle root to reject these; the default, `warn`, logs each one and composes as before. A later release will make `strict` the default. The new `scope.databases` lets one fragment manage a database's `PUBLIC` privileges. (#262)
 
 ### Changed
 
-- **Additive mode now enforces explicit `ensure: absent` grants and default privileges.** It used to ignore them. Access the policy does not declare is still preserved, and membership removals, role retirement, ownership transfers and changes to existing roles are still left out. The CLI, bundles, explorer, operator and candidates behave the same. (#261)
+- **Additive mode now enforces explicit `ensure: absent` grants and default privileges.** It used to ignore them. Access the policy does not declare is still preserved, and membership removals, role retirement, ownership transfers and changes to existing roles are still left out. The CLI, bundles, explorer, operator and candidates behave the same. (#261, #301)
 
   **Upgrade notes:**
   - Before upgrading, review additive policies whose `AbsenceAssertionsIgnored` condition has reason `AdditiveModeNeverRevokes`, and preview their plans. Their absences will now revoke access.
@@ -40,7 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - An absence for a privilege that someone else granted now blocks the plan. A revoke removes only grants whose grantor the executor can act as, so with separate executors preflight fails with `ForeignGrantorRevoke`, where the policy used to stay `Ready` with a warning. Drop the absence, or move it to the policy that makes the grant.
   - Once the privilege is gone, removing the rule does not bring it back. Keep the rule if later grants should be revoked too.
 
-- The `AbsenceAssertionsIgnored` condition now covers only `exclusive: true` memberships, which additive mode still ignores. Its reason changes from `AdditiveModeNeverRevokes` to `AdditiveExclusiveMembershipsIgnored`; update alerts that select the old one. (#261)
+- The `AbsenceAssertionsIgnored` condition now covers only `exclusive: true` memberships, which additive mode still ignores. Its reason changes from `AdditiveModeNeverRevokes` to `AdditiveExclusiveMembershipsIgnored`; update alerts that select the old one. (#261, #301)
 
 - The message for a plan with no changes is now `No changes needed. The roles this manifest declares match the database.` The `No changes needed` prefix is unchanged. Descriptions of `authoritative` and `adopt` mode no longer say that undeclared roles are dropped: only `retirements` ever were.
 
@@ -70,7 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Validation also rejects a complete target that could not converge: `schema` beside the `name` of a `schema` or `database` target, which was granted on one run and revoked on the next, and a wildcard on `type: type`, which rendered as `ON ALL TABLES IN SCHEMA`. **Upgrade note:** name the schema or database in `name` alone, and list each type.
 
-- A type whose name starts with an underscore is no longer mistaken for a generated array type, so a grant on one stops being planned on every run.
+- A type whose name starts with an underscore is no longer mistaken for a generated array type, so a grant on one stops being planned on every run. **Upgrade note:** undeclared grants on such types used to be invisible. `authoritative` and `adopt` mode now revoke them, so declare the ones to keep.
 
 - Validation now rejects a grant or default privilege whose grantee is not `PUBLIC` and not declared under `roles:`. pgroles inspects privileges only for declared roles, so such a rule could never converge: a grant or default privilege was re-planned on every run, an `ensure: absent` rule planned nothing while the privilege stayed, and a grantee that did not exist failed partway through `apply`. The CLI, the operator, bundles and the docs explorer all report the error. In a bundle, a role declared in any fragment counts. **Upgrade note:** a manifest or `PostgresPolicy` that grants to an undeclared role now fails validation; declare the role, with `external: true` if another system manages it. (#276)
 
