@@ -32,6 +32,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Additive mode now enforces explicit `ensure: absent` grants and default privileges.** It used to ignore them. Access the policy does not declare is still preserved, and membership removals, role retirement, ownership transfers and changes to existing roles are still left out. The CLI, bundles, explorer, operator and candidates behave the same. (#261)
+
+  **Upgrade notes:**
+  - Before upgrading, review additive policies whose `AbsenceAssertionsIgnored` condition has reason `AdditiveModeNeverRevokes`, and preview their plans. Their absences will now revoke access.
+  - A policy with `approval: auto` revokes on its first reconcile, before anyone sees the plan. Set it to `approval: manual` or `mode: observe` for the upgrade.
+  - An absence for a privilege that someone else granted now blocks the plan. A revoke removes only grants whose grantor the executor can act as, so with separate executors preflight fails with `ForeignGrantorRevoke`, where the policy used to stay `Ready` with a warning. Drop the absence, or move it to the policy that makes the grant.
+  - Once the privilege is gone, removing the rule does not bring it back. Keep the rule if later grants should be revoked too.
+
+- The `AbsenceAssertionsIgnored` condition now covers only `exclusive: true` memberships, which additive mode still ignores. Its reason changes from `AdditiveModeNeverRevokes` to `AdditiveExclusiveMembershipsIgnored`; update alerts that select the old one. (#261)
+
 - The message for a plan with no changes is now `No changes needed. The roles this manifest declares match the database.` The `No changes needed` prefix is unchanged. Descriptions of `authoritative` and `adopt` mode no longer say that undeclared roles are dropped: only `retirements` ever were.
 
 - **`pgroles candidate` and `pgroles reconcile` now default to the kubeconfig context's namespace**, as `kubectl` and `pgroles ui` do. They used `default` before. Pass `-n default` to keep that in scripts whose context names another namespace. (#295)

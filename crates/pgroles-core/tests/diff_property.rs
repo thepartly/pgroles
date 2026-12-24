@@ -1304,7 +1304,7 @@ fn absence_assertions_converge_and_leave_unmanaged_public_alone() {
 }
 
 #[test]
-fn absence_assertions_are_ignored_in_additive_mode() {
+fn context_free_additive_filter_never_revokes() {
     let mut outer = Rng::new(0xADD1_71FE);
     for _ in 0..ITERATIONS {
         let seed = outer.next_u64();
@@ -1317,7 +1317,7 @@ fn absence_assertions_are_ignored_in_additive_mode() {
         );
         let converged = apply_changes(&current, &additive);
 
-        // Additive never revokes, so nothing loses a privilege it held.
+        // Only `plan_changes` sees the absences, so this filter revokes nothing.
         for (key, state) in &current.grants {
             let after = converged
                 .grants

@@ -20,7 +20,7 @@ Validation checks the policy without inspecting a database. `diff` connects to t
 
 | Mode | Review focus |
 | --- | --- |
-| `additive` | Add declared access while retaining existing access; revocations and drops are skipped. Start here when adopting an existing database. |
+| `additive` | Add declared access while retaining existing access. Only explicit `ensure: absent` grants and default privileges are revoked; other revocations and drops are skipped. Start here when adopting an existing database. |
 | `adopt` | Reconcile declared roles, including removals, while dropping none. Review revoked grants and memberships carefully. |
 | `authoritative` | Also allow eligible role drops within the managed scope. Review retirement operations and dependencies. |
 

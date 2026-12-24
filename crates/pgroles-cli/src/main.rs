@@ -96,7 +96,7 @@ enum Commands {
         /// Reconciliation mode: how aggressively to converge the database.
         ///
         /// - authoritative: converge declared roles fully, revoking access the manifest does not grant them and dropping roles listed under `retirements` (default).
-        /// - additive: only grant, never revoke — safe for incremental adoption.
+        /// - additive: preserve undeclared access and enforce explicit privilege absences.
         /// - adopt: converge declared roles fully, but drop no roles.
         ///
         /// No mode changes a role the manifest does not name.
@@ -160,7 +160,7 @@ enum Commands {
         /// Reconciliation mode: how aggressively to converge the database.
         ///
         /// - authoritative: converge declared roles fully, revoking access the manifest does not grant them and dropping roles listed under `retirements` (default).
-        /// - additive: only grant, never revoke — safe for incremental adoption.
+        /// - additive: preserve undeclared access and enforce explicit privilege absences.
         /// - adopt: converge declared roles fully, but drop no roles.
         ///
         /// No mode changes a role the manifest does not name.
@@ -2965,9 +2965,7 @@ fn warn_additive_absence_assertions(
 ) {
     if additive_ignores_absence_assertions(desired, mode) {
         eprintln!(
-            "Warning: additive reconciliation ignores every absence assertion \
-             (`ensure: absent` and `exclusive: true` memberships); \
-             use adopt or authoritative mode to enforce absence"
+            "Warning: additive reconciliation ignores exclusive membership removals; use adopt or authoritative mode to enforce them"
         );
     }
 }
