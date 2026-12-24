@@ -40,14 +40,13 @@ Atlas covers roles, grants, and permissions via its HCL schema format, and has g
 
 **Where pgroles differs:**
 
-- **Default privileges** — `ALTER DEFAULT PRIVILEGES` is not supported by Atlas. This is the most important mechanism for ensuring that future tables, sequences, and functions created in a schema automatically inherit the correct permissions. Without it, every new migration that adds a table requires a follow-up grant step. pgroles manages default privileges as a first-class concept.
 - **Role retirement** — pgroles has explicit retirement declarations with `reassign_owned_to`, `drop_owned`, and `terminate_sessions` preflight checks. Atlas has no ownership management.
 - **Pricing** — Atlas's role and permission management is a Pro feature (paid subscription). pgroles is open source.
 - **Composability** — pgroles is deliberately narrow in scope. It manages what lives in `pg_roles` and `pg_catalog` — nothing else. This makes it easy to drop in alongside an existing DDL migration workflow without conflict.
 
-**Choose Atlas if:** you want a single tool for your entire schema lifecycle including RLS, column-level grants, and deep secret manager integrations — and you don't need default privilege management.
+**Choose Atlas if:** you want a single tool for your entire schema lifecycle including RLS, column-level grants, and deep secret manager integrations in one workflow.
 
-**Choose pgroles if:** default privileges are important to you, you want open-source tooling, or you want to manage roles independently from your DDL migrations.
+**Choose pgroles if:** you want open-source tooling, or you want to manage roles independently from your DDL migrations.
 
 ## ldap2pg
 
@@ -55,7 +54,7 @@ Atlas covers roles, grants, and permissions via its HCL schema format, and has g
 
 **How it compares:**
 
-Both pgroles and ldap2pg are convergent — they treat the config as desired state and revoke anything not declared. Both use YAML. Both manage roles, grants, and privileges.
+Both pgroles and ldap2pg are convergent — they treat the config as desired state and revoke access the config does not declare. Both use YAML. Both manage roles, grants, and privileges.
 
 The key difference is focus. ldap2pg is built around enterprise directory integration. If your organisation uses LDAP or Active Directory to manage who gets database access, ldap2pg is purpose-built for that workflow and pgroles is not.
 
@@ -69,7 +68,7 @@ pgroles is built around the **profile × schema** expansion model — define pri
 
 [CloudNativePG](https://cloudnative-pg.io/documentation/current/declarative_role_management/) includes declarative role management as part of its PostgreSQL operator. You define roles in the `Cluster` spec and CNPG ensures they exist with the right attributes and passwords.
 
-However, CNPG's role management covers **role attributes only** — it does not manage grants, privileges, default privileges, or memberships. If you use CNPG for your PostgreSQL clusters, you'd still need pgroles (or another tool) for access control.
+However, CNPG's role management covers **role attributes and memberships** (`inRoles`) — it does not manage grants, ownership, or default privileges. If you use CNPG for your PostgreSQL clusters, you'd still need pgroles (or another tool) for access control.
 
 The two work well together: CNPG manages the database cluster lifecycle and role passwords, pgroles manages what those roles are allowed to do.
 

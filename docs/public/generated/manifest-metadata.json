@@ -461,7 +461,7 @@
         "type": "object",
         "properties": {
           "name": {
-            "description": "Object name, or \"*\" for all objects. Omit for schema-level grants;\nrequired for database grants, where it names the connected database.",
+            "description": "Object name, or \"*\" for all objects of the type in the schema. A\n`schema` target puts the schema's name here, and a `database` target the\nconnected database's. Only targets\ninside a schema take a wildcard, and `type` targets do not.",
             "type": [
               "string",
               "null"
@@ -470,7 +470,7 @@
             "minLength": 1
           },
           "schema": {
-            "description": "Schema name. Required for most object types except database.",
+            "description": "Schema that contains the object. Required except for `schema`,\n`database`, `foreign_server` and `foreign_data_wrapper` targets, which\nmust omit it.",
             "type": [
               "string",
               "null"
@@ -504,7 +504,10 @@
           "function",
           "schema",
           "database",
-          "type"
+          "type",
+          "foreign_table",
+          "foreign_server",
+          "foreign_data_wrapper"
         ]
       },
       "PasswordSource": {
@@ -616,7 +619,7 @@
         "type": "object",
         "properties": {
           "name": {
-            "description": "Object name, or \"*\" for all objects of this type. Omit for schema-level grants.",
+            "description": "Object name, or \"*\" for all objects of this type. Omit for schema-level grants.\nTypes must be named one by one.",
             "type": [
               "string",
               "null"
@@ -1788,7 +1791,7 @@
           "type": "object",
           "properties": {
             "name": {
-              "description": "Object name, or \"*\" for all objects. Omit for schema-level grants;\nrequired for database grants, where it names the connected database.",
+              "description": "Object name, or \"*\" for all objects of the type in the schema. A\n`schema` target puts the schema's name here, and a `database` target the\nconnected database's. Only targets\ninside a schema take a wildcard, and `type` targets do not.",
               "type": [
                 "string",
                 "null"
@@ -1797,7 +1800,7 @@
               "minLength": 1
             },
             "schema": {
-              "description": "Schema name. Required for most object types except database.",
+              "description": "Schema that contains the object. Required except for `schema`,\n`database`, `foreign_server` and `foreign_data_wrapper` targets, which\nmust omit it.",
               "type": [
                 "string",
                 "null"
@@ -1831,7 +1834,10 @@
             "function",
             "schema",
             "database",
-            "type"
+            "type",
+            "foreign_table",
+            "foreign_server",
+            "foreign_data_wrapper"
           ]
         },
         "PasswordSource": {
@@ -2078,7 +2084,7 @@
           "type": "object",
           "properties": {
             "name": {
-              "description": "Object name, or \"*\" for all objects of this type. Omit for schema-level grants.",
+              "description": "Object name, or \"*\" for all objects of this type. Omit for schema-level grants.\nTypes must be named one by one.",
               "type": [
                 "string",
                 "null"

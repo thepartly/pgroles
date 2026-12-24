@@ -233,6 +233,7 @@ fn diagnostic_from_manifest_error(yaml: &str, error: ManifestError) -> PolicyDia
         ManifestError::DatabaseGrantMissingName => {
             ("database_grant_missing_name", Some("grants"), None)
         }
+        ManifestError::InvalidGrantTarget { .. } => ("invalid_grant_target", Some("grants"), None),
         ManifestError::IncompleteGrantTarget { .. } => {
             ("incomplete_grant_target", Some("grants"), None)
         }
@@ -741,6 +742,11 @@ mod tests {
             (
                 "grants:\n  - role: app\n    privileges: [CONNECT]\n    object: {type: database}\n",
                 "database_grant_missing_name",
+                "grants",
+            ),
+            (
+                "roles:\n  - name: app\ngrants:\n  - role: app\n    privileges: [USAGE]\n    object: {type: foreign_server}\n",
+                "invalid_grant_target",
                 "grants",
             ),
             (

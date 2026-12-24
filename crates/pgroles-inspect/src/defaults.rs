@@ -95,7 +95,7 @@ fn acl_char_to_privilege(character: &str) -> Option<Privilege> {
 }
 
 /// Map `ObjectType` to the `defaclobjtype` character.
-fn object_type_to_defacl_char(object_type: ObjectType) -> Option<&'static str> {
+pub(crate) fn object_type_to_defacl_char(object_type: ObjectType) -> Option<&'static str> {
     match object_type {
         ObjectType::Table => Some("r"),
         ObjectType::Sequence => Some("S"),

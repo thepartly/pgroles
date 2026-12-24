@@ -807,7 +807,7 @@ pub fn diff(current: &RoleGraph, desired: &RoleGraph) -> Vec<Change> {
     // revoke becomes its grantor via `SET ROLE`, and the preflight verifies
     // that against the *current* membership graph — an earlier membership
     // removal in the same plan could strip that path mid-transaction.
-    changes.extend(revokes);
+    changes.extend(in_revocable_order(revokes));
     changes.extend(remove_members);
     changes.extend(add_members);
     changes.extend(revoke_defaults);
@@ -1329,6 +1329,92 @@ fn push_revokes_split_by_grantor(
     }
 }
 
+/// Puts revokes in an order that PostgreSQL accepts, and otherwise leaves them
+/// where they are.
+///
+/// A role's privilege can't be revoked while a grant it made with it exists, so
+/// that grant goes first. And a revoke that runs as its grantor needs that role
+/// to still have `USAGE` on the schema.
+fn in_revocable_order(revokes: Vec<Change>) -> Vec<Change> {
+    type Target<'a> = (ObjectType, Option<&'a str>, Option<&'a str>, &'a str);
+    let mut from_role: BTreeMap<Target<'_>, Vec<usize>> = BTreeMap::new();
+    for (index, change) in revokes.iter().enumerate() {
+        if let Change::Revoke {
+            role,
+            object_type,
+            schema,
+            name,
+            ..
+        } = change
+            && !role.is_public()
+        {
+            let target = (
+                *object_type,
+                schema.as_deref(),
+                name.as_deref(),
+                role.as_str(),
+            );
+            from_role.entry(target).or_default().push(index);
+        }
+    }
+    let mut later: Vec<Vec<usize>> = vec![Vec::new(); revokes.len()];
+    let mut waits_for = vec![0_usize; revokes.len()];
+    for (index, change) in revokes.iter().enumerate() {
+        let Change::Revoke {
+            privileges,
+            object_type,
+            schema,
+            name,
+            grantor: Some(grantor),
+            ..
+        } = change
+        else {
+            continue;
+        };
+        let same_object = (*object_type, schema.as_deref(), name.as_deref(), &**grantor);
+        let its_schema = (ObjectType::Schema, None, schema.as_deref(), &**grantor);
+        let usage = BTreeSet::from([Privilege::Usage]);
+        for (target, shared) in [(same_object, privileges), (its_schema, &usage)] {
+            if target.2.is_none() {
+                continue;
+            }
+            for &other in from_role.get(&target).into_iter().flatten() {
+                if other != index
+                    && matches!(&revokes[other], Change::Revoke { privileges, .. }
+                        if !privileges.is_disjoint(shared))
+                {
+                    later[index].push(other);
+                    waits_for[other] += 1;
+                }
+            }
+        }
+    }
+    if waits_for.iter().all(|&count| count == 0) {
+        return revokes;
+    }
+    let mut ready: BTreeSet<usize> = (0..revokes.len())
+        .filter(|&index| waits_for[index] == 0)
+        .collect();
+    let mut order = Vec::with_capacity(revokes.len());
+    while let Some(index) = ready.pop_first() {
+        order.push(index);
+        for &other in &later[index] {
+            waits_for[other] -= 1;
+            if waits_for[other] == 0 {
+                ready.insert(other);
+            }
+        }
+    }
+    // One revoke can cover privileges that were passed around in different
+    // directions. No order suits those, so they stay as they were.
+    order.extend((0..revokes.len()).filter(|&index| waits_for[index] > 0));
+    let mut revokes: Vec<Option<Change>> = revokes.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|index| revokes[index].take())
+        .collect()
+}
+
 fn change_grant(key: &GrantKey, privileges: &BTreeSet<Privilege>) -> Change {
     Change::Grant {
         role: key.role.clone(),
@@ -1685,6 +1771,69 @@ mod tests {
             password_valid_until: None,
             config: Default::default(),
         }
+    }
+
+    fn revoke_by(role: &str, privilege: Privilege, object: &str, grantor: &str) -> Change {
+        let is_schema = object == "schema";
+        Change::Revoke {
+            role: Grantee::parse(role),
+            privileges: BTreeSet::from([privilege]),
+            object_type: if is_schema {
+                ObjectType::Schema
+            } else {
+                ObjectType::Table
+            },
+            schema: (!is_schema).then(|| "app".to_string()),
+            name: Some(if is_schema { "app" } else { object }.to_string()),
+            grantor: Some(grantor.to_string()),
+        }
+    }
+
+    #[test]
+    fn revokes_go_from_the_last_grant_to_the_first() {
+        let select = Privilege::Select;
+        let first = revoke_by("a", select, "t", "owner");
+        let second = revoke_by("b", select, "t", "a");
+        let third = revoke_by("c", select, "t", "b");
+        let usage = revoke_by("a", Privilege::Usage, "schema", "owner");
+        let unrelated = revoke_by("a", select, "u", "owner");
+        let given = vec![
+            usage.clone(),
+            first.clone(),
+            unrelated.clone(),
+            second.clone(),
+            third.clone(),
+        ];
+        assert_eq!(
+            in_revocable_order(given),
+            [unrelated, third, second, usage, first]
+        );
+    }
+
+    #[test]
+    fn revokes_that_do_not_depend_on_each_other_stay_in_place() {
+        // Nothing here was granted by `a`, nor is it about what `a` passed on.
+        let mut given = vec![
+            revoke_by("a", Privilege::Usage, "schema", "owner"),
+            revoke_by("a", Privilege::Select, "t", "owner"),
+            revoke_by("b", Privilege::Select, "t", "owner"),
+            revoke_by("PUBLIC", Privilege::Select, "t", "owner"),
+        ];
+        assert_eq!(in_revocable_order(given.clone()), given);
+        // `a` can't have made this grant with SELECT.
+        let mut given = given.split_off(1);
+        given.push(revoke_by("c", Privilege::Insert, "t", "a"));
+        assert_eq!(in_revocable_order(given.clone()), given);
+    }
+
+    #[test]
+    fn revokes_without_a_working_order_are_all_kept() {
+        let mut given = vec![
+            revoke_by("b", Privilege::Select, "t", "a"),
+            revoke_by("a", Privilege::Select, "t", "b"),
+        ];
+        given.push(revoke_by("c", Privilege::Select, "u", "a"));
+        assert_eq!(in_revocable_order(given).len(), 3);
     }
 
     #[test]

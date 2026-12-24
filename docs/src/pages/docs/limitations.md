@@ -7,6 +7,13 @@ What pgroles does not cover, so you know where the edges of the declared-state m
 
 ---
 
+## Roles outside the manifest
+
+pgroles never revokes privileges from a role the manifest does not name, though
+it can remove that role from roles the manifest manages. It reports those that
+hold direct access in the managed schemas; see
+[undeclared roles](/docs/adoption#undeclared-roles).
+
 ## Column-level grants
 
 `GRANT SELECT (col) ON table` remains unmanaged by pgroles: column-level grants are not diffed, not revoked, and `pgroles generate` does not export them — manifests only describe table-level access. pgroles does, however, detect column-level grants during `diff` and `apply` — in schemas whose privileges it manages (schemas referenced by grants or default privileges in the manifest): if any are found, it prints a warning (schema, table, grantee, affected columns, and privileges) so the gap is visible instead of silent. The warning does not block `diff`/`apply` and the grants themselves are still not managed — you must review and, if needed, revoke them manually.
@@ -38,12 +45,17 @@ revokes use `REVOKE ... GRANTED BY <grantor>`.
 
 | Operation | Executor authority required |
 | --- | --- |
-| Object revoke | Ability to `SET ROLE` to each recorded grantor |
+| Object revoke | Ability to `SET ROLE` to each recorded grantor, who needs `USAGE` on the schema |
 | Membership revoke | Usable privileges of each recorded grantor, through inheritance |
 
 Preflight reports `UnsatisfiableRevoke` when that authority is missing: `diff`
 warns and `apply` blocks. It checks authority against the plan's execution order,
 so removing a membership cannot silently invalidate a later statement's authority.
+
+When a role passed its access on, pgroles revokes what it granted before its own
+access. It never uses `CASCADE`. If the plan leaves such a grant in place, for
+example because the grantee isn't in the manifest, PostgreSQL would refuse the
+revoke, and preflight names the grant. Grants on single columns are not checked.
 
 Wildcard revocations expand to concrete changes because different objects may
 have different owners and grantors. pgroles preserves existing owner-grantee
@@ -58,7 +70,7 @@ If identical effects remain after apply, the operator reports `NonConvergentPlan
 and retries at the policy interval. Investigate the retained ACL and authority
 instead of repeatedly approving the same changes.
 
-More generally, pgroles converges managed direct ACLs; it does not claim that absence from a manifest means absence of effective access. Membership, ownership, `PUBLIC`, column grants, row security, or unmodeled object types may change the answer. Use PostgreSQL's `has_*_privilege` and `pg_has_role` functions to verify the effective path. Work through [The permission chain](/docs/postgresql-access-model) and [The security review](/docs/postgresql-security-review) to test those paths interactively.
+More generally, pgroles converges managed direct ACLs; it does not claim that absence from a manifest means absence of effective access. Membership, ownership, `PUBLIC`, column grants, row security, or unmodeled object types may change the answer. Use [`pgroles access`](/docs/effective-access) to see who can use an object and by what route, or PostgreSQL's `has_*_privilege` and `pg_has_role` functions directly. Work through [The permission chain](/docs/postgresql-access-model) and [The security review](/docs/postgresql-security-review) to test those paths interactively.
 
 ## Predefined roles
 
@@ -90,7 +102,9 @@ RLS policies (`CREATE POLICY`, `ALTER TABLE ... ENABLE ROW LEVEL SECURITY`) are 
 
 ## Unmodeled grant object types
 
-pgroles' grant model covers `table`, `view`, `materialized_view`, `sequence`, `function`, `schema`, `database`, and `type`. Domains, foreign data wrappers, foreign servers, languages, tablespaces, large objects, and publications/subscriptions are not modeled object types. Grants on these are ignored by `diff` (they never appear as drift, in either direction) and are silently dropped from the manifest by `generate` — a brownfield export will not round-trip a `GRANT USAGE ON FOREIGN SERVER ...`, for example. Manage privileges on these object types with raw SQL.
+pgroles' grant model covers `table`, `view`, `materialized_view`, `sequence`, `function`, `schema`, `database`, `type` (which includes domains), `foreign_table`, `foreign_server`, and `foreign_data_wrapper`. Languages, tablespaces, large objects, and publications/subscriptions are not modeled object types. Grants on these are ignored by `diff` (they never appear as drift, in either direction) and are silently dropped from the manifest by `generate` — a brownfield export will not round-trip a `GRANT USAGE ON LANGUAGE ...`, for example. Manage privileges on these object types with raw SQL.
+
+Privileges on foreign objects are managed only once the manifest names that kind; until then pgroles warns about them. See [foreign tables and servers](/docs/grants#foreign-tables-and-servers). User mappings are not managed.
 
 ## Password drift
 

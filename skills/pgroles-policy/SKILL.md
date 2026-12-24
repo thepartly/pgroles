@@ -243,6 +243,14 @@ Review effective and transitive privileges, not role names alone.
   than the new membership suggests.
 - Column-level grants are outside desired-state reconciliation. Read inspection
   warnings and review them separately.
+- `type: table` never covers foreign tables; use `foreign_table`. Naming a
+  relation with the wrong one of the two is an error once connected. Foreign
+  tables, `foreign_server` and `foreign_data_wrapper` are each managed only once
+  a rule for a role names the kind. Read `UnmanagedForeignGrant` warnings: until
+  then a clean diff leaves such privileges in place. The first such rule also
+  revokes other undeclared grants of that kind. User mappings are not managed.
+- `TRIGGER` and `EXECUTE` on a trigger function are checked when the trigger is
+  created, never when it fires, so runtime writers need neither.
 - pgroles does not model `MAINTAIN` (introduced in PostgreSQL 17). Inspection
   omits it and manifests cannot declare it; verify maintenance access separately
   even when the diff is clean.
@@ -273,16 +281,22 @@ Before completing a change:
    scope warning; set `scope_enforcement: strict` in the bundle root when
    fragments belong to teams that must not change each other's access
 3. inspect `pgroles graph` and the complete SQL diff
-4. confirm external roles and referenced undeclared schemas already exist
-5. verify executor authority for each SQL phase: `ADMIN` manages role
+4. read the undeclared-role warning from `diff`: the plan does not revoke
+   that access. Declare each with `external: true` plus the grants, default
+   privileges and memberships it should keep, or retire it, then diff again:
+   `adopt` and `authoritative` can revoke what the declaration leaves out
+5. confirm external roles and referenced undeclared schemas already exist
+6. verify executor authority for each SQL phase: `ADMIN` manages role
    memberships, `INHERIT` makes owner privileges available, and `SET` permits
    switching roles. Default-privilege grants precede membership additions, so a
    membership declared in the same plan cannot bootstrap those grants. Schema
    assignment needs a usable SET path; transferring an existing schema also
    requires database `CREATE` for its new owner
-6. apply first in a non-production environment when possible
-7. run positive and negative SQL checks as the actual login roles
-8. run a second diff and require no changes within the selected mode
+7. apply first in a non-production environment when possible
+8. for sensitive objects, run `pgroles access --schema S --name T` and confirm that
+   only the intended logins appear; keep the answer in an access checks file for CI
+9. run positive and negative SQL checks as the actual login roles
+10. run a second diff and require no changes within the selected mode
 
 Read the matching-version documentation for manifest syntax, staged adoption,
 executor privileges, managed-provider limitations, and tooling details.

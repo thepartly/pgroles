@@ -209,7 +209,7 @@ impl ManagedChangeSurface {
             return true;
         }
 
-        key.object_type == ObjectType::Database
+        key.object_type.is_database_wide()
             && matches!(&key.role, Grantee::Role(role) if self.roles.contains(role))
     }
 
@@ -227,13 +227,13 @@ impl ManagedChangeSurface {
 }
 
 fn is_binding_schema_object(object_type: ObjectType) -> bool {
-    !matches!(object_type, ObjectType::Database)
+    !object_type.is_database_wide()
 }
 
 pub(crate) fn grant_schema_name(key: &GrantKey) -> Option<String> {
     match key.object_type {
         ObjectType::Schema => key.name.clone(),
-        ObjectType::Database => None,
+        object_type if object_type.is_database_wide() => None,
         _ => key.schema.clone(),
     }
 }
