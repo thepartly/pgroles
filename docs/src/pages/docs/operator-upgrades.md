@@ -11,10 +11,10 @@ Read the target release's upgrade notes. Save your current chart version, values
 and policy manifests in your deployment repository. Keep database recovery
 procedures separate: rolling back a controller does not reverse committed SQL.
 
-Set the exact release you reviewed, for example `VERSION=0.17.0`. Render and review its resources using your existing values:
+Set the exact release you reviewed, for example `VERSION=0.18.0`. Render and review its resources using your existing values:
 
 ```bash
-VERSION=0.17.0
+VERSION=0.18.0
 helm template pgroles-operator oci://ghcr.io/thepartly/charts/pgroles-operator \
   --version "$VERSION" --namespace pgroles-system --include-crds \
   --values values.yaml > operator-rendered.yaml
@@ -44,6 +44,36 @@ kubectl apply --server-side -f operator-crds.yaml
 helm upgrade pgroles-operator oci://ghcr.io/thepartly/charts/pgroles-operator \
   --version "$VERSION" --namespace pgroles-system --values values.yaml --wait
 ```
+
+## Moving from 0.17 to 0.18
+
+Upgrade in this order: CRDs, then the operator, then the reference admission
+policies if you use them. The new policies write `spec.entitlement`, which older
+CRDs prune and an older operator ignores.
+
+Review these before upgrading, because the operator acts on them at the first
+reconcile:
+
+- **Additive policies now enforce `ensure: absent`** for grants and default privileges. Look for `AbsenceAssertionsIgnored` with reason `AdditiveModeNeverRevokes`. With `approval: auto` the revoke runs before anyone sees a plan, so set `approval: manual` or `mode: observe` for the upgrade. An absence for a privilege another executor granted now fails with `ForeignGrantorRevoke`.
+- **Undeclared grants on types whose names start with an underscore are now revoked** in `authoritative` and `adopt` mode. Earlier versions could not see them. Declare the ones to keep.
+
+These policies stop reconciling until they are corrected. Nothing is applied or
+revoked meanwhile:
+
+- A grant naming an object of another kind reports `InvalidObjectTarget`. Declare views as `view` and foreign tables as `foreign_table`. A grant naming an object that does not exist reports `MissingDatabaseObject`.
+- A grant or default privilege for a role missing from `roles` reports `InvalidSpec`. Declare the role, with `external: true` if something else manages it.
+- A grant without a schema or object name, a wildcard on `type: type`, and `schema` beside the `name` of a `schema` or `database` target are rejected.
+- A generated password Secret that the operator did not record reports `UntrustedGeneratedSecret`. Secrets that an earlier version was already using stay trusted, and their passwords do not change, unless they were edited since the policy last applied. Otherwise delete the Secret to rotate the password, or set `password.generate.adoptExistingSecret: true` to keep it.
+
+Also expect:
+
+- Plans waiting for approval stay valid unless their changes differ. Plans that revoke access which was passed on are reordered and need fresh approval.
+- `UndeclaredAccess` lists roles outside every policy that hold access in managed schemas. It does not affect `Ready`.
+- With the updated admission policies, a temporary access request from someone without `use` is accepted and then denied by the controller, instead of being refused on creation.
+
+To roll back, restore the previous admission policies first. Delete requests with
+`spec.entitlement: Unentitled` or `status.approvalRequirement: Escalated` before
+downgrading the operator or CRDs.
 
 ## Moving from 0.15 to 0.16
 
