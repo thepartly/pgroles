@@ -4,33 +4,43 @@
 //! `USAGE` on the schema as the same role that holds the privilege.
 //!
 //! Roles are numbered here, and [`PUBLIC`] is one of them. A place is a group of
-//! tables, or the tables that someone creates next, and has a number within its
-//! schema.
+//! objects, or the tables that someone creates next, and has a number within its
+//! schema. Foreign servers and wrappers are the places of one more schema, which
+//! everyone may use.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::Serialize;
 
-use super::{AccessMap, MapGrant, MapMembership, Recorded};
+use super::{AccessMap, GroupKind, MapGrant, MapMembership, MapSchema, ObjectGroup, Recorded};
 
 /// The bits of a mask, for privileges and for control.
 pub mod bits {
-    pub const SELECT: u8 = 1;
-    pub const INSERT: u8 = 2;
-    pub const UPDATE: u8 = 4;
-    pub const DELETE: u8 = 8;
-    pub const TRUNCATE: u8 = 16;
-    pub const REFERENCES: u8 = 32;
-    pub const TRIGGER: u8 = 64;
-    pub const MAINTAIN: u8 = 128;
+    pub const SELECT: u16 = 1;
+    pub const INSERT: u16 = 2;
+    pub const UPDATE: u16 = 4;
+    pub const DELETE: u16 = 8;
+    pub const TRUNCATE: u16 = 16;
+    pub const REFERENCES: u16 = 32;
+    pub const TRIGGER: u16 = 64;
+    pub const MAINTAIN: u16 = 128;
+    /// Can call the function or procedure.
+    pub const EXECUTE: u16 = 256;
+    /// Can call it, and it runs with the rights of its owner.
+    pub const AS_OWNER: u16 = 512;
+    /// Can add triggers that run the function.
+    pub const IN_TRIGGERS: u16 = 1024;
+    /// Can use the foreign server, or create servers with the wrapper.
+    pub const USAGE: u16 = 2048;
+    pub const ANY_TABLE_USE: u16 = 255;
 
     /// Can create tables in the schema.
-    pub const CREATES: u8 = 1;
+    pub const CREATES: u16 = 1;
     /// Can give others access.
-    pub const HANDS_OUT: u8 = 2;
-    pub const OWNS: u8 = 4;
+    pub const HANDS_OUT: u16 = 2;
+    pub const OWNS: u16 = 4;
 
-    pub fn of(privilege: &str) -> u8 {
+    pub fn of(privilege: &str) -> u16 {
         match privilege {
             "SELECT" => SELECT,
             "INSERT" => INSERT,
@@ -40,6 +50,8 @@ pub mod bits {
             "REFERENCES" => REFERENCES,
             "TRIGGER" => TRIGGER,
             "MAINTAIN" => MAINTAIN,
+            "EXECUTE" => EXECUTE,
+            "USAGE" => USAGE,
             _ => 0,
         }
     }
@@ -49,7 +61,7 @@ type RoleId = usize;
 const PUBLIC: RoleId = 0;
 
 /// Roles whose access PostgreSQL defines, on every table.
-const PREDEFINED: [(&str, u8); 3] = [
+const PREDEFINED: [(&str, u16); 3] = [
     ("pg_read_all_data", bits::SELECT),
     (
         "pg_write_all_data",
@@ -68,6 +80,41 @@ pub enum Lens {
     Control,
     /// Using the next table that is created.
     Future,
+    /// Calling the functions, and using the foreign servers.
+    Functions,
+}
+
+impl GroupKind {
+    fn is_shown_by(self, lens: Lens) -> bool {
+        match self {
+            Self::Tables | Self::Views | Self::MaterializedViews | Self::ForeignTables => {
+                matches!(lens, Lens::Access | Lens::Control)
+            }
+            Self::Functions
+            | Self::Procedures
+            | Self::TriggerFunctions
+            | Self::ForeignServers
+            | Self::ForeignDataWrappers => matches!(lens, Lens::Functions | Lens::Control),
+            Self::EventTriggerFunctions => lens == Lens::Control,
+            Self::NewTables => lens == Lens::Future,
+        }
+    }
+
+    fn is_table(self) -> bool {
+        self.is_shown_by(Lens::Access) || self == Self::NewTables
+    }
+
+    /// All that anyone can do with it.
+    fn uses(self, as_owner: bool) -> u16 {
+        match self {
+            Self::TriggerFunctions => bits::IN_TRIGGERS,
+            Self::EventTriggerFunctions => 0,
+            Self::Functions | Self::Procedures if as_owner => bits::EXECUTE | bits::AS_OWNER,
+            Self::Functions | Self::Procedures => bits::EXECUTE,
+            Self::ForeignServers | Self::ForeignDataWrappers => bits::USAGE,
+            _ => bits::ANY_TABLE_USE,
+        }
+    }
 }
 
 /// How a role comes to hold a privilege.
@@ -86,8 +133,8 @@ pub enum ReasonKind {
 struct Hold {
     schema: usize,
     place: usize,
-    mask: u8,
-    grantable: u8,
+    mask: u16,
+    grantable: u16,
     owns: bool,
     kind: ReasonKind,
 }
@@ -105,9 +152,9 @@ struct SchemaHold {
 /// What some roles hold together in one place.
 #[derive(Clone, Copy, Default)]
 struct Held {
-    mask: u8,
-    columns: u8,
-    grantable: u8,
+    mask: u16,
+    columns: u16,
+    grantable: u16,
     owns: bool,
 }
 
@@ -163,18 +210,18 @@ struct Way {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Cell {
     /// Privileges it uses as itself.
-    pub now: u8,
+    pub now: u16,
     /// The same, on some columns.
-    pub columns: u8,
+    pub columns: u16,
     /// Privileges after `SET ROLE`.
-    pub set: u8,
+    pub set: u16,
     /// Privileges it could have by giving itself access.
-    pub could: u8,
+    pub could: u16,
     /// `CREATES`, `HANDS_OUT` and `OWNS`, as itself and after `SET ROLE`.
-    pub control: u8,
-    pub control_set: u8,
+    pub control: u16,
+    pub control_set: u16,
     /// Privileges it holds but can't use, without `USAGE` on the schema.
-    blocked: u8,
+    blocked: u16,
 }
 
 impl Serialize for Cell {
@@ -216,20 +263,25 @@ pub struct LoginView {
 #[serde(rename_all = "camelCase")]
 pub struct PlaceView {
     #[serde(rename = "type")]
-    pub kind: &'static str,
+    pub kind: GroupKind,
     pub names: Vec<String>,
-    /// How many tables it stands for.
+    /// How many objects it stands for.
     pub count: usize,
     pub owner: Option<String>,
     /// It stands for the next table that the owner creates.
     pub future: bool,
     pub row_security: bool,
+    /// It runs with the rights of its owner.
+    pub as_owner: bool,
+    /// The privileges that there can be on it.
+    pub uses: u16,
     pub grants: Vec<MapGrant>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SchemaView {
-    pub name: String,
+    /// `None` for what is in no schema: foreign servers and wrappers.
+    pub name: Option<String>,
     pub owner: Option<String>,
     /// Who can create tables in it. `None` is `PUBLIC`.
     pub create: BTreeSet<Option<String>>,
@@ -275,7 +327,7 @@ pub struct Reason {
     #[serde(flatten)]
     pub route: Route,
     pub kind: ReasonKind,
-    pub mask: u8,
+    pub mask: u16,
     pub places: Vec<usize>,
 }
 
@@ -291,7 +343,7 @@ pub struct Owned {
 pub struct Grantable {
     #[serde(flatten)]
     pub route: Route,
-    pub mask: u8,
+    pub mask: u16,
     /// Whether this covers only some columns.
     pub columns: bool,
     /// Where it can give all of `mask`.
@@ -303,9 +355,9 @@ pub struct Grantable {
 #[serde(rename_all = "snake_case")]
 pub enum Needs {
     Nothing,
-    /// The role has privileges on the tables, but no `USAGE` on the schema.
+    /// The role has privileges on what is there, but no `USAGE` on the schema.
     Usage,
-    /// The role has `USAGE` on the schema, but no privileges on the tables.
+    /// The role has `USAGE` on the schema, but no privileges on what is there.
     Privileges,
 }
 
@@ -323,7 +375,7 @@ pub struct HandsOut {
     pub others: bool,
     /// Whether it lets them create tables in the schema that was asked about.
     pub creates: bool,
-    /// For the tables of that schema. `None` when it gives no access to them.
+    /// For what is in that schema. `None` when it gives no access to it.
     pub needs: Option<Needs>,
 }
 
@@ -364,12 +416,16 @@ pub struct LoginReport {
 /// An [`AccessMap`] with what follows from it.
 pub struct Access {
     map: AccessMap,
+    /// The schemas after these are not real ones.
+    named_schemas: usize,
     names: Vec<String>,
     superuser: Vec<bool>,
     createrole: Vec<bool>,
     parents: Vec<Vec<Membership>>,
-    /// Which places of each schema are about the next table.
-    future: Vec<Vec<bool>>,
+    /// What the places of each schema are.
+    kinds: Vec<Vec<GroupKind>>,
+    /// All that anyone can do with each of them.
+    uses: Vec<Vec<u16>>,
     holds: Vec<Vec<Hold>>,
     schema_holds: Vec<Vec<SchemaHold>>,
     /// What each role uses without doing anything: itself, then what it
@@ -390,14 +446,39 @@ pub struct Access {
     logins: Vec<LoginView>,
 }
 
-fn mask_of(privileges: &BTreeSet<String>) -> u8 {
-    privileges
+fn mask_of(privileges: &BTreeSet<String>, uses: u16) -> u16 {
+    let mask = privileges
         .iter()
-        .fold(0, |mask, privilege| mask | bits::of(privilege))
+        .fold(0, |mask, privilege| mask | bits::of(privilege));
+    if mask & bits::EXECUTE != 0 {
+        // The one privilege that a function has allows all there is to do.
+        uses
+    } else {
+        mask & uses
+    }
+}
+
+/// The schema that the foreign servers and wrappers are taken to be in.
+fn outside_schemas(servers: Vec<ObjectGroup>) -> MapSchema {
+    MapSchema {
+        name: String::new(),
+        owner: None,
+        usage: BTreeSet::from([None]),
+        create: BTreeSet::new(),
+        grantable_usage: BTreeSet::new(),
+        grantable_create: BTreeSet::new(),
+        groups: servers,
+        future: Vec::new(),
+    }
 }
 
 impl Access {
-    pub fn new(map: AccessMap) -> Self {
+    pub fn new(mut map: AccessMap) -> Self {
+        let named_schemas = map.schemas.len();
+        if !map.servers.is_empty() {
+            let servers = std::mem::take(&mut map.servers);
+            map.schemas.push(outside_schemas(servers));
+        }
         // Every name counts, as a review file has roles it doesn't describe.
         let mut names = vec!["PUBLIC".to_string()];
         let mut ids: HashMap<String, RoleId> = HashMap::new();
@@ -424,7 +505,7 @@ impl Access {
 
         let mut holds: Vec<(RoleId, Hold)> = Vec::new();
         let mut schema_holds: Vec<(RoleId, SchemaHold)> = Vec::new();
-        let mut future = Vec::new();
+        let (mut kinds, mut all_uses) = (Vec::new(), Vec::new());
         for (s, schema) in map.schemas.iter().enumerate() {
             let at = SchemaHold {
                 schema: s,
@@ -461,14 +542,20 @@ impl Access {
             let places = schema
                 .groups
                 .iter()
-                .map(|group| (group.owner.as_deref(), &group.grants))
-                .chain(
-                    schema
-                        .future
-                        .iter()
-                        .map(|new| (Some(new.creator.as_str()), &new.grants)),
-                );
-            for (place, (owner, grants)) in places.enumerate() {
+                .map(|group| {
+                    let uses = group.kind.uses(group.as_owner);
+                    (group.kind, uses, group.owner.as_deref(), &group.grants)
+                })
+                .chain(schema.future.iter().map(|new| {
+                    let kind = GroupKind::NewTables;
+                    (
+                        kind,
+                        kind.uses(false),
+                        Some(new.creator.as_str()),
+                        &new.grants,
+                    )
+                }));
+            for (place, (kind, uses, owner, grants)) in places.enumerate() {
                 let nothing = Hold {
                     schema: s,
                     place,
@@ -492,12 +579,15 @@ impl Access {
                         Some(_) => ReasonKind::Grant,
                     };
                     let hold = Hold {
-                        mask: mask_of(&grant.privileges),
-                        grantable: mask_of(&grant.grantable),
+                        mask: mask_of(&grant.privileges, uses),
+                        grantable: mask_of(&grant.grantable, uses),
                         kind,
                         ..nothing
                     };
                     holds.push((grant.role.as_deref().map_or(PUBLIC, &mut id_of), hold));
+                }
+                if !kind.is_table() {
+                    continue;
                 }
                 for (role, mask) in PREDEFINED {
                     let hold = Hold {
@@ -508,8 +598,13 @@ impl Access {
                     holds.push((id_of(role), hold));
                 }
             }
-            let groups = std::iter::repeat_n(false, schema.groups.len());
-            future.push(groups.chain(schema.future.iter().map(|_| true)).collect());
+            let groups = schema.groups.iter().map(|group| group.kind);
+            let future = schema.future.iter().map(|_| GroupKind::NewTables);
+            kinds.push(groups.chain(future).collect());
+            let groups = schema.groups.iter();
+            let groups = groups.map(|group| group.kind.uses(group.as_owner));
+            let future = schema.future.iter().map(|_| bits::ANY_TABLE_USE);
+            all_uses.push(groups.chain(future).collect());
         }
 
         fn by_role<T>(count: usize, rows: Vec<(RoleId, T)>) -> Vec<Vec<T>> {
@@ -537,7 +632,9 @@ impl Access {
             superuser,
             createrole,
             parents: by_role(count, edges),
-            future,
+            kinds,
+            uses: all_uses,
+            named_schemas,
             holds: by_role(count, holds),
             schema_holds: by_role(count, schema_holds),
             inherited: Vec::new(),
@@ -623,15 +720,15 @@ impl Access {
 
     fn at<'a>(&self, found: &'a mut Holdings, schema: usize) -> &'a mut HeldInSchema {
         found.entry(schema).or_insert_with(|| HeldInSchema {
-            places: vec![Held::default(); self.future[schema].len()],
+            places: vec![Held::default(); self.kinds[schema].len()],
             ..HeldInSchema::default()
         })
     }
 
     fn find_recipients(&mut self) {
-        self.users = vec![Vec::new(); self.future.len()];
+        self.users = vec![Vec::new(); self.kinds.len()];
         self.shut_out = self
-            .future
+            .kinds
             .iter()
             .map(|places| vec![Vec::new(); places.len()])
             .collect();
@@ -812,7 +909,7 @@ impl Access {
         ) -> &'a mut Reach {
             reach.entry(schema).or_insert_with(|| Reach {
                 schema: Cell::default(),
-                places: vec![Cell::default(); access.future[schema].len()],
+                places: vec![Cell::default(); access.kinds[schema].len()],
             })
         }
         let mut take = |holdings: &Holdings, is_now: bool| {
@@ -836,9 +933,6 @@ impl Access {
                 for (cell, place) in reach.places.iter_mut().zip(&held.places) {
                     control(cell, whole);
                     if !held.usage {
-                        if is_now {
-                            cell.blocked |= place.mask | place.columns;
-                        }
                         continue;
                     }
                     if is_now {
@@ -863,6 +957,16 @@ impl Access {
                 view.switches_to_superuser = true;
             } else {
                 take(&self.own[role], false);
+            }
+        }
+        // What everyone holds says nothing about this login: by default, that is
+        // every function in every schema.
+        for (&schema, held) in &self.given[login] {
+            if !self.uses(login, schema) {
+                let reach = at(self, &mut view.reach, schema);
+                for (cell, place) in reach.places.iter_mut().zip(&held.places) {
+                    cell.blocked |= place.mask | place.columns;
+                }
             }
         }
 
@@ -928,9 +1032,10 @@ impl Access {
                     continue;
                 }
                 let reach = at(self, &mut view.reach, schema);
-                for (cell, place) in reach.places.iter_mut().zip(&held.places) {
+                let places = held.places.iter().zip(&self.uses[schema]);
+                for (cell, (place, uses)) in reach.places.iter_mut().zip(places) {
                     cell.could |= if place.owns {
-                        u8::MAX
+                        *uses
                     } else {
                         place.mask | place.columns
                     };
@@ -1008,8 +1113,8 @@ impl Access {
     fn places(&self, schema: usize, place: Option<usize>, lens: Lens) -> BTreeSet<usize> {
         match place {
             Some(place) => BTreeSet::from([place]),
-            None => (0..self.future[schema].len())
-                .filter(|&place| self.future[schema][place] == (lens == Lens::Future))
+            None => (0..self.kinds[schema].len())
+                .filter(|&place| self.kinds[schema][place].is_shown_by(lens))
                 .collect(),
         }
     }
@@ -1023,7 +1128,7 @@ impl Access {
         lens: Lens,
     ) -> Vec<Reason> {
         let wanted = self.places(schema, place, lens);
-        let mut taken: BTreeMap<usize, u8> = BTreeMap::new();
+        let mut taken: BTreeMap<usize, u16> = BTreeMap::new();
         let mut reasons = Vec::new();
         for way in ways {
             if self.superuser[way.acts_as] || !self.uses(way.acts_as, schema) {
@@ -1060,11 +1165,22 @@ impl Access {
         reasons
     }
 
-    fn control(&self, login: RoleId, ways: &[Way], schema: usize, place: Option<usize>) -> Control {
-        let wanted = self.places(schema, place, Lens::Access);
+    fn control(
+        &self,
+        login: RoleId,
+        ways: &[Way],
+        schema: usize,
+        place: Option<usize>,
+        lens: Lens,
+    ) -> Control {
+        let lens = match lens {
+            Lens::Future => Lens::Access,
+            lens => lens,
+        };
+        let wanted = self.places(schema, place, lens);
         let mut owned = BTreeSet::new();
         // Per place, as an option on one table says nothing about another.
-        let mut passed_on: BTreeMap<usize, u8> = BTreeMap::new();
+        let mut passed_on: BTreeMap<usize, u16> = BTreeMap::new();
         let mut found = Control::default();
         for way in ways {
             for hold in &self.schema_holds[way.role] {
@@ -1152,28 +1268,33 @@ impl Access {
         lens: Lens,
     ) -> Option<PlaceReport> {
         let id = *self.login_ids.get(login)?;
-        let places = self.future.get(schema)?;
+        let places = self.kinds.get(schema)?;
         if place.is_some_and(|place| place >= places.len()) {
             return None;
         }
         // The next table has no owner or grants to control yet.
-        let controlled = place.filter(|&place| !places[place]);
+        let controlled = place.filter(|&place| places[place] != GroupKind::NewTables);
         let ways = self.ways(id);
         let (reasons, control) = if self.superuser[id] {
             Default::default()
         } else {
             let reasons = match lens {
                 Lens::Control => Vec::new(),
-                Lens::Access | Lens::Future => self.reasons(&ways, schema, place, lens),
+                Lens::Access | Lens::Future | Lens::Functions => {
+                    self.reasons(&ways, schema, place, lens)
+                }
             };
-            (reasons, self.control(id, &ways, schema, controlled))
+            (reasons, self.control(id, &ways, schema, controlled, lens))
         };
         let reach = self.logins[login].reach.get(&schema);
         let mut switchable = self.switchable[id].iter().map(|&(role, _)| role);
         Some(PlaceReport {
             reasons,
             control,
-            blocked: reach.is_some_and(|reach| reach.places.iter().any(|cell| cell.blocked != 0)),
+            blocked: reach.is_some_and(|reach| {
+                let mut places = self.places(schema, place, lens).into_iter();
+                places.any(|place| reach.places[place].blocked != 0)
+            }),
             superuser: self
                 .name(switchable.find(|&role| self.superuser[role] && !self.superuser[id])),
         })
@@ -1186,7 +1307,7 @@ impl Access {
         let owner = self.map.owner.as_ref();
         let schemas = match lens {
             Lens::Control => 0..0,
-            Lens::Access | Lens::Future => 0..self.map.schemas.len(),
+            Lens::Access | Lens::Future | Lens::Functions => 0..self.map.schemas.len(),
         };
         Some(LoginReport {
             owns_database: !self.superuser[id]
@@ -1245,7 +1366,7 @@ impl Access {
                 .enumerate()
                 .map(|(number, schema)| SchemaView {
                     other_creators: self.other_creators(number),
-                    name: schema.name.clone(),
+                    name: (number < self.named_schemas).then(|| schema.name.clone()),
                     owner: schema.owner.clone(),
                     create: schema.create.clone(),
                     places: schema
@@ -1258,15 +1379,19 @@ impl Access {
                             owner: group.owner.clone(),
                             future: false,
                             row_security: group.row_security,
+                            as_owner: group.as_owner,
+                            uses: group.kind.uses(group.as_owner),
                             grants: group.grants.clone(),
                         })
                         .chain(schema.future.iter().map(|new| PlaceView {
-                            kind: "new tables",
+                            kind: GroupKind::NewTables,
                             names: Vec::new(),
                             count: 1,
                             owner: Some(new.creator.clone()),
                             future: true,
                             row_security: false,
+                            as_owner: false,
+                            uses: bits::ANY_TABLE_USE,
                             grants: new.grants.clone(),
                         }))
                         .collect(),

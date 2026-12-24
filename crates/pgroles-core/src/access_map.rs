@@ -1,13 +1,14 @@
-//! Who can do what with the tables of a database, and why.
+//! Who can do what with the tables, functions and foreign servers of a
+//! database, and why.
 //!
 //! An [`AccessMap`] is what the catalogs say: roles, memberships, owners and
 //! grants. [`Access`] applies PostgreSQL's rules to it. This is the one place
 //! in pgroles that does so for everyone and everything at once. A live test in
 //! `pgroles-inspect` compares it with PostgreSQL's own answers.
 //!
-//! Tables of one schema with the same owner and grants are one [`TableGroup`],
-//! so the size of a map depends on how many ways access is given rather than on
-//! how many tables there are.
+//! Objects of one kind and schema with the same owner and grants are one
+//! [`ObjectGroup`], so the size of a map depends on how many ways access is
+//! given rather than on how many objects there are.
 
 mod evaluate;
 
@@ -33,6 +34,8 @@ pub struct AccessMap {
     pub roles: Vec<MapRole>,
     pub memberships: Vec<MapMembership>,
     pub schemas: Vec<MapSchema>,
+    /// Foreign servers and foreign-data wrappers, which are in no schema.
+    pub servers: Vec<ObjectGroup>,
     /// Whether this comes from a review file, which names no tables or owners. A
     /// grant on one table then looks the same as a grant on all of them.
     pub vague: bool,
@@ -97,21 +100,44 @@ pub struct MapSchema {
     /// Who holds `USAGE` and `CREATE` `WITH GRANT OPTION`. Owners need none.
     pub grantable_usage: BTreeSet<String>,
     pub grantable_create: BTreeSet<String>,
-    pub groups: Vec<TableGroup>,
+    pub groups: Vec<ObjectGroup>,
     /// What a table gets when it is created now, by who creates it.
     pub future: Vec<NewTables>,
 }
 
-/// Tables of one kind and schema with the same owner and grants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupKind {
+    Tables,
+    Views,
+    MaterializedViews,
+    ForeignTables,
+    /// Aggregates and window functions too.
+    Functions,
+    Procedures,
+    /// PostgreSQL calls these for a trigger. Nobody else can.
+    TriggerFunctions,
+    /// The same for an event trigger. Only superusers can create those, so
+    /// `EXECUTE` is of no use to anyone.
+    EventTriggerFunctions,
+    ForeignServers,
+    ForeignDataWrappers,
+    /// The tables that someone creates next.
+    NewTables,
+}
+
+/// Objects of one kind and schema with the same owner and grants.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TableGroup {
-    pub kind: &'static str,
+pub struct ObjectGroup {
+    pub kind: GroupKind,
     /// Empty in a review file, which only says that there are some.
     pub names: Vec<String>,
     pub owner: Option<String>,
     pub grants: Vec<MapGrant>,
     /// Row security can hide rows from whoever may read the table.
     pub row_security: bool,
+    /// Functions that run with the rights of their owner (`SECURITY DEFINER`).
+    pub as_owner: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,7 +206,7 @@ pub fn from_review(file: serde_json::Value) -> Result<AccessMap, NotAReview> {
         (name != PUBLIC_ROLE).then(|| name.to_string())
     };
     let mut memberships = Vec::new();
-    let mut schemas: BTreeMap<String, BTreeMap<&'static str, Vec<MapGrant>>> = BTreeMap::new();
+    let mut schemas: BTreeMap<String, BTreeMap<GroupKind, Vec<MapGrant>>> = BTreeMap::new();
     for edge in edges {
         match edge.kind {
             EdgeKind::Membership => {
@@ -207,10 +233,10 @@ pub fn from_review(file: serde_json::Value) -> Result<AccessMap, NotAReview> {
                     continue;
                 };
                 let kind = match kind {
-                    "table" => "tables",
-                    "view" => "views",
-                    "materialized_view" => "materialized views",
-                    "foreign_table" => "foreign tables",
+                    "table" => GroupKind::Tables,
+                    "view" => GroupKind::Views,
+                    "materialized_view" => GroupKind::MaterializedViews,
+                    "foreign_table" => GroupKind::ForeignTables,
                     _ => continue,
                 };
                 let grants = schemas.entry(schema.to_string()).or_default();
@@ -256,17 +282,19 @@ pub fn from_review(file: serde_json::Value) -> Result<AccessMap, NotAReview> {
                 grantable_create: BTreeSet::new(),
                 groups: groups
                     .into_iter()
-                    .map(|(kind, grants)| TableGroup {
+                    .map(|(kind, grants)| ObjectGroup {
                         kind,
                         names: Vec::new(),
                         owner: None,
                         grants,
                         row_security: false,
+                        as_owner: false,
                     })
                     .collect(),
                 future: Vec::new(),
             })
             .collect(),
+        servers: Vec::new(),
         vague: true,
         recorded: Some(recorded),
     })
