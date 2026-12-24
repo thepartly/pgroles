@@ -59,11 +59,13 @@ release or namespace names.
 | `GcpAuthFailed`, `SetRoleFailed` | Workload Identity token or post-login role switch failed. [Check authentication](#connection-and-authentication). |
 | `InvalidSpec` | The object passed admission but is not a valid pgroles policy. [Check policy validation](#policy-validation). |
 | `AbsenceAssertionsIgnored=True` | The policy uses `ensure: absent` with additive reconciliation, which never revokes. Switch to `adopt` or `authoritative` to enforce it. |
+| `UndeclaredAccess=True` | Roles outside every policy on this database hold access in its schemas. The policy still reconciles. [Decide each role](/docs/adoption#undeclared-roles). |
 | `InvalidDatabaseTarget` | A database grant names a database other than the one the connection reaches. Set `object.name` to `current_database()`. [Check database objects](#missing-database-objects). |
 | `InvalidRoutineTarget` | A function or procedure grant names a routine PostgreSQL cannot resolve. The message lists the input-type signatures to use. [Check database objects](#missing-database-objects). |
 | `InsufficientPrivileges` | The executor can connect but cannot inspect or apply an operation. [Check executor privileges](#executor-privileges). |
 | `ExecutorAuthority` | The authority preflight found a statement the executor cannot run, before any SQL executed. [Resolve the authority gap](#executor-authority-blocks-execution). |
-| `MissingDatabaseObject` | An external object referenced by the policy is absent. [Check database objects](#missing-database-objects). |
+| `InvalidObjectTarget` | A grant names an object of another kind, such as a view declared as a `table`. The message names the kind to declare. [Check database objects](#missing-database-objects). |
+| `MissingDatabaseObject` | An object or schema named by the policy is absent. [Check database objects](#missing-database-objects). |
 | `UnsatisfiableWildcardGrant` | A wildcard matched objects the executor cannot grant on. [Check wildcard grants](#wildcard-grants). |
 | `ConflictingPolicy` | Another policy on the same database or server can undo this one's work. [Resolve the conflict](#policy-conflicts). |
 | `UnsafeRoleDrops` | A role drop is blocked by owned objects or other dependencies. [Plan a safe retirement](#unsafe-role-drops). |
@@ -210,19 +212,27 @@ the input-type signatures of routines with that name in the schema. Name the
 routine by one of them, such as `process(integer)`. See
 [function signatures](/docs/grants#function-signatures).
 
-Before issuing DDL, the operator checks external schema references. Schemas
-declared in `spec.schemas` are excluded because the operator can create them;
-schemas referenced only by grants or default privileges must already exist.
+`InvalidObjectTarget` means a grant names an object that exists as another
+kind. PostgreSQL accepts `GRANT ... ON TABLE` for a view, but the privilege is
+then recorded on a view, so the declared `table` grant never converges. The
+message gives the `type` to declare instead. Foreign tables and other kinds
+pgroles does not manage cannot be named in a grant.
 
-`MissingDatabaseObject` therefore usually means one of three things:
+`MissingDatabaseObject` means a relation, type or schema named by the policy
+is not in the connected database. Before planning, the operator resolves every
+named target and lists all the ones it cannot find, up to 50. It usually means
+one of three things:
 
-- the policy references a misspelled or not-yet-migrated schema
-- the operator should own the schema, but it is not declared in `spec.schemas`
+- the name is misspelled, or a migration has not created the object yet
+- the operator should create the schema, but it is not declared in
+  `spec.schemas`
 - the connection points at the wrong PostgreSQL database
 
-The same reason can classify PostgreSQL undefined-object errors that pass the
-preflight. Read `last_error`, then create or declare the object, remove the
-reference, or correct the database connection.
+Nothing in the policy is applied until its targets resolve. For objects that a
+migration creates later, use a wildcard grant with default privileges, or
+deploy the policy after the migration. The same reason can classify an
+undefined-object error from PostgreSQL when an object is dropped between
+planning and apply.
 
 ## Wildcard grants
 
@@ -471,5 +481,6 @@ kubectl annotate pgr "$POLICY" --namespace "$NAMESPACE" \
 ```
 
 Then re-read conditions rather than relying only on Events. Several reasons,
-including `InvalidDatabaseTarget`, `MissingDatabaseObject`, `InvalidConnectionParams`, and
+including `InvalidDatabaseTarget`, `InvalidObjectTarget`,
+`MissingDatabaseObject`, `InvalidConnectionParams`, and
 `UnsatisfiableWildcardGrant`, do not emit dedicated Events.

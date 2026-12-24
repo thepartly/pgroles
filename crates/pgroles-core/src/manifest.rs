@@ -126,6 +126,13 @@ pub enum ManifestError {
     #[error("database grant targets must name the connected database explicitly")]
     DatabaseGrantMissingName,
 
+    #[error("grant to \"{role}\" on {target} {problem}")]
+    InvalidGrantTarget {
+        role: String,
+        target: String,
+        problem: &'static str,
+    },
+
     // A target missing either half would render against `public` or the
     // search path, which nothing in the manifest names.
     #[error(
@@ -447,6 +454,7 @@ pub struct ProfileObjectTarget {
     /// PostgreSQL object kind.
     pub object_type: ObjectType,
     /// Object name, or "*" for all objects of this type. Omit for schema-level grants.
+    /// Types must be named one by one.
     #[serde(default)]
     pub name: Option<String>,
 }
@@ -716,13 +724,16 @@ pub struct ObjectTarget {
     /// PostgreSQL object kind.
     pub object_type: ObjectType,
 
-    /// Schema name. Required for most object types except database.
+    /// Schema that contains the object. Required except for `schema` and
+    /// `database` targets, which must omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = MAX_IDENTIFIER))]
     pub schema: Option<String>,
 
-    /// Object name, or "*" for all objects. Omit for schema-level grants;
-    /// required for database grants, where it names the connected database.
+    /// Object name, or "*" for all objects of the type in the schema. A
+    /// `schema` target puts the schema's name here, and a `database` target the
+    /// connected database's. `schema`, `database` and `type` targets take no
+    /// wildcard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = MAX_OBJECT_NAME))]
     pub name: Option<String>,
@@ -1511,6 +1522,7 @@ pub(crate) fn expand_manifest_unchecked_grantees(
     )?;
     validate_database_grant_targets(&grants)?;
     validate_grant_targets_complete(&grants)?;
+    validate_grant_target_shapes(&grants)?;
     validate_default_privilege_scopes(&default_privileges)?;
     validate_ensure_conflicts(
         manifest.default_owner.as_deref(),
@@ -1743,6 +1755,32 @@ fn validate_grant_targets_complete(grants: &[Grant]) -> Result<(), ManifestError
             role: grant.role.clone(),
             target: describe_object_target(object),
             field,
+        });
+    }
+    Ok(())
+}
+
+/// A complete target can still be one that never converges.
+///
+/// Inspection keys a schema or database by `name` alone, so a `schema` beside
+/// it makes a key no live ACL matches. A wildcard must be one PostgreSQL can
+/// grant on.
+fn validate_grant_target_shapes(grants: &[Grant]) -> Result<(), ManifestError> {
+    for grant in grants {
+        let object = &grant.object;
+        let wildcard = object.name.as_deref() == Some("*");
+        let problem = match object.object_type {
+            ObjectType::Schema | ObjectType::Database if object.schema.is_some() => {
+                "takes no `object.schema`; `object.name` alone names it"
+            }
+            // PostgreSQL has no `GRANT ... ON ALL TYPES IN SCHEMA`.
+            ObjectType::Schema | ObjectType::Type if wildcard => "takes no wildcard; name each one",
+            _ => continue,
+        };
+        return Err(ManifestError::InvalidGrantTarget {
+            role: grant.role.clone(),
+            target: describe_object_target(object),
+            problem,
         });
     }
     Ok(())
@@ -3453,6 +3491,48 @@ default_privileges:
         let reserialized = serde_yaml::to_string(&manifest).unwrap();
         assert!(reserialized.contains("ensure: absent"));
         assert!(!reserialized.contains("ensure: present"));
+    }
+
+    #[test]
+    fn a_complete_grant_target_must_also_be_one_that_converges() {
+        let expand = |object: &str| {
+            let yaml = format!(
+                "roles: [{{name: r}}]\ngrants: [{{role: r, privileges: [USAGE], object: {object}}}]"
+            );
+            expand_manifest(&parse_manifest(&yaml).unwrap())
+        };
+        for object in [
+            "{type: schema, schema: app, name: app}",
+            "{type: schema, name: \"*\"}",
+            "{type: database, schema: app, name: db}",
+            "{type: type, schema: app, name: \"*\"}",
+        ] {
+            assert!(
+                matches!(
+                    expand(object),
+                    Err(ManifestError::InvalidGrantTarget { .. })
+                ),
+                "{object}"
+            );
+        }
+        for object in [
+            "{type: schema, name: app}",
+            "{type: database, name: db}",
+            "{type: table, schema: app, name: \"*\"}",
+            "{type: type, schema: app, name: mood}",
+        ] {
+            assert!(expand(object).is_ok(), "{object}");
+        }
+
+        let profile = parse_manifest(
+            "profiles: {p: {grants: [{privileges: [USAGE], object: {type: type, name: \"*\"}}]}}\n\
+             schemas: [{name: app, profiles: [p]}]",
+        )
+        .unwrap();
+        assert!(matches!(
+            expand_manifest(&profile),
+            Err(ManifestError::InvalidGrantTarget { .. })
+        ));
     }
 
     #[test]

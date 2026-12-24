@@ -233,6 +233,7 @@ fn diagnostic_from_manifest_error(yaml: &str, error: ManifestError) -> PolicyDia
         ManifestError::DatabaseGrantMissingName => {
             ("database_grant_missing_name", Some("grants"), None)
         }
+        ManifestError::InvalidGrantTarget { .. } => ("invalid_grant_target", Some("grants"), None),
         ManifestError::IncompleteGrantTarget { .. } => {
             ("incomplete_grant_target", Some("grants"), None)
         }

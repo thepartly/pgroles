@@ -69,6 +69,7 @@ status:
 | `Paused` | `True` while `spec.suspend` stops reconciliation |
 | `ApprovalUnset` | `True` while `spec.approval` is omitted and inferred from `spec.mode` (deprecated) |
 | `ApprovalIgnored` | `True` when a plan is approved but `spec.mode: observe` means it will never execute |
+| `UndeclaredAccess` | `True` when roles no policy on the database declares hold direct access in this policy's schemas. The message names up to 20 roles and 5 schemas for each |
 
 `ApprovalUnset` and `ApprovalIgnored` are advisory: they report a configuration
 that will not do what it looks like, and neither indicates a failed
@@ -192,7 +193,7 @@ Ephemeral access requests carry their own Events, recorded on the
 request's history lives, not `kubectl describe pgr`.
 
 Not every failure becomes an Event. `InvalidDatabaseTarget`,
-`MissingDatabaseObject`, `InvalidConnectionParams`, and `UnsatisfiableWildcardGrant` are condition
+`InvalidObjectTarget`, `MissingDatabaseObject`, `InvalidConnectionParams`, and `UnsatisfiableWildcardGrant` are condition
 *reasons* only — they appear in `status.conditions[].reason` and never as an
 Event, so alert on the condition rather than watching for an Event that will
 not arrive.

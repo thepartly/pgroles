@@ -216,14 +216,14 @@
                               "description": "Object kind and target to which the privileges apply.",
                               "properties": {
                                 "name": {
-                                  "description": "Object name, or \"*\" for all objects. Omit for schema-level grants;\nrequired for database grants, where it names the connected database.",
+                                  "description": "Object name, or \"*\" for all objects of the type in the schema. A\n`schema` target puts the schema's name here, and a `database` target the\nconnected database's. `schema`, `database` and `type` targets take no\nwildcard.",
                                   "maxLength": 256,
                                   "minLength": 1,
                                   "nullable": true,
                                   "type": "string"
                                 },
                                 "schema": {
-                                  "description": "Schema name. Required for most object types except database.",
+                                  "description": "Schema that contains the object. Required except for `schema` and\n`database` targets, which must omit it.",
                                   "maxLength": 63,
                                   "minLength": 1,
                                   "nullable": true,
