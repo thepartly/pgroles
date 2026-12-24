@@ -25,8 +25,8 @@ These are the only forward-looking items on this page:
 {% /callout %}
 
 `pgroles plan` previews a policy against PostgreSQL directly. Use `pgroles candidate`
-to create and inspect operator candidates; decisions remain in the authenticated
-Kubernetes approval workflow.
+to create and inspect operator candidates, and `kubectl` or [`pgroles ui`](/docs/ui)
+to decide plans through the authenticated Kubernetes API.
 
 ## Observe mode
 
@@ -216,7 +216,8 @@ outright: setting them now does nothing at all, which is deliberate — a retire
 approval mechanism that still worked would be a silent bypass of everything
 below.
 
-Approve the plan you reviewed:
+[`pgroles ui`](/docs/ui) makes this write from a page that shows the SQL first.
+With `kubectl`, approve the plan you reviewed:
 
 ```bash
 kubectl patch pgplan "$PLAN" --namespace "$NAMESPACE" \

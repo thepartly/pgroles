@@ -61,6 +61,7 @@ const docsNavigation = [
           { title: 'Plan approval', href: '/docs/operator-plan-approval' },
           { title: 'Candidates and promotion', href: '/docs/operator-candidates' },
           { title: 'Ephemeral access', href: '/docs/ephemeral-access' },
+          { title: 'Review in a browser', href: '/docs/ui' },
         ],
       },
       {

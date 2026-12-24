@@ -2105,6 +2105,9 @@ jobs:
           grep -q 'not basic-policy' /tmp/cli-replaces.txt \
             || { echo "::error::the refusal did not name the policy mismatch"; exit 1; }
 
+          # The local UI writes a decision that the live CRD accepts.
+          scripts/e2e-ui-decision.sh default "$cli_plan"
+
           kubectl delete pgcand "$cli_cand" --wait=true
 
           # Cleanup
