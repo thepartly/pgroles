@@ -19,6 +19,7 @@ mod memberships;
 mod preflight;
 mod privileges;
 mod public_grants;
+mod revoke_checks;
 mod roles;
 mod routines;
 mod safety;
@@ -108,6 +109,15 @@ pub enum InspectError {
          pgroles reconciles database ACLs only for the connected database"
     )]
     DatabaseTargetMismatch { target: String, connected: String },
+    #[error(
+        "a {object_type}{} is literally named \"*\", which a policy reads as every object of that \
+         type; rename it, or revoke what managed roles hold on it",
+        .schema.as_ref().map(|schema| format!(" in schema {schema:?}")).unwrap_or_default()
+    )]
+    ObjectNamedWildcard {
+        object_type: pgroles_core::manifest::ObjectType,
+        schema: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +166,10 @@ pub struct InspectionDiagnostics {
     /// their presence never stops inspection or reconciliation from
     /// proceeding.
     pub column_level_grants: Vec<ColumnLevelGrantDiagnostic>,
+    /// Privileges managed roles hold on foreign tables, foreign servers or
+    /// foreign-data wrappers that no rule brings under management. Advisory,
+    /// like `column_level_grants`.
+    pub unmanaged_foreign_grants: Vec<UnmanagedForeignGrant>,
     /// Roles outside the policy that hold direct access in its schemas. Filled
     /// only for a config built with
     /// [`InspectConfig::reporting_undeclared_access`]. Advisory: a plan never
@@ -168,13 +182,28 @@ impl InspectionDiagnostics {
     pub fn is_empty(&self) -> bool {
         self.unsatisfiable_wildcard_grants.is_empty()
             && self.column_level_grants.is_empty()
+            && self.unmanaged_foreign_grants.is_empty()
             && self.undeclared_grantees.is_empty()
+    }
+
+    /// Findings on managed roles that never stop reconciliation, for callers to
+    /// show as warnings. [`undeclared_grantees`](Self::undeclared_grantees)
+    /// needs an explanation of its own and is left out.
+    pub fn advisories(&self) -> impl Iterator<Item = String> + '_ {
+        self.column_level_grants
+            .iter()
+            .map(ToString::to_string)
+            .chain(
+                self.unmanaged_foreign_grants
+                    .iter()
+                    .map(ToString::to_string),
+            )
     }
 
     /// Render the blocking diagnostics (unsatisfiable wildcard grants) as the
     /// error message `diff`/`apply` and the operator fail with, one per line.
     /// Returns `None` when nothing blocks reconciliation. Advisory
-    /// diagnostics ([`column_level_grants`](Self::column_level_grants) and
+    /// diagnostics ([`advisories`](Self::advisories) and
     /// [`undeclared_grantees`](Self::undeclared_grantees)) are deliberately
     /// excluded — callers surface those as warnings separately.
     pub fn blocking_message(&self) -> Option<String> {
@@ -195,8 +224,8 @@ impl InspectionDiagnostics {
 ///
 /// NOTE: production paths do NOT use this impl — the CLI and operator render
 /// [`InspectionDiagnostics::blocking_message`] for the failure path and
-/// iterate the advisory lists for the warning path separately, so severity
-/// stays visible. This impl exists for logging/debugging convenience.
+/// [`InspectionDiagnostics::advisories`] for the warning path separately, so
+/// severity stays visible. This impl exists for logging/debugging convenience.
 impl std::fmt::Display for InspectionDiagnostics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut wrote_any = false;
@@ -207,7 +236,7 @@ impl std::fmt::Display for InspectionDiagnostics {
             write!(f, "{diagnostic}")?;
             wrote_any = true;
         }
-        for diagnostic in &self.column_level_grants {
+        for diagnostic in self.advisories() {
             if wrote_any {
                 writeln!(f)?;
             }
@@ -315,6 +344,51 @@ impl std::fmt::Display for ColumnLevelGrantDiagnostic {
     }
 }
 
+/// Privileges a managed role holds on foreign objects that the manifest does
+/// not manage, aggregated by `(role, object_type, schema)`.
+///
+/// pgroles manages foreign objects of a kind only once a rule names that kind
+/// (see `ForeignScope`), so without this a clean plan would hide them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmanagedForeignGrant {
+    pub role: String,
+    pub object_type: ObjectType,
+    /// `None` for foreign servers and foreign-data wrappers.
+    pub schema: Option<String>,
+    pub privileges: std::collections::BTreeSet<Privilege>,
+    pub object_count: usize,
+    /// The first few object names, sorted.
+    pub examples: Vec<String>,
+}
+
+impl std::fmt::Display for UnmanagedForeignGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let privileges = self
+            .privileges
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut objects = self.examples.join(", ");
+        let skipped = self.object_count.saturating_sub(self.examples.len());
+        if skipped > 0 {
+            objects.push_str(&format!(", … (+{skipped} more)"));
+        }
+        let place = self
+            .schema
+            .as_ref()
+            .map(|schema| format!(" in schema \"{schema}\""))
+            .unwrap_or_default();
+        write!(
+            f,
+            "UnmanagedForeignGrant: \"{}\" holds {privileges} on {}{place} [{objects}], which \
+             the manifest does not manage; the plan leaves it unchanged. Declare a `type: {}` \
+             grant{place} to manage these privileges",
+            self.role, self.object_type, self.object_type
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsatisfiableWildcardObject {
     pub name: String,
@@ -391,8 +465,8 @@ pub(crate) struct WildcardGrantPattern {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct PublicObjectScope {
     pub object_type: pgroles_core::manifest::ObjectType,
-    /// Schema containing the objects. `None` for schema- and database-typed
-    /// targets (which put the schema/database name in `name`).
+    /// Schema containing the objects. `None` for targets outside a schema
+    /// (which put the schema, database, server or wrapper name in `name`).
     pub schema: Option<String>,
     /// Object name, `"*"` for every object of the type in the schema, `None`
     /// for database targets.
@@ -471,6 +545,8 @@ pub struct InspectConfig {
     /// Default-privilege entry scopes from the manifest.
     pub(crate) default_priv_scopes: Vec<DefaultPrivScopePattern>,
 
+    /// Foreign objects some rule for a role names.
+    pub(crate) foreign_scope: privileges::ForeignScope,
     /// Roles accounted for when reporting access held by undeclared roles.
     /// `None` skips that read.
     pub(crate) accounted_roles: Option<BTreeSet<String>>,
@@ -504,6 +580,7 @@ impl InspectConfig {
             DefaultScopeKey,
             BTreeSet<pgroles_core::manifest::Privilege>,
         > = BTreeMap::new();
+        let mut foreign_scope = privileges::ForeignScope::default();
 
         // Collect role names
         for role_def in &expanded.roles {
@@ -541,10 +618,7 @@ impl InspectConfig {
             // range-scan, so only present wildcards become patterns.
             if grant.object.name.as_deref() == Some("*")
                 && grant.ensure == Ensure::Present
-                && !matches!(
-                    grant.object.object_type,
-                    ObjectType::Schema | ObjectType::Database
-                )
+                && grant.object.object_type.is_schema_object()
                 && let Some(schema) = &grant.object.schema
             {
                 let key = (grant.role.clone(), grant.object.object_type, schema.clone());
@@ -552,6 +626,11 @@ impl InspectConfig {
                     .entry(key)
                     .or_default()
                     .extend(grant.privileges.iter().copied());
+            }
+            // PUBLIC rules are scoped by `public_object_scopes` and say
+            // nothing about what roles may hold.
+            if grant.role != "PUBLIC" {
+                foreign_scope.include(grant.object.object_type, grant.object.schema.as_deref());
             }
             if grant.role == "PUBLIC" {
                 let key = (
@@ -643,6 +722,7 @@ impl InspectConfig {
                     },
                 )
                 .collect(),
+            foreign_scope,
         }
     }
 
@@ -726,6 +806,9 @@ impl InspectConfig {
                     }
                 })
                 .collect(),
+            // Rows outside `privilege_schemas` never reach the derivation, so
+            // foreign tables need no further narrowing.
+            foreign_scope: base.foreign_scope,
         }
     }
 
@@ -762,10 +845,12 @@ impl InspectConfig {
             PublicScopeKey,
             BTreeSet<pgroles_core::manifest::Privilege>,
         > = BTreeMap::new();
+        let mut foreign_scope = privileges::ForeignScope::default();
 
         // The read leaves out only roles every member accounts for.
         let mut accounted_roles: Option<BTreeSet<String>> = None;
         for config in configs {
+            foreign_scope.merge(&config.foreign_scope);
             if let Some(accounted) = &config.accounted_roles {
                 accounted_roles = Some(match accounted_roles {
                     Some(shared) => shared.intersection(accounted).cloned().collect(),
@@ -836,6 +921,7 @@ impl InspectConfig {
                     },
                 )
                 .collect(),
+            foreign_scope,
         }
     }
 
@@ -956,21 +1042,25 @@ pub async fn inspect_all(
         return Ok(graph);
     }
 
-    // Object privileges (no wildcard patterns for unscoped inspection)
-    if !schema_refs.is_empty() {
-        // No wildcard patterns and no PUBLIC scopes: `generate` reads only
-        // explicit managed-role state and never invents PUBLIC or absence
-        // policy from what it finds.
-        let privileges =
-            privileges::fetch_privileges_with_wildcards(pool, &schema_refs, &role_refs, &[], &[])
-                .await?;
-        for (key, state) in privileges.grants {
-            graph.grants.insert(key, state);
-        }
-        // Owner-inherent entries are never exported: nobody granted them.
-        graph.inherent_grants.extend(privileges.inherent);
-        remove_redundant_schema_owner_grants(&mut graph);
+    // Object privileges. No wildcard patterns and no PUBLIC scopes: `generate`
+    // reads only explicit managed-role state and never invents PUBLIC or
+    // absence policy from what it finds. Foreign servers belong to no schema,
+    // so this runs even when there are none.
+    let privileges = privileges::fetch_privileges_with_wildcards(
+        pool,
+        &schema_refs,
+        &role_refs,
+        &[],
+        &[],
+        &privileges::ForeignScope::all(&schema_refs),
+    )
+    .await?;
+    for (key, state) in privileges.grants {
+        graph.grants.insert(key, state);
     }
+    // Owner-inherent entries are never exported: nobody granted them.
+    graph.inherent_grants.extend(privileges.inherent);
+    remove_redundant_schema_owner_grants(&mut graph);
 
     // Database privileges
     let (db_grants, db_inherent) = fetch_database_privileges(pool, &role_refs).await?;

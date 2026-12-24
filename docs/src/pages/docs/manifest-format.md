@@ -160,7 +160,7 @@ In this example:
 
 ## Wildcard grants and future objects
 
-Use `name: "*"` to grant on all current objects of a type in a schema. pgroles expands relation wildcards safely by object type, so `table`, `view`, and `materialized_view` privileges do not bleed across each other.
+Use `name: "*"` to grant on all current objects of a type in a schema. pgroles expands relation wildcards safely by object type, so `table`, `view`, `materialized_view`, and `foreign_table` privileges do not bleed across each other.
 
 Pair wildcard grants with `default_privileges` when the same role should access future objects created by the migration or owner role. Wildcards cover existing objects at reconcile time; default privileges cover objects created later.
 

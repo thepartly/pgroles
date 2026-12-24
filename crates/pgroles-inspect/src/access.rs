@@ -74,6 +74,11 @@ fn kind_of(object_type: ObjectType) -> Kind {
             holds: RELATION_HOLDS,
             holds_column: COLUMN_HOLDS,
         },
+        ObjectType::ForeignTable => Kind {
+            objects: relation!("'f'", "r"),
+            holds: RELATION_HOLDS,
+            holds_column: COLUMN_HOLDS,
+        },
         ObjectType::Sequence => Kind {
             objects: relation!("'S'", "s"),
             holds: "has_sequence_privilege(a.oid, o.oid, p.privilege)",
@@ -119,6 +124,20 @@ fn kind_of(object_type: ObjectType) -> Kind {
                       FROM pg_database d WHERE $1 IS NULL AND d.datname = current_database() \
                       AND ($2 IS NULL OR d.datname = $2)",
             holds: "has_database_privilege(a.oid, o.oid, p.privilege)",
+            holds_column: "false",
+        },
+        ObjectType::ForeignServer => Kind {
+            objects: "SELECT s.oid, s.srvname::text AS name, NULL::oid AS schema_oid, \
+                      s.srvowner AS owner, coalesce(s.srvacl, acldefault('S', s.srvowner)) AS acl \
+                      FROM pg_foreign_server s WHERE $1 IS NULL AND s.srvname = $2",
+            holds: "has_server_privilege(a.oid, o.oid, p.privilege)",
+            holds_column: "false",
+        },
+        ObjectType::ForeignDataWrapper => Kind {
+            objects: "SELECT w.oid, w.fdwname::text AS name, NULL::oid AS schema_oid, \
+                      w.fdwowner AS owner, coalesce(w.fdwacl, acldefault('F', w.fdwowner)) AS acl \
+                      FROM pg_foreign_data_wrapper w WHERE $1 IS NULL AND w.fdwname = $2",
+            holds: "has_foreign_data_wrapper_privilege(a.oid, o.oid, p.privilege)",
             holds_column: "false",
         },
     }
@@ -500,7 +519,7 @@ impl RoleMap {
 /// Whether a predefined role carries the privilege without an ACL entry.
 ///
 /// Both roles act on relations, sequences included, and add `USAGE` on schemas.
-/// They give nothing on a type or routine.
+/// They give nothing on a type, routine, foreign server or foreign-data wrapper.
 fn grants_by_itself(role: &str, held: Held) -> bool {
     let privilege = held.privilege;
     match (role, held.object_type) {
@@ -509,7 +528,12 @@ fn grants_by_itself(role: &str, held: Held) -> bool {
         }
         (
             _,
-            ObjectType::Schema | ObjectType::Database | ObjectType::Function | ObjectType::Type,
+            ObjectType::Schema
+            | ObjectType::Database
+            | ObjectType::Function
+            | ObjectType::Type
+            | ObjectType::ForeignServer
+            | ObjectType::ForeignDataWrapper,
         ) => false,
         ("pg_read_all_data", _) => privilege == Privilege::Select,
         ("pg_write_all_data", _) => matches!(
@@ -569,6 +593,8 @@ mod tests {
         assert!(carries(read, ObjectType::Schema, Privilege::Usage));
         assert!(carries(write, ObjectType::Schema, Privilege::Usage));
         assert!(carries(write, ObjectType::Sequence, Privilege::Update));
+        assert!(carries(read, ObjectType::ForeignTable, Privilege::Select));
+        assert!(!carries(read, ObjectType::ForeignServer, Privilege::Usage));
         assert!(!carries(read, ObjectType::Type, Privilege::Usage));
         assert!(!carries(read, ObjectType::Sequence, Privilege::Usage));
         assert!(!carries(read, ObjectType::Table, Privilege::Update));

@@ -745,6 +745,11 @@ mod tests {
                 "grants",
             ),
             (
+                "roles:\n  - name: app\ngrants:\n  - role: app\n    privileges: [USAGE]\n    object: {type: foreign_server}\n",
+                "invalid_grant_target",
+                "grants",
+            ),
+            (
                 "default_privileges:\n  - owner: app\n    schema: public\n    scope: {type: global}\n    grant: []\n",
                 "default_privilege_scope_conflict",
                 "default_privileges",

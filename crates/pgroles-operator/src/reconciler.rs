@@ -759,7 +759,8 @@ fn inspect_error_is_non_transient(error: &pgroles_inspect::InspectError) -> bool
         }
         pgroles_inspect::InspectError::ConflictingRoutineRules { .. }
         | pgroles_inspect::InspectError::UnresolvedRoutine { .. }
-        | pgroles_inspect::InspectError::UnresolvedTargets(_) => true,
+        | pgroles_inspect::InspectError::UnresolvedTargets(_)
+        | pgroles_inspect::InspectError::ObjectNamedWildcard { .. } => true,
         // A scope the shared snapshot never read: a programming error in the
         // caller, not something a retry can fix.
         pgroles_inspect::InspectError::ScopeNotCovered(_)
@@ -1525,6 +1526,16 @@ async fn apply_under_lock(
             grantee = %diagnostic.grantee,
             columns = ?diagnostic.columns,
             "detected column-level grant pgroles does not manage"
+        );
+    }
+    for diagnostic in &inspection.diagnostics.unmanaged_foreign_grants {
+        tracing::warn!(
+            role = %diagnostic.role,
+            object_type = %diagnostic.object_type,
+            schema = ?diagnostic.schema,
+            objects = diagnostic.object_count,
+            examples = ?diagnostic.examples,
+            "detected foreign object grant the policy does not manage"
         );
     }
     report_undeclared_access(ctx, resource, &inspection.diagnostics.undeclared_grantees).await?;
@@ -3998,6 +4009,7 @@ impl ReconcileError {
                 pgroles_inspect::InspectError::DatabaseTargetMismatch { .. } => {
                     "InvalidDatabaseTarget"
                 }
+                pgroles_inspect::InspectError::ObjectNamedWildcard { .. } => "InvalidGrantTarget",
             },
             ReconcileError::SqlExec(error) => match classify_sqlx_error(error) {
                 SqlErrorKind::InsufficientPrivileges => "InsufficientPrivileges",
@@ -5219,6 +5231,21 @@ mod tests {
             unreachable!()
         };
         assert_eq!(error.reason(), "InvalidDatabaseTarget");
+    }
+
+    #[test]
+    fn an_object_named_like_a_wildcard_is_a_slow_error() {
+        let error = finalizer::Error::ApplyFailed(ReconcileError::Inspect(
+            pgroles_inspect::InspectError::ObjectNamedWildcard {
+                object_type: pgroles_core::manifest::ObjectType::Table,
+                schema: Some("app".to_string()),
+            },
+        ));
+        assert_eq!(retry_class(&error), RetryClass::Slow);
+        let finalizer::Error::ApplyFailed(error) = error else {
+            unreachable!()
+        };
+        assert_eq!(error.reason(), "InvalidGrantTarget");
     }
 
     #[test]

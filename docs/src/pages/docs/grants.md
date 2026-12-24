@@ -71,19 +71,35 @@ differently from the catalog, and an `ensure: present` rule for a routine that
 does not exist. An `ensure: absent` rule for a routine that does not exist is
 already satisfied.
 
+## Trigger functions
+
+A trigger involves two privileges, and both are checked only when it is created:
+
+- `TRIGGER` on the table lets a role create triggers on it.
+- `EXECUTE` on the trigger function lets that role attach the function.
+
+Firing the trigger checks neither, so the roles that write to the table do not
+need `EXECUTE` on the function. The function runs with the privileges of the
+role that made the change, or of the function's owner when it is
+`SECURITY DEFINER`. Grant `TRIGGER` to the role that runs migrations, not to
+runtime roles: a role that may add a trigger can run its own code as whoever
+next writes to the table.
+
+Event triggers have no privileges of their own.
+
 ## Privilege types
 
 | Privilege | Applies to |
 |---|---|
-| `SELECT` | tables, views, sequences |
-| `INSERT` | tables |
-| `UPDATE` | tables, sequences |
-| `DELETE` | tables |
-| `TRUNCATE` | tables |
+| `SELECT` | tables, views, foreign tables, sequences |
+| `INSERT` | tables, views, foreign tables |
+| `UPDATE` | tables, views, foreign tables, sequences |
+| `DELETE` | tables, views, foreign tables |
+| `TRUNCATE` | tables, foreign tables |
 | `REFERENCES` | tables |
-| `TRIGGER` | tables |
+| `TRIGGER` | tables, views, foreign tables |
 | `EXECUTE` | functions and procedures (`function` targets render as PostgreSQL routines) |
-| `USAGE` | schemas, sequences, types |
+| `USAGE` | schemas, sequences, types, foreign servers, foreign-data wrappers |
 | `CREATE` | schemas, databases |
 | `CONNECT` | databases |
 | `TEMPORARY` | databases |
@@ -134,8 +150,8 @@ grants:
 ```
 
 pgroles expands wildcard relation grants against the current objects of the
-requested type in that schema. That keeps `table`, `view`, and
-`materialized_view` grants scoped correctly instead of letting one subtype
+requested type in that schema. That keeps `table`, `view`, `materialized_view`,
+and `foreign_table` grants scoped correctly instead of letting one subtype
 touch the others.
 
 If a schema has no objects of the declared type (e.g. no sequences yet), the wildcard grant is treated as vacuously satisfied — pgroles will not re-issue the statement on subsequent reconciles. When objects are later added, the next reconcile detects the new objects and applies the appropriate grants.
@@ -155,6 +171,49 @@ matching object, transfer ownership, grant the executor the needed grant option,
 or narrow the manifest to objects that are intentionally managed by that
 executor.
 
+### Foreign tables and servers
+
+A role that reads a foreign table needs `SELECT` on it, like any table. A role
+that creates foreign tables or user mappings needs `USAGE` on the foreign
+server, and one that creates servers needs `USAGE` on the foreign-data wrapper:
+
+```yaml
+grants:
+  - role: analytics
+    privileges: [SELECT]
+    object: { type: foreign_table, schema: warehouse, name: "*" }
+  - role: migrator
+    privileges: [USAGE]
+    object: { type: foreign_server, name: reporting }
+  - role: platform
+    privileges: [USAGE]
+    object: { type: foreign_data_wrapper, name: postgres_fdw }
+```
+
+Servers and wrappers belong to no schema. Name each one: `"*"` is not accepted,
+and a profile cannot grant on them.
+
+`type: table` never covers foreign tables, not even with `name: "*"`. Default
+privileges are different: PostgreSQL treats a foreign table as a table there, so
+`on_type: table` also applies to foreign tables created later.
+
+pgroles leaves privileges on foreign objects alone until the manifest names that
+kind in a rule for a role:
+
+| Rule | What it brings under management |
+|---|---|
+| `foreign_table` in a schema | what declared roles hold on every foreign table in that schema |
+| `foreign_server` | what declared roles hold on every foreign server in the database |
+| `foreign_data_wrapper` | what declared roles hold on every foreign-data wrapper in the database |
+
+From then on, privileges you do not declare are revoked as usual. Until then,
+`diff` and `apply` warn with `UnmanagedForeignGrant` about each declared role
+that holds some, and leave them in place. An `ensure: absent` rule counts, so
+keep one if you want a kind managed with nothing granted.
+
+pgroles does not manage user mappings. They hold the credentials used on the
+remote server, which decide what a foreign table can return.
+
 ### Specific object
 
 ```yaml
@@ -166,12 +225,13 @@ grants:
 
 Generates: `GRANT SELECT ON TABLE "public"."users" TO "analytics";`
 
-The object must exist, and `type` must match its kind: declare a view as `view`
-and a materialized view as `materialized_view`, even though PostgreSQL's own
-`GRANT ... ON TABLE` accepts them. Partitioned tables are `table`. `diff` and
-`apply` stop before planning and list every target that is missing or is of
-another kind. An `ensure: absent` rule for an object that does not exist is
-already satisfied. Foreign tables are not managed.
+The object must exist, and `type` must match its kind: declare a view as `view`,
+a materialized view as `materialized_view` and a foreign table as
+`foreign_table`, even though PostgreSQL's own `GRANT ... ON TABLE` accepts them.
+Partitioned tables are `table`. Foreign servers and foreign-data wrappers must
+exist too. `diff` and `apply` stop before planning and list every target that is
+missing or is of another kind. An `ensure: absent` rule for an object that does not exist is
+already satisfied.
 
 The schema of every rule must exist too, unless the policy declares it under
 `schemas:`.

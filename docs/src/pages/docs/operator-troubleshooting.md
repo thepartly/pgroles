@@ -62,6 +62,7 @@ release or namespace names.
 | `UndeclaredAccess=True` | Roles outside every policy on this database hold access in its schemas. The policy still reconciles. [Decide each role](/docs/adoption#undeclared-roles). |
 | `InvalidDatabaseTarget` | A database grant names a database other than the one the connection reaches. Set `object.name` to `current_database()`. [Check database objects](#missing-database-objects). |
 | `InvalidRoutineTarget` | A function or procedure grant names a routine PostgreSQL cannot resolve. The message lists the input-type signatures to use. [Check database objects](#missing-database-objects). |
+| `InvalidGrantTarget` | An object is literally named `*`, which a policy can't tell from a wildcard. Rename it, or revoke what managed roles hold on it. |
 | `InsufficientPrivileges` | The executor can connect but cannot inspect or apply an operation. [Check executor privileges](#executor-privileges). |
 | `ExecutorAuthority` | The authority preflight found a statement the executor cannot run, before any SQL executed. [Resolve the authority gap](#executor-authority-blocks-execution). |
 | `InvalidObjectTarget` | A grant names an object of another kind, such as a view declared as a `table`. The message names the kind to declare. [Check database objects](#missing-database-objects). |
@@ -215,10 +216,11 @@ routine by one of them, such as `process(integer)`. See
 `InvalidObjectTarget` means a grant names an object that exists as another
 kind. PostgreSQL accepts `GRANT ... ON TABLE` for a view, but the privilege is
 then recorded on a view, so the declared `table` grant never converges. The
-message gives the `type` to declare instead. Foreign tables and other kinds
-pgroles does not manage cannot be named in a grant.
+message gives the `type` to declare instead. Kinds pgroles does not manage, such
+as indexes, cannot be named in a grant.
 
-`MissingDatabaseObject` means a relation, type or schema named by the policy
+`MissingDatabaseObject` means a relation, type, schema, foreign server or
+foreign-data wrapper named by the policy
 is not in the connected database. Before planning, the operator resolves every
 named target and lists all the ones it cannot find, up to 50. It usually means
 one of three things:

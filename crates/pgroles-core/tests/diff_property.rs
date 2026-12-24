@@ -201,7 +201,7 @@ fn gen_grants(rng: &mut Rng, roles: &[String]) -> BTreeMap<GrantKey, GrantState>
     for _ in 0..n {
         let role = roles[rng.usize(roles.len())].clone();
         // Concrete object names only — never "*" (see wildcard note at top).
-        let (object_type, schema, name) = match rng.usize(4) {
+        let (object_type, schema, name) = match rng.usize(6) {
             0 => (ObjectType::Schema, None, Some(format!("s{}", rng.usize(3)))),
             1 => (
                 ObjectType::Table,
@@ -212,6 +212,16 @@ fn gen_grants(rng: &mut Rng, roles: &[String]) -> BTreeMap<GrantKey, GrantState>
                 ObjectType::Sequence,
                 Some(format!("s{}", rng.usize(3))),
                 Some(format!("seq{}", rng.usize(3))),
+            ),
+            3 => (
+                ObjectType::ForeignTable,
+                Some(format!("s{}", rng.usize(3))),
+                Some(format!("ft{}", rng.usize(3))),
+            ),
+            4 => (
+                ObjectType::ForeignServer,
+                None,
+                Some(format!("srv{}", rng.usize(3))),
             ),
             _ => (
                 ObjectType::Function,

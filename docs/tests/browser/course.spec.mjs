@@ -31,7 +31,8 @@ for (const width of [360, 390, 768]) {
     await expect(page.getByText('Every Run starts from this step’s prepared database. Changes from previous runs are discarded.', { exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Open the table gate — and get the rows', exact: true }).click()
     await page.getByRole('button', { name: 'Run SQL', exact: true }).click()
-    await expect(page.getByText('What changed', { exact: true })).toBeVisible()
+    // The first run starts PostgreSQL in the browser, which is slow on a busy machine.
+    await expect(page.getByText('What changed', { exact: true })).toBeVisible({ timeout: 20_000 })
     await expect(page.getByRole('region', { name: 'Execution identity' })).toContainText(/After SQL.*session_user postgres.*current_user alice/s)
     expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1)
   })

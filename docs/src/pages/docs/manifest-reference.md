@@ -292,10 +292,10 @@ The `object` field specifies the grant target:
 | Field | Description |
 |---|---|
 | `type` | Object type |
-| `schema` | Schema name; required for most types except `schema` and `database` |
-| `name` | Object name, `"*"` for all objects, or omit for schema-level grants. Required for `database`, where it must equal `current_database()` |
+| `schema` | Schema name; required except for `schema`, `database`, `foreign_server` and `foreign_data_wrapper` |
+| `name` | Object name, `"*"` for all objects, or omit for schema-level grants. Required for `database`, where it must equal `current_database()`, and for `foreign_server` and `foreign_data_wrapper`, where `"*"` is not accepted |
 
-Supported object `type` values: `table`, `view`, `materialized_view`, `sequence`, `function`, `schema`, `database`, `type`.
+Supported object `type` values: `table`, `view`, `materialized_view`, `sequence`, `function`, `schema`, `database`, `type`, `foreign_table`, `foreign_server`, `foreign_data_wrapper`. See [foreign tables and servers](/docs/grants#foreign-tables-and-servers) for how the last three come under management.
 
 pgroles also accepts a quoted legacy `"on"` key when parsing older manifests, but `object` is the supported spelling for new manifests and generated output.
 
