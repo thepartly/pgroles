@@ -62,6 +62,7 @@ const docsNavigation = [
           { title: 'Candidates and promotion', href: '/docs/operator-candidates' },
           { title: 'Ephemeral access', href: '/docs/ephemeral-access' },
           { title: 'Review in a browser', href: '/docs/ui' },
+          { title: 'Review in a terminal', href: '/docs/kubectl-plugin' },
         ],
       },
       {
