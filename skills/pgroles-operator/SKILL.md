@@ -189,8 +189,18 @@ Approve or reject the current plan explicitly:
 
 A decision is a write to the plan's status subresource: one terminal `Approved`
 or `Denied` condition plus the deciding identity, in the same write. There are
-no approval annotations — setting `pgroles.io/approved` does nothing. A person
-can decide in a browser with `pgroles ui`, which acts as their kubeconfig user.
+no approval annotations — setting `pgroles.io/approved` does nothing.
+
+Prefer the `kubectl pgroles` plugin. It refuses if the plan is no longer the one
+that was reviewed. Decide only when a person asked for that decision on that
+plan, and pass the digest they reviewed:
+
+```bash
+kubectl pgroles show <plan-name> -n <namespace>
+kubectl pgroles approve <plan-name> -n <namespace> --digest <reviewed-digest>
+```
+
+A person can also decide in a browser with `pgroles ui`. Without either:
 
 ```bash
 kubectl -n <namespace> patch pgplan <plan-name> \

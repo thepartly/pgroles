@@ -12,14 +12,13 @@
 //! only to an object that still has them.
 
 mod database;
-mod demo;
+pub(crate) mod demo;
 mod samples;
-mod view;
+pub(crate) mod view;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -29,28 +28,21 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::future::join_all;
-use k8s_openapi::api::authentication::v1::SelfSubjectReview;
-use k8s_openapi::api::authorization::v1::{
-    ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec,
-};
-use k8s_openapi::api::core::v1::ConfigMap;
-use kube::api::{
-    ApiResource, DeleteParams, DynamicObject, ListParams, Patch, PatchParams, PostParams,
-    Preconditions,
-};
-use kube::config::KubeConfigOptions;
-use kube::core::GroupVersionKind;
-use kube::{Api, Client, Config, ResourceExt};
+use kube::api::{DeleteParams, DynamicObject, ListParams, PostParams, Preconditions};
+use kube::{Api, Client, ResourceExt};
 use pgroles_core::access_map::{self, Access, AccessMap, AccessView, Lens};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use self::database::Database;
-use crate::candidate::{
-    PlanSqlSource, decode_configmap_sql, generate_name_prefix, select_plan_sql, string_at,
+use crate::candidate::{generate_name_prefix, string_at};
+use crate::cluster::{
+    ACCESS_POLICIES, CANDIDATES, Caller, PLANS, POLICIES, REQUESTS, Refused, Right, SqlCheck,
+    resource, sha256_hex, whole,
 };
 use crate::database::DatabaseAuth;
+use crate::decide::{PlanDecision, RequestDecision, Shown, write_decision};
 
 const PAGE: &str = include_str!("page.html");
 /// The part of the page that shows who has access.
@@ -60,17 +52,7 @@ const MAP: &str = include_str!("map.js");
 const KEPT_MAPS: usize = 8;
 /// Review files grow with the number of grants.
 const MOST_REVIEW: usize = 64 << 20;
-const GROUP: &str = "pgroles.io";
 const TOKEN_HEADER: &str = "x-pgroles-token";
-
-/// How long an answer about the caller's rights is reused. The page asks for
-/// everything again every few seconds. A stale answer only mislabels a button,
-/// as the API server decides again when it is pressed.
-const RIGHTS_TTL: Duration = Duration::from_secs(60);
-
-/// How often a decision is tried again when the operator wrote the object
-/// between reading and writing it.
-const ATTEMPTS: usize = 5;
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct Options {
@@ -108,10 +90,7 @@ pub struct Options {
 // ---------------------------------------------------------------------------
 
 struct Ui {
-    client: Client,
-    user: String,
-    context: String,
-    namespace: String,
+    caller: Caller,
     demo: bool,
     /// Why there is no cluster, when only a database is shown.
     no_cluster: Option<String>,
@@ -121,7 +100,6 @@ struct Ui {
     /// Other users of this machine and other pages in the browser can reach the
     /// port too. Only the holder of this may act as the caller.
     token: String,
-    rights: Mutex<HashMap<Right, (Instant, bool)>>,
 }
 
 /// Run `pgroles ui` until it is stopped.
@@ -144,7 +122,7 @@ pub async fn cmd_ui(options: &Options) -> Result<()> {
     } else {
         println!(
             "It acts as {} on {}. Anyone with this address can do the same until you stop it with Ctrl+C.",
-            ui.user, ui.context
+            ui.caller.user, ui.caller.context
         );
     }
     axum::serve(listener, app(Arc::new(ui))).await?;
@@ -154,7 +132,7 @@ pub async fn cmd_ui(options: &Options) -> Result<()> {
 async fn connect(options: &Options) -> Result<Ui> {
     if options.demo {
         let (context, namespace) = ("demo".to_string(), "shop".to_string());
-        let mut ui = Ui::new(demo::client(), context, namespace).await?;
+        let mut ui = Ui::with(Caller::new(demo::client(), context, namespace).await?);
         ui.demo = true;
         ui.databases = samples::databases();
         return Ok(ui);
@@ -163,7 +141,7 @@ async fn connect(options: &Options) -> Result<Ui> {
         Some(url) => Some(Database::at(url, options.auth)?),
         None => None,
     };
-    let mut ui = match connect_cluster(options).await {
+    let mut ui = match Ui::on_cluster(options).await {
         Ok(ui) => ui,
         // Someone who names a cluster wants to see it.
         Err(error)
@@ -175,34 +153,6 @@ async fn connect(options: &Options) -> Result<Ui> {
     };
     ui.databases.extend(database);
     Ok(ui)
-}
-
-async fn connect_cluster(options: &Options) -> Result<Ui> {
-    let config = match &options.context {
-        Some(context) => {
-            let choice = KubeConfigOptions {
-                context: Some(context.clone()),
-                ..Default::default()
-            };
-            Config::from_kubeconfig(&choice)
-                .await
-                .with_context(|| format!("failed to use kubeconfig context {context}"))?
-        }
-        None => Config::infer()
-            .await
-            .context("failed to find a Kubernetes configuration")?,
-    };
-    let context = options.context.clone().or_else(|| {
-        let kubeconfig = kube::config::Kubeconfig::read().ok()?;
-        kubeconfig.current_context
-    });
-    let context = context.unwrap_or_else(|| config.cluster_url.to_string());
-    let namespace = options
-        .namespace
-        .clone()
-        .unwrap_or_else(|| config.default_namespace.clone());
-    let client = Client::try_from(config).context("failed to create Kubernetes client")?;
-    Ui::new(client, context, namespace).await
 }
 
 fn random_token() -> String {
@@ -310,46 +260,6 @@ async fn require_token(
 // Answers
 // ---------------------------------------------------------------------------
 
-/// Why something did not happen, in words for the caller.
-#[derive(Debug)]
-struct Refused {
-    code: StatusCode,
-    message: String,
-}
-
-impl Refused {
-    /// The object is not what the caller saw, or can no longer be decided.
-    fn changed(message: impl Into<String>) -> Self {
-        Self {
-            code: StatusCode::CONFLICT,
-            message: message.into(),
-        }
-    }
-
-    fn unreadable(error: anyhow::Error) -> Self {
-        Self {
-            code: StatusCode::BAD_GATEWAY,
-            message: format!("{error:#}"),
-        }
-    }
-}
-
-impl From<kube::Error> for Refused {
-    fn from(error: kube::Error) -> Self {
-        // The API server's own words name the verb, the resource or the
-        // admission policy that refused.
-        match error {
-            kube::Error::Api(status) => Self {
-                code: StatusCode::from_u16(status.code).unwrap_or(StatusCode::BAD_GATEWAY),
-                message: status.message.clone(),
-            },
-            error => Self::unreadable(
-                anyhow::Error::new(error).context("the Kubernetes API did not answer"),
-            ),
-        }
-    }
-}
-
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
         (self.code, self.message).into_response()
@@ -358,63 +268,21 @@ impl IntoResponse for Refused {
 
 type Answer = Result<Json<Value>, Refused>;
 
-// ---------------------------------------------------------------------------
-// The cluster, as the caller
-// ---------------------------------------------------------------------------
-
-/// A question about the caller's rights in one namespace.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Right {
-    namespace: String,
-    verb: &'static str,
-    resource: &'static str,
-    subresource: Option<&'static str>,
-    name: Option<String>,
-}
-
-const POLICIES: (&str, &str) = ("PostgresPolicy", "postgrespolicies");
-const PLANS: (&str, &str) = ("PostgresPolicyPlan", "postgrespolicyplans");
-const CANDIDATES: (&str, &str) = ("PostgresPolicyCandidate", "postgrespolicycandidates");
-const ACCESS_POLICIES: (&str, &str) = ("EphemeralAccessPolicy", "ephemeralaccesspolicies");
-const REQUESTS: (&str, &str) = ("EphemeralAccessRequest", "ephemeralaccessrequests");
-
-fn resource((kind, plural): (&str, &str)) -> ApiResource {
-    let gvk = GroupVersionKind::gvk(GROUP, "v1alpha1", kind);
-    ApiResource::from_gvk_with_plural(&gvk, plural)
-}
-
-/// An object with its metadata, which is how the views read it.
-fn whole(object: DynamicObject) -> Value {
-    let metadata = serde_json::to_value(&object.metadata).unwrap_or_default();
-    let mut value = object.data;
-    value["metadata"] = metadata;
-    value
-}
-
 impl Ui {
-    async fn new(client: Client, context: String, namespace: String) -> Result<Self> {
-        let reviews: Api<SelfSubjectReview> = Api::all(client.clone());
-        let review = reviews
-            .create(&PostParams::default(), &SelfSubjectReview::default())
-            .await
-            .context("failed to ask the Kubernetes API who you are")?;
-        let user = review
-            .status
-            .and_then(|status| status.user_info)
-            .and_then(|info| info.username)
-            .context("the Kubernetes API did not say who you are")?;
-        Ok(Self {
-            client,
-            user,
-            context,
-            namespace,
+    fn with(caller: Caller) -> Self {
+        Self {
+            caller,
             demo: false,
             no_cluster: None,
             databases: Vec::new(),
             maps: Mutex::default(),
             token: random_token(),
-            rights: Mutex::default(),
-        })
+        }
+    }
+
+    async fn on_cluster(options: &Options) -> Result<Self> {
+        let caller = Caller::connect(options.context.as_deref(), options.namespace.as_deref());
+        Ok(Self::with(caller.await?))
     }
 
     fn without_cluster(why: String) -> Self {
@@ -426,154 +294,10 @@ impl Ui {
             }
         });
         Self {
-            client: Client::new(service, "default"),
-            user: String::new(),
-            context: String::new(),
-            namespace: String::new(),
-            demo: false,
             no_cluster: Some(why),
-            databases: Vec::new(),
-            maps: Mutex::default(),
-            token: random_token(),
-            rights: Mutex::default(),
+            ..Self::with(Caller::nobody(Client::new(service, "default")))
         }
     }
-
-    fn api(&self, kind: (&str, &str), namespace: &str) -> Api<DynamicObject> {
-        Api::namespaced_with(self.client.clone(), namespace, &resource(kind))
-    }
-
-    /// Objects of one kind, or why the caller can't see them.
-    async fn list(&self, kind: (&str, &str), namespace: &str) -> Result<Vec<Value>, Refused> {
-        let found = self
-            .api(kind, namespace)
-            .list(&ListParams::default())
-            .await?;
-        Ok(found.items.into_iter().map(whole).collect())
-    }
-
-    /// Whether the caller holds a right, as the API server sees it. `None` when
-    /// it would not say.
-    async fn may(&self, right: Right) -> view::Allowed {
-        if let Some((asked, allowed)) = self.rights.lock().expect("no panics").get(&right)
-            && asked.elapsed() < RIGHTS_TTL
-        {
-            return Some(*allowed);
-        }
-        let review = SelfSubjectAccessReview {
-            spec: SelfSubjectAccessReviewSpec {
-                resource_attributes: Some(ResourceAttributes {
-                    group: Some(GROUP.to_string()),
-                    namespace: Some(right.namespace.clone()),
-                    verb: Some(right.verb.to_string()),
-                    resource: Some(right.resource.to_string()),
-                    subresource: right.subresource.map(str::to_string),
-                    name: right.name.clone(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let reviews: Api<SelfSubjectAccessReview> = Api::all(self.client.clone());
-        let allowed = reviews
-            .create(&PostParams::default(), &review)
-            .await
-            .ok()?
-            .status?
-            .allowed;
-        self.rights
-            .lock()
-            .expect("no panics")
-            .insert(right, (Instant::now(), allowed));
-        Some(allowed)
-    }
-
-    /// Whether the caller may decide: the logical verb on the parent, which
-    /// admission checks, and the write to the status itself, which RBAC checks.
-    async fn may_decide(
-        &self,
-        namespace: &str,
-        verb: &'static str,
-        parent: (&'static str, String),
-        decided: &'static str,
-    ) -> view::Allowed {
-        let logical = self.may(Right {
-            namespace: namespace.to_string(),
-            verb,
-            resource: parent.0,
-            subresource: None,
-            name: Some(parent.1),
-        });
-        let write = self.may(Right {
-            namespace: namespace.to_string(),
-            verb: "patch",
-            resource: decided,
-            subresource: Some("status"),
-            name: None,
-        });
-        match futures::join!(logical, write) {
-            (Some(false), _) | (_, Some(false)) => Some(false),
-            (Some(true), Some(true)) => Some(true),
-            _ => None,
-        }
-    }
-
-    async fn sql(&self, namespace: &str, plan: &Value) -> Result<PlanSql, Refused> {
-        let status = |field: &str| plan.pointer(&format!("/status/{field}"));
-        let has_ref = status("sqlRef").is_some_and(|found| !found.is_null());
-        if status("sqlTruncated") == Some(&Value::Bool(true)) && !has_ref {
-            return Ok(PlanSql {
-                sql: string_at(plan, "status.sqlInline").unwrap_or_default(),
-                complete: false,
-                check: SqlCheck::Unknown,
-            });
-        }
-        let sql = match select_plan_sql(plan).map_err(Refused::unreadable)? {
-            PlanSqlSource::Inline(sql) => sql,
-            PlanSqlSource::ConfigMap { name, key, gzip } => {
-                let configmaps: Api<ConfigMap> = Api::namespaced(self.client.clone(), namespace);
-                let configmap = configmaps.get(&name).await?;
-                decode_configmap_sql(&configmap, &key, gzip).map_err(Refused::unreadable)?
-            }
-        };
-        // The preview can be in a ConfigMap, which others may be able to edit.
-        let recorded = string_at(plan, "status.redactedSqlHash");
-        let check = match recorded {
-            None => SqlCheck::Unknown,
-            Some(recorded) if recorded == sha256_hex(&sql) => SqlCheck::Matches,
-            Some(_) => SqlCheck::Altered,
-        };
-        Ok(PlanSql {
-            sql,
-            complete: true,
-            check,
-        })
-    }
-}
-
-fn sha256_hex(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// A plan's preview, with what is known about how far to trust it.
-struct PlanSql {
-    sql: String,
-    /// False when the operator could only store the start of it.
-    complete: bool,
-    check: SqlCheck,
-}
-
-/// How a preview compares with the hash that the operator recorded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SqlCheck {
-    Matches,
-    Altered,
-    /// There is no hash of this text to compare with.
-    Unknown,
 }
 
 // ---------------------------------------------------------------------------
@@ -587,20 +311,20 @@ async fn me(State(ui): State<Arc<Ui>>) -> Json<Value> {
     }
     // Only namespaces with a policy have something to show. Many people may
     // not list across namespaces, and then get the one they started in.
-    let policies: Api<DynamicObject> = Api::all_with(ui.client.clone(), &resource(POLICIES));
+    let policies: Api<DynamicObject> = Api::all_with(ui.caller.client.clone(), &resource(POLICIES));
     let policies = policies.list(&ListParams::default()).await;
     let mut namespaces: Vec<String> = policies
         .into_iter()
         .flatten()
         .filter_map(|policy| policy.namespace())
-        .chain([ui.namespace.clone()])
+        .chain([ui.caller.namespace.clone()])
         .collect();
     namespaces.sort();
     namespaces.dedup();
     Json(json!({
-        "user": ui.user,
-        "context": ui.context,
-        "namespace": ui.namespace,
+        "user": ui.caller.user,
+        "context": ui.caller.context,
+        "namespace": ui.caller.namespace,
         "namespaces": namespaces,
         "demo": ui.demo,
         "databases": databases,
@@ -696,7 +420,7 @@ async fn policy(
     State(ui): State<Arc<Ui>>,
     Path((namespace, name)): Path<(String, String)>,
 ) -> Answer {
-    let policy = whole(ui.api(POLICIES, &namespace).get(&name).await?);
+    let policy = whole(ui.caller.api(POLICIES, &namespace).get(&name).await?);
     Ok(Json(view::declared(&policy)))
 }
 
@@ -722,11 +446,11 @@ fn named(objects: &Result<Vec<Value>, Refused>, name: Option<String>) -> Option<
 
 async fn overview(State(ui): State<Arc<Ui>>, Path(namespace): Path<String>) -> Answer {
     let (policies, plans, candidates, access_policies, requests) = futures::join!(
-        ui.list(POLICIES, &namespace),
-        ui.list(PLANS, &namespace),
-        ui.list(CANDIDATES, &namespace),
-        ui.list(ACCESS_POLICIES, &namespace),
-        ui.list(REQUESTS, &namespace),
+        ui.caller.list(POLICIES, &namespace),
+        ui.caller.list(PLANS, &namespace),
+        ui.caller.list(CANDIDATES, &namespace),
+        ui.caller.list(ACCESS_POLICIES, &namespace),
+        ui.caller.list(REQUESTS, &namespace),
     );
 
     // The page would otherwise look empty rather than disconnected.
@@ -748,7 +472,8 @@ async fn overview(State(ui): State<Arc<Ui>>, Path(namespace): Path<String>) -> A
         .map(|plan| async {
             let parent = string_at(plan, "spec.policyRef.name").unwrap_or_default();
             let may_decide = if view::is_open(plan) {
-                ui.may_decide(&namespace, "approve", (POLICIES.1, parent.clone()), PLANS.1)
+                ui.caller
+                    .may_decide(&namespace, "approve", (POLICIES.1, parent.clone()), PLANS.1)
                     .await
             } else {
                 None
@@ -762,7 +487,7 @@ async fn overview(State(ui): State<Arc<Ui>>, Path(namespace): Path<String>) -> A
         });
     let shown_access_policies = access_policies.iter().flatten().map(|policy| async {
         let name = string_at(policy, "metadata.name");
-        let may_use = ui.may(Right {
+        let may_use = ui.caller.may(Right {
             namespace: namespace.clone(),
             verb: "use",
             resource: ACCESS_POLICIES.1,
@@ -779,10 +504,11 @@ async fn overview(State(ui): State<Arc<Ui>>, Path(namespace): Path<String>) -> A
                 return None;
             }
             let verb = view::deciding_verb(request);
-            ui.may_decide(&namespace, verb, (ACCESS_POLICIES.1, parent), REQUESTS.1)
+            ui.caller
+                .may_decide(&namespace, verb, (ACCESS_POLICIES.1, parent), REQUESTS.1)
                 .await
         };
-        let may_delete = ui.may(Right {
+        let may_delete = ui.caller.may(Right {
             namespace: namespace.clone(),
             verb: "delete",
             resource: REQUESTS.1,
@@ -795,12 +521,12 @@ async fn overview(State(ui): State<Arc<Ui>>, Path(namespace): Path<String>) -> A
             policies.as_deref().unwrap_or_default(),
             access_policies.as_deref().unwrap_or_default(),
             requests.as_deref().unwrap_or_default(),
-            &ui.user,
+            &ui.caller.user,
             may_decide,
             may_delete,
         )
     });
-    let may_create = ui.may(Right {
+    let may_create = ui.caller.may(Right {
         namespace: namespace.clone(),
         verb: "create",
         resource: REQUESTS.1,
@@ -826,8 +552,8 @@ async fn plan_sql(
     State(ui): State<Arc<Ui>>,
     Path((namespace, name)): Path<(String, String)>,
 ) -> Answer {
-    let plan = whole(ui.api(PLANS, &namespace).get(&name).await?);
-    let found = ui.sql(&namespace, &plan).await?;
+    let plan = whole(ui.caller.api(PLANS, &namespace).get(&name).await?);
+    let found = ui.caller.sql(&namespace, &plan).await?;
     Ok(Json(json!({
         "uid": string_at(&plan, "metadata.uid"),
         "sql": found.sql,
@@ -844,269 +570,41 @@ async fn plan_sql(
 // Deciding
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PlanDecision {
-    approved: bool,
-    #[serde(default)]
-    message: String,
-    /// The plan and the effects that were on the page.
-    uid: String,
-    change_digest: String,
-    /// The hash of the SQL that was on the page, if there was any.
-    #[serde(default)]
-    sql_hash: Option<String>,
-    /// The caller was told that the page could not show all of the SQL, or not
-    /// check it, and decides all the same.
-    #[serde(default)]
-    without_sql: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RequestDecision {
-    approved: bool,
-    #[serde(default)]
-    message: String,
-    /// The request and the access that were on the page.
-    uid: String,
-    #[serde(default)]
-    bundle_hash: Option<String>,
-    #[serde(default)]
-    duration: Option<String>,
-    #[serde(default)]
-    escalated: bool,
-}
-
-/// The condition that records a decision.
-fn decision_condition(approved: bool, reasons: (&str, &str), message: &str) -> Value {
-    let (kind, reason) = if approved {
-        ("Approved", reasons.0)
-    } else {
-        ("Denied", reasons.1)
-    };
-    let message = message.trim();
-    json!({
-        "type": kind,
-        "status": "True",
-        "reason": reason,
-        "message": if message.is_empty() { "Decided in pgroles ui" } else { message },
-        "lastTransitionTime": jiff::Timestamp::now().to_string(),
-    })
-}
-
-/// Read the object, check it against what was on the page, and write the
-/// decision. The write only succeeds on the version that was checked.
-async fn write_decision(
-    api: &Api<DynamicObject>,
-    name: &str,
-    user: &str,
-    shown: Shown<'_>,
-) -> Answer {
-    let mut attempt = 1;
-    loop {
-        let object = whole(api.get(name).await?);
-        let condition = shown.check(&object).await?;
-        let patch = json!({
-            "metadata": {"resourceVersion": object.pointer("/metadata/resourceVersion")},
-            "status": {
-                "conditions": view::conditions_with(&object, condition),
-                "decidedBy": {"username": user},
-            },
-        });
-        let written = api
-            .patch_status(name, &PatchParams::default(), &Patch::Merge(&patch))
-            .await;
-        match written {
-            Ok(written) => {
-                let written = whole(written);
-                return Ok(Json(json!({
-                    "decidedBy": string_at(&written, "status.decidedBy.username"),
-                })));
-            }
-            Err(kube::Error::Api(status)) if status.reason == "Conflict" && attempt < ATTEMPTS => {
-                attempt += 1;
-            }
-            Err(error) => return Err(error.into()),
-        }
+/// Says where a decision was made when the caller left no note.
+fn noted(message: &mut String) {
+    if message.trim().is_empty() {
+        *message = "Decided in pgroles ui".to_string();
     }
 }
 
-/// A decision with what the caller saw when they made it.
-enum Shown<'a> {
-    Plan {
-        ui: &'a Ui,
-        namespace: &'a str,
-        decision: &'a PlanDecision,
-    },
-    Request(&'a RequestDecision),
-}
-
-impl Shown<'_> {
-    /// The condition to record, if the object is still what was shown and is
-    /// still open.
-    async fn check(&self, object: &Value) -> Result<Value, Refused> {
-        match self {
-            Self::Plan {
-                ui,
-                namespace,
-                decision,
-            } => {
-                check_plan(object, decision)?;
-                if decision.approved {
-                    check_sql_was_seen(ui, namespace, object, decision).await?;
-                }
-                Ok(decision_condition(
-                    decision.approved,
-                    ("ApprovedByReviewer", "DeniedByReviewer"),
-                    &decision.message,
-                ))
-            }
-            Self::Request(decision) => {
-                check_uid(object, &decision.uid)?;
-                if let Some(why) = view::decision_in_words(object) {
-                    return Err(Refused::changed(format!("This request is {why}.")));
-                }
-                let mut condition = decision_condition(
-                    decision.approved,
-                    ("ApprovedByAccessReview", "DeniedByAccessReview"),
-                    &decision.message,
-                );
-                if decision.approved {
-                    attest(object, decision, &mut condition)?;
-                }
-                Ok(condition)
-            }
-        }
-    }
-}
-
-fn check_uid(object: &Value, uid: &str) -> Result<(), Refused> {
-    if string_at(object, "metadata.uid").as_deref() != Some(uid) {
-        return Err(Refused::changed(
-            "This is no longer the object you looked at. Nothing was decided.",
-        ));
-    }
-    Ok(())
-}
-
-fn check_plan(plan: &Value, decision: &PlanDecision) -> Result<(), Refused> {
-    check_uid(plan, &decision.uid)?;
-    if string_at(plan, "status.changeDigest").as_deref() != Some(&decision.change_digest) {
-        return Err(Refused::changed(
-            "The changes in this plan are not the ones you looked at. Nothing was decided.",
-        ));
-    }
-    if view::is_scoped(plan) {
-        return Err(Refused::changed(
-            "This plan belongs to a temporary access request. Decide the request instead.",
-        ));
-    }
-    if !view::is_open(plan) {
-        let why = view::decision_in_words(plan).unwrap_or_else(|| {
-            let phase = string_at(plan, "status.phase").unwrap_or_default();
-            format!("now {}", phase.to_lowercase())
-        });
-        return Err(Refused::changed(format!("This plan is {why}.")));
-    }
-    Ok(())
+fn recorded(by: Option<String>) -> Answer {
+    Ok(Json(json!({ "decidedBy": by })))
 }
 
 async fn decide_plan(
     State(ui): State<Arc<Ui>>,
     Path((namespace, name)): Path<(String, String)>,
-    Json(decision): Json<PlanDecision>,
+    Json(mut decision): Json<PlanDecision>,
 ) -> Answer {
+    noted(&mut decision.message);
     let shown = Shown::Plan {
-        ui: &ui,
+        caller: &ui.caller,
         namespace: &namespace,
         decision: &decision,
     };
-    write_decision(&ui.api(PLANS, &namespace), &name, &ui.user, shown).await
-}
-
-/// An approval is of what the caller read. An altered preview is never that.
-/// Without a full preview that can be checked, they must have said that they know.
-async fn check_sql_was_seen(
-    ui: &Ui,
-    namespace: &str,
-    plan: &Value,
-    decision: &PlanDecision,
-) -> Result<(), Refused> {
-    match ui.sql(namespace, plan).await {
-        Ok(found) if found.check == SqlCheck::Altered => Err(Refused::changed(
-            "The stored SQL is not what the operator recorded for this plan, so it can't be \
-             approved here.",
-        )),
-        // The preview and its recorded hash can both change under one digest,
-        // so matching each other does not make them what the caller read.
-        Ok(found)
-            if decision
-                .sql_hash
-                .as_ref()
-                .is_some_and(|shown| *shown != sha256_hex(&found.sql)) =>
-        {
-            Err(Refused::changed(
-                "The SQL of this plan is not what you looked at. Nothing was decided.",
-            ))
-        }
-        _ if decision.without_sql => Ok(()),
-        Ok(_) if decision.sql_hash.is_none() => Err(Refused::changed(
-            "The SQL of this plan was not on the page. Nothing was decided.",
-        )),
-        Ok(found) if !found.complete => Err(Refused::changed(
-            "Only the start of this plan's SQL could be shown. Nothing was decided.",
-        )),
-        Ok(found) if found.check == SqlCheck::Unknown => Err(Refused::changed(
-            "The operator recorded no hash for this plan's SQL, so it could not be checked. \
-             Nothing was decided.",
-        )),
-        Ok(_) => Ok(()),
-        Err(refused) => Err(Refused::changed(format!(
-            "The SQL of this plan could not be read: {}",
-            refused.message
-        ))),
-    }
+    let plans = ui.caller.api(PLANS, &namespace);
+    recorded(write_decision(&plans, &name, &ui.caller.user, shown).await?)
 }
 
 async fn decide_request(
     State(ui): State<Arc<Ui>>,
     Path((namespace, name)): Path<(String, String)>,
-    Json(decision): Json<RequestDecision>,
+    Json(mut decision): Json<RequestDecision>,
 ) -> Answer {
+    noted(&mut decision.message);
     let shown = Shown::Request(&decision);
-    write_decision(&ui.api(REQUESTS, &namespace), &name, &ui.user, shown).await
-}
-
-/// Bind an approval to the exact access, taken from the page rather than from
-/// the object, so approving something else than what was shown is impossible.
-fn attest(
-    request: &Value,
-    decision: &RequestDecision,
-    condition: &mut Value,
-) -> Result<(), Refused> {
-    let resolved = |field: &str| string_at(request, &format!("status.resolvedAccess.{field}"));
-    let hash = resolved("bundleHash")
-        .ok_or_else(|| Refused::changed("The operator has not worked out this access yet."))?;
-    if decision.bundle_hash.as_ref() != Some(&hash)
-        || decision.duration != resolved("grantedDuration")
-    {
-        return Err(Refused::changed(
-            "The access in this request is not what you looked at. Nothing was decided.",
-        ));
-    }
-    let requirement = view::requirement(request);
-    if (requirement.as_deref() == Some("Escalated")) != decision.escalated {
-        return Err(Refused::changed(
-            "This request needs a different approval than was shown. Nothing was decided.",
-        ));
-    }
-    condition["bundleHash"] = json!(hash);
-    condition["grantedDuration"] = json!(decision.duration);
-    if let Some(requirement) = requirement {
-        condition["approvalRequirement"] = json!(requirement);
-    }
-    Ok(())
+    let requests = ui.caller.api(REQUESTS, &namespace);
+    recorded(write_decision(&requests, &name, &ui.caller.user, shown).await?)
 }
 
 // ---------------------------------------------------------------------------
@@ -1133,7 +631,11 @@ async fn create_request(
     Path(namespace): Path<String>,
     Json(new): Json<NewRequest>,
 ) -> Answer {
-    let policy = ui.api(ACCESS_POLICIES, &namespace).get(&new.policy).await?;
+    let policy = ui
+        .caller
+        .api(ACCESS_POLICIES, &namespace)
+        .get(&new.policy)
+        .await?;
     if policy.metadata.uid.as_ref() != Some(&new.policy_uid)
         || policy.metadata.generation != Some(new.policy_generation)
     {
@@ -1144,7 +646,7 @@ async fn create_request(
     let mut spec = json!({
         "accessPolicyRef": {"name": new.policy},
         "subject": {"role": new.subject},
-        "requestedBy": {"username": ui.user},
+        "requestedBy": {"username": ui.caller.user},
     });
     // Left out rather than empty: the policy's default then applies.
     for (field, value) in [
@@ -1159,6 +661,7 @@ async fn create_request(
     request.metadata.name = None;
     request.metadata.generate_name = Some(generate_name_prefix(&new.policy));
     let made = ui
+        .caller
         .api(REQUESTS, &namespace)
         .create(&PostParams::default(), &request)
         .await?;
@@ -1184,7 +687,8 @@ async fn delete_request(
         }),
         ..Default::default()
     };
-    ui.api(REQUESTS, &namespace)
+    ui.caller
+        .api(REQUESTS, &namespace)
         .delete(&name, &only_this)
         .await?;
     Ok(Json(json!({})))
