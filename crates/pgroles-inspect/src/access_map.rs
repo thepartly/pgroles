@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pgroles_core::access_map::{
-    AccessMap, MapGrant, MapMembership, MapRole, MapSchema, NewTables, TableGroup,
+    AccessMap, GroupKind, MapGrant, MapMembership, MapRole, MapSchema, NewTables, ObjectGroup,
 };
 use sqlx::{Connection, PgConnection};
 
@@ -103,6 +103,7 @@ pub async fn read_access_map_on(conn: &mut PgConnection) -> Result<AccessMap, sq
     .await?;
     let memberships = read_memberships(conn, version, &owner).await?;
     let schemas = read_schemas(conn).await?;
+    let servers = read_servers(conn).await?;
     Ok(AccessMap {
         owner: Some(owner),
         server_version: version / 10_000,
@@ -119,6 +120,7 @@ pub async fn read_access_map_on(conn: &mut PgConnection) -> Result<AccessMap, sq
             .collect(),
         memberships,
         schemas,
+        servers,
         vague: false,
         recorded: None,
     })
@@ -179,7 +181,8 @@ struct GroupRow {
     kind: String,
     owner: String,
     row_security: bool,
-    /// Any one of the tables. They all have the same ACLs.
+    as_owner: bool,
+    /// Any one of the objects. They all have the same ACLs.
     sample: i64,
     names: Vec<String>,
 }
@@ -191,7 +194,69 @@ struct CreatorRow {
     creator: String,
 }
 
-type GroupKey = (&'static str, String, Vec<MapGrant>, bool);
+/// What the objects of one group have in common.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct GroupKey {
+    kind: GroupKind,
+    owner: String,
+    grants: Vec<MapGrant>,
+    row_security: bool,
+    as_owner: bool,
+}
+
+/// By schema.
+type Groups = BTreeMap<i64, BTreeMap<GroupKey, Vec<String>>>;
+
+fn kind_named(name: &str) -> GroupKind {
+    match name {
+        "views" => GroupKind::Views,
+        "materialized views" => GroupKind::MaterializedViews,
+        "foreign tables" => GroupKind::ForeignTables,
+        "functions" => GroupKind::Functions,
+        "procedures" => GroupKind::Procedures,
+        "trigger functions" => GroupKind::TriggerFunctions,
+        "event trigger functions" => GroupKind::EventTriggerFunctions,
+        "foreign servers" => GroupKind::ForeignServers,
+        "foreign-data wrappers" => GroupKind::ForeignDataWrappers,
+        _ => GroupKind::Tables,
+    }
+}
+
+/// Puts rows into groups. The same grants made in another order are in several
+/// rows and come together here.
+fn add_rows(found: &mut Groups, rows: Vec<GroupRow>, mut grants: BTreeMap<i64, Vec<MapGrant>>) {
+    for row in rows {
+        let key = GroupKey {
+            kind: kind_named(&row.kind),
+            owner: row.owner,
+            grants: grants.remove(&row.sample).unwrap_or_default(),
+            row_security: row.row_security,
+            as_owner: row.as_owner,
+        };
+        let groups = found.entry(row.schema).or_default();
+        groups.entry(key).or_default().extend(row.names);
+    }
+}
+
+fn in_order(groups: BTreeMap<GroupKey, Vec<String>>) -> Vec<ObjectGroup> {
+    let mut groups: Vec<ObjectGroup> = groups
+        .into_iter()
+        .map(|(key, mut names)| {
+            names.sort();
+            ObjectGroup {
+                kind: key.kind,
+                names,
+                owner: Some(key.owner),
+                grants: key.grants,
+                row_security: key.row_security,
+                as_owner: key.as_owner,
+            }
+        })
+        .collect();
+    groups
+        .sort_by(|a, b| (a.kind, b.names.len(), &a.names).cmp(&(b.kind, a.names.len(), &b.names)));
+    groups
+}
 
 async fn read_schemas(conn: &mut PgConnection) -> Result<Vec<MapSchema>, sqlx::Error> {
     let schemas: Vec<SchemaRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -211,7 +276,8 @@ async fn read_schemas(conn: &mut PgConnection) -> Result<Vec<MapSchema>, sqlx::E
     .fetch_all(&mut *conn)
     .await?;
     let mut schema_grants = grants_by_object(schema_acls, false);
-    let mut groups = read_groups(conn).await?;
+    let mut groups = read_tables(conn).await?;
+    read_functions(conn, &mut groups).await?;
     let mut future = read_new_tables(conn).await?;
 
     Ok(schemas
@@ -232,24 +298,6 @@ async fn read_schemas(conn: &mut PgConnection) -> Result<Vec<MapSchema>, sqlx::E
                     .filter_map(|grant| grant.role.clone())
                     .collect()
             };
-            let mut groups: Vec<TableGroup> = groups
-                .remove(&schema.oid)
-                .into_iter()
-                .flatten()
-                .map(|((kind, owner, grants, row_security), mut names)| {
-                    names.sort();
-                    TableGroup {
-                        kind,
-                        names,
-                        owner: Some(owner),
-                        grants,
-                        row_security,
-                    }
-                })
-                .collect();
-            groups.sort_by(|a, b| {
-                (a.kind, b.names.len(), &a.names).cmp(&(b.kind, a.names.len(), &b.names))
-            });
             MapSchema {
                 usage: holders("USAGE"),
                 create: holders("CREATE"),
@@ -257,7 +305,7 @@ async fn read_schemas(conn: &mut PgConnection) -> Result<Vec<MapSchema>, sqlx::E
                 grantable_create: grantors("CREATE"),
                 name: schema.name,
                 owner: Some(schema.owner),
-                groups,
+                groups: groups.remove(&schema.oid).map(in_order).unwrap_or_default(),
                 future: future.remove(&schema.oid).unwrap_or_default(),
             }
         })
@@ -265,11 +313,9 @@ async fn read_schemas(conn: &mut PgConnection) -> Result<Vec<MapSchema>, sqlx::E
 }
 
 /// Tables by schema and by what their access has in common.
-async fn read_groups(
-    conn: &mut PgConnection,
-) -> Result<BTreeMap<i64, BTreeMap<GroupKey, Vec<String>>>, sqlx::Error> {
+async fn read_tables(conn: &mut PgConnection) -> Result<Groups, sqlx::Error> {
     // Grouping by the text of the ACLs avoids taking apart those of every
-    // table. The same grants made in another order are put together below.
+    // table.
     let rows: Vec<GroupRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH by_column AS ( \
              SELECT attrelid, string_agg(DISTINCT attacl::text, ' ' ORDER BY attacl::text) AS acl \
@@ -279,6 +325,7 @@ async fn read_groups(
                 CASE c.relkind WHEN 'v' THEN 'views' WHEN 'm' THEN 'materialized views' \
                      WHEN 'f' THEN 'foreign tables' ELSE 'tables' END AS kind, \
                 pg_get_userbyid(c.relowner)::text AS owner, c.relrowsecurity AS row_security, \
+                false AS as_owner, \
                 min(c.oid::int8) AS sample, array_agg(c.relname::text) AS names \
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
          LEFT JOIN by_column b ON b.attrelid = c.oid \
@@ -311,24 +358,79 @@ async fn read_groups(
     let mut whole = grants_by_object(whole, false);
     let mut columns = grants_by_object(columns, true);
 
-    let mut found: BTreeMap<i64, BTreeMap<GroupKey, Vec<String>>> = BTreeMap::new();
-    for row in rows {
-        let mut grants = whole.remove(&row.sample).unwrap_or_default();
-        grants.extend(columns.remove(&row.sample).unwrap_or_default());
-        let kind = match row.kind.as_str() {
-            "views" => "views",
-            "materialized views" => "materialized views",
-            "foreign tables" => "foreign tables",
-            _ => "tables",
-        };
-        found
-            .entry(row.schema)
-            .or_default()
-            .entry((kind, row.owner, grants, row.row_security))
-            .or_default()
-            .extend(row.names);
+    for (table, grants) in &mut columns {
+        whole.entry(*table).or_default().append(grants);
     }
+    let mut found = Groups::new();
+    add_rows(&mut found, rows, whole);
     Ok(found)
+}
+
+/// Functions by schema and by what their access has in common.
+async fn read_functions(conn: &mut PgConnection, found: &mut Groups) -> Result<(), sqlx::Error> {
+    let rows: Vec<GroupRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT p.pronamespace::int8 AS schema, \
+                CASE WHEN p.prorettype = 'trigger'::regtype THEN 'trigger functions' \
+                     WHEN p.prorettype = 'event_trigger'::regtype THEN 'event trigger functions' \
+                     WHEN p.prokind = 'p' THEN 'procedures' ELSE 'functions' END AS kind, \
+                pg_get_userbyid(p.proowner)::text AS owner, false AS row_security, \
+                p.prosecdef AS as_owner, min(p.oid::int8) AS sample, \
+                array_agg(p.proname || '(' || oidvectortypes(p.proargtypes) || ')') AS names \
+         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE {OWN_SCHEMAS} \
+         GROUP BY 1, 2, p.proowner, p.prosecdef, p.proacl::text"
+    )))
+    .fetch_all(&mut *conn)
+    .await?;
+    let samples: Vec<i64> = rows.iter().map(|row| row.sample).collect();
+    // Unless it was changed, everyone may call a function.
+    let acls: Vec<AclRow> = sqlx::query_as(
+        "SELECT p.oid::int8 AS of, x.grantee = 0 AS is_public, r.rolname::text AS grantee, \
+         x.privilege_type AS privilege, x.is_grantable AS grantable \
+         FROM pg_proc p \
+         CROSS JOIN LATERAL aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) x \
+         LEFT JOIN pg_roles r ON r.oid = x.grantee WHERE p.oid = ANY($1::int8[]::oid[])",
+    )
+    .bind(&samples)
+    .fetch_all(&mut *conn)
+    .await?;
+    add_rows(found, rows, grants_by_object(acls, false));
+    Ok(())
+}
+
+/// Foreign servers and foreign-data wrappers, which are in no schema.
+async fn read_servers(conn: &mut PgConnection) -> Result<Vec<ObjectGroup>, sqlx::Error> {
+    let mut found = Groups::new();
+    for (kind, table, column, code) in [
+        ("foreign servers", "pg_foreign_server", "srv", 'S'),
+        (
+            "foreign-data wrappers",
+            "pg_foreign_data_wrapper",
+            "fdw",
+            'F',
+        ),
+    ] {
+        let rows: Vec<GroupRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT 0::int8 AS schema, '{kind}' AS kind, \
+             pg_get_userbyid({column}owner)::text AS owner, false AS row_security, \
+             false AS as_owner, min(oid::int8) AS sample, array_agg({column}name::text) AS names \
+             FROM {table} GROUP BY {column}owner, {column}acl::text"
+        )))
+        .fetch_all(&mut *conn)
+        .await?;
+        let samples: Vec<i64> = rows.iter().map(|row| row.sample).collect();
+        let acls: Vec<AclRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT o.oid::int8 AS of, x.grantee = 0 AS is_public, r.rolname::text AS grantee, \
+             x.privilege_type AS privilege, x.is_grantable AS grantable \
+             FROM {table} o CROSS JOIN LATERAL \
+             aclexplode(coalesce(o.{column}acl, acldefault('{code}', o.{column}owner))) x \
+             LEFT JOIN pg_roles r ON r.oid = x.grantee WHERE o.oid = ANY($1::int8[]::oid[])"
+        )))
+        .bind(&samples)
+        .fetch_all(&mut *conn)
+        .await?;
+        add_rows(&mut found, rows, grants_by_object(acls, false));
+    }
+    Ok(found.remove(&0).map(in_order).unwrap_or_default())
 }
 
 /// What the next table gets in each schema, for everyone likely to create one:

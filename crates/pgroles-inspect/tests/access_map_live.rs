@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use pgroles_core::access_map::{Access, AccessMap, Lens, Route, bits};
+use pgroles_core::access_map::{Access, AccessMap, GroupKind, Lens, Route, bits};
 use pgroles_inspect::access_map::{read_access_map, read_access_map_on};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -29,7 +29,12 @@ fn ask_pgroles(map: &AccessMap) -> BTreeSet<String> {
     let access = Access::new(map);
     let view = access.view();
     let ours = |name: &str| name.starts_with("map_") || name == "public";
-    let names = PRIVILEGES.map(|name| (name, bits::of(name)));
+    let on_tables = PRIVILEGES.map(|name| (name, bits::of(name)));
+    let on_others = [
+        ("EXECUTE", bits::EXECUTE | bits::IN_TRIGGERS),
+        ("AS_OWNER", bits::AS_OWNER),
+        ("USAGE", bits::USAGE),
+    ];
     let mut facts = BTreeSet::new();
     for (l, login) in view.logins.iter().enumerate() {
         let name = &login.name;
@@ -50,7 +55,8 @@ fn ask_pgroles(map: &AccessMap) -> BTreeSet<String> {
             facts.insert(format!("{name} switches to a superuser"));
         }
         for (s, schema) in view.schemas.iter().enumerate() {
-            if !ours(&schema.name) {
+            let schema_name = schema.name.as_deref().unwrap_or("outside");
+            if schema.name.as_deref().is_some_and(|name| !ours(name)) {
                 continue;
             }
             let creators = schema.places.iter().filter(|place| place.future);
@@ -59,14 +65,14 @@ fn ask_pgroles(map: &AccessMap) -> BTreeSet<String> {
             // Superusers create anywhere, and have their next tables on the map
             // only where they are likely to.
             for creator in everyone.filter(|name| name.starts_with("map_") && **name != SUPERUSER) {
-                facts.insert(format!("anyone creates in {}: {creator}", schema.name));
+                facts.insert(format!("anyone creates in {schema_name}: {creator}"));
             }
             let reach = login.reach.get(&s);
             if reach.is_some_and(|reach| reach.schema.control & bits::CREATES != 0) {
-                facts.insert(format!("{name} creates in {}", schema.name));
+                facts.insert(format!("{name} creates in {schema_name}"));
             }
             if reach.is_some_and(|reach| reach.schema.control & bits::OWNS != 0) {
-                facts.insert(format!("{name} owns {}", schema.name));
+                facts.insert(format!("{name} owns {schema_name}"));
             }
             let whole = access.explain(l, s, None, Lens::Control);
             let whole = whole.expect("a schema").control;
@@ -79,27 +85,26 @@ fn ask_pgroles(map: &AccessMap) -> BTreeSet<String> {
                 ("CREATE", &whole.grants_create),
             ] {
                 if is_itself(route) || is_itself(&whole.owns_schema) {
-                    facts.insert(format!("{name} opens {} for {what}", schema.name));
+                    facts.insert(format!("{name} opens {schema_name} for {what}"));
                 }
             }
             for (g, place) in schema.places.iter().enumerate() {
-                // Some servers ship with views in the schema public.
-                if !place.future && place.kind != "tables" {
-                    continue;
-                }
-                let cell = reach.map(|reach| reach.places[g]).unwrap_or_default();
-                let lens = if place.future {
-                    Lens::Future
-                } else {
-                    Lens::Access
+                let (lens, names) = match place.kind {
+                    GroupKind::Tables => (Lens::Access, &on_tables[..]),
+                    GroupKind::NewTables => (Lens::Future, &on_tables[..]),
+                    // Some servers ship with views in the schema public.
+                    GroupKind::Views | GroupKind::MaterializedViews | GroupKind::ForeignTables => {
+                        continue;
+                    }
+                    _ => (Lens::Functions, &on_others[..]),
                 };
+                let cell = reach.map(|reach| reach.places[g]).unwrap_or_default();
                 let why = access.explain(l, s, Some(g), lens).expect("a place");
                 let reasons = why.reasons.iter().fold(0, |all, reason| all | reason.mask);
                 assert_eq!(
                     reasons,
                     cell.now | cell.columns | cell.set,
-                    "the reasons of {name} on {} {g} have to add up to its access",
-                    schema.name
+                    "the reasons of {name} on {schema_name} {g} have to add up to its access"
                 );
                 let owns = why
                     .control
@@ -111,11 +116,14 @@ fn ask_pgroles(map: &AccessMap) -> BTreeSet<String> {
                     if owns || place.future || grant.columns || grant.route.set.is_some() {
                         continue;
                     }
-                    for (privilege, _) in names.iter().filter(|(_, bit)| grant.mask & bit != 0) {
-                        for table in &place.names {
+                    let passed = names.iter().filter(|(_, bit)| grant.mask & bit != 0);
+                    // Whoever gets EXECUTE gets the owner's rights with it.
+                    for (privilege, _) in passed.filter(|(name, _)| *name != "AS_OWNER") {
+                        let is_ours =
+                            |name: &&String| lens != Lens::Functions || name.starts_with("map_");
+                        for object in place.names.iter().filter(is_ours) {
                             facts.insert(format!(
-                                "{name} passes {privilege} {}.{table}",
-                                schema.name
+                                "{name} passes {privilege} {schema_name}.{object}"
                             ));
                         }
                     }
@@ -126,9 +134,10 @@ fn ask_pgroles(map: &AccessMap) -> BTreeSet<String> {
                 } else {
                     place.names.clone()
                 };
-                for table in tables {
-                    let at = format!("{}.{table}", schema.name);
-                    for (privilege, bit) in names {
+                let is_ours = |table: &String| lens != Lens::Functions || table.starts_with("map_");
+                for table in tables.into_iter().filter(is_ours) {
+                    let at = format!("{schema_name}.{table}");
+                    for &(privilege, bit) in names {
                         if cell.now & bit != 0 {
                             facts.insert(format!("{name} now {privilege} {at}"));
                         } else if cell.columns & bit != 0 {
@@ -174,6 +183,49 @@ async fn facts(conn: &mut PgConnection, sql: &str) -> Vec<String> {
         .fetch_all(conn)
         .await
         .unwrap_or_else(|error| panic!("{sql}: {error}"))
+}
+
+/// What `CREATE` takes for each kind of function, before and after its name.
+const FUNCTIONS: [(&str, &str); 5] = [
+    ("FUNCTION", "RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+    (
+        "FUNCTION",
+        "RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'",
+    ),
+    ("PROCEDURE", "LANGUAGE sql AS 'SELECT 1'"),
+    (
+        "FUNCTION",
+        "RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS 'BEGIN RETURN NEW; END'",
+    ),
+    (
+        "FUNCTION",
+        "RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'",
+    ),
+];
+
+/// Gives a function an owner and grants by chance.
+async fn share(conn: &mut PgConnection, dice: &mut StdRng, function: &str, privilege: &str) {
+    let owner = dice.random_range(0..ROLES);
+    run(conn, &format!("ALTER {function} OWNER TO map_{owner}")).await;
+    if dice.random_bool(0.6) {
+        run(conn, &format!("REVOKE ALL ON {function} FROM PUBLIC")).await;
+    }
+    if dice.random_bool(0.3) {
+        run(conn, &format!("REVOKE ALL ON {function} FROM map_{owner}")).await;
+    }
+    for _ in 0..2 {
+        let to = dice.random_range(0..ROLES);
+        let option = if dice.random_bool(0.2) {
+            "WITH GRANT OPTION"
+        } else {
+            ""
+        };
+        run(
+            conn,
+            &format!("GRANT {privilege} ON {function} TO map_{to} {option}"),
+        )
+        .await;
+    }
 }
 
 /// Roles, memberships, schemas, tables and default privileges, all by chance.
@@ -282,6 +334,11 @@ async fn make_up(conn: &mut PgConnection, dice: &mut StdRng, has_options: bool) 
                 run(conn, &format!("REVOKE DELETE ON {table} FROM {owner}")).await;
             }
         }
+        for (n, (kind, rest)) in FUNCTIONS.into_iter().enumerate() {
+            let function = format!("{kind} {schema}.map_f{n}()");
+            run(conn, &format!("CREATE {function} {rest}")).await;
+            share(conn, dice, &function, "EXECUTE").await;
+        }
         for _ in 0..3 {
             let (creator, to) = (role(dice), grantee(dice));
             let place = [String::new(), format!("IN SCHEMA {schema}")];
@@ -292,6 +349,32 @@ async fn make_up(conn: &mut PgConnection, dice: &mut StdRng, has_options: bool) 
                 &format!(
                     "ALTER DEFAULT PRIVILEGES FOR ROLE {creator} {place} GRANT {what} ON TABLES TO {to}"
                 ),
+            )
+            .await;
+        }
+    }
+    for n in 0..2 {
+        let wrapper = format!("FOREIGN DATA WRAPPER map_w{n}");
+        run(conn, &format!("CREATE {wrapper}")).await;
+        let to = grantee(dice);
+        run(conn, &format!("GRANT USAGE ON {wrapper} TO {to}")).await;
+        let server = format!("map_s{n}");
+        run(conn, &format!("CREATE SERVER {server} {wrapper}")).await;
+        run(
+            conn,
+            &format!("ALTER SERVER {server} OWNER TO {}", role(dice)),
+        )
+        .await;
+        for _ in 0..2 {
+            let to = grantee(dice);
+            let option = if to != "PUBLIC" && dice.random_bool(0.5) {
+                "WITH GRANT OPTION"
+            } else {
+                ""
+            };
+            run(
+                conn,
+                &format!("GRANT USAGE ON FOREIGN SERVER {server} TO {to} {option}"),
             )
             .await;
         }
@@ -338,6 +421,26 @@ async fn ask_postgres(
     let tables = "SELECT c.oid, n.oid AS schema, n.nspname || '.' || c.relname AS name, c.relowner \
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
          WHERE n.nspname ~ '^(map_|public$)' AND c.relkind = 'r'";
+    // What is not a table: functions, foreign servers and wrappers. `EXECUTE` on
+    // a function for event triggers allows nothing.
+    let others = "SELECT 'f' AS kind, p.oid, n.oid AS schema, p.proowner AS owner, \
+             n.nspname || '.' || p.proname || '()' AS name, \
+             CASE WHEN p.prorettype = 'event_trigger'::regtype THEN '{}'::text[] \
+                  WHEN p.prosecdef AND p.prorettype <> 'trigger'::regtype \
+                  THEN ARRAY['EXECUTE', 'AS_OWNER'] ELSE ARRAY['EXECUTE'] END AS privileges \
+         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+         WHERE n.nspname ~ '^(map_|public$)' AND p.proname ~ '^map_' \
+         UNION ALL SELECT 's', oid, NULL, srvowner, 'outside.' || srvname, ARRAY['USAGE'] \
+         FROM pg_foreign_server WHERE srvname ~ '^map_' \
+         UNION ALL SELECT 'w', oid, NULL, fdwowner, 'outside.' || fdwname, ARRAY['USAGE'] \
+         FROM pg_foreign_data_wrapper WHERE fdwname ~ '^map_'";
+    let reaches = "(o.schema IS NULL OR has_schema_privilege(a.oid, o.schema, 'USAGE'))";
+    let uses = "CASE o.kind WHEN 'f' THEN has_function_privilege(a.oid, o.oid, 'EXECUTE') \
+         WHEN 's' THEN has_server_privilege(a.oid, o.oid, 'USAGE') \
+         ELSE has_foreign_data_wrapper_privilege(a.oid, o.oid, 'USAGE') END";
+    let passes = uses
+        .replace("'EXECUTE'", "'EXECUTE WITH GRANT OPTION'")
+        .replace("'USAGE'", "'USAGE WITH GRANT OPTION'");
     let privileges = PRIVILEGES.join("','");
     let columns = "p IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES') \
          AND has_any_column_privilege(a.oid, t.oid, p)";
@@ -360,6 +463,20 @@ async fn ask_postgres(
              AND (has_table_privilege(a.oid, t.oid, p) OR ({columns}))"
         ),
         format!(
+            "SELECT a.rolname || ' now ' || p || ' ' || o.name \
+             FROM ({logins}) a, ({others}) o, unnest(o.privileges) p WHERE {reaches} AND {uses}"
+        ),
+        format!(
+            "SELECT DISTINCT l.rolname || ' set ' || p || ' ' || o.name \
+             FROM ({logins}) l JOIN pg_roles a ON a.oid <> l.oid AND NOT a.rolsuper \
+             AND pg_has_role(l.oid, a.oid, '{set}'), ({others}) o, unnest(o.privileges) p \
+             WHERE {reaches} AND {uses}"
+        ),
+        format!(
+            "SELECT a.rolname || ' owns ' || o.name FROM ({logins}) a, ({others}) o \
+             WHERE {reaches} AND pg_has_role(a.oid, o.owner, 'USAGE')"
+        ),
+        format!(
             "SELECT DISTINCT l.rolname || ' switches to a superuser' \
              FROM ({logins}) l JOIN pg_roles a ON a.rolsuper AND pg_has_role(l.oid, a.oid, '{set}')"
         ),
@@ -374,6 +491,12 @@ async fn ask_postgres(
              WHERE t.name NOT LIKE '%.new by %' AND has_schema_privilege(a.oid, t.schema, 'USAGE') \
              AND NOT pg_has_role(a.oid, t.relowner, 'USAGE') \
              AND has_table_privilege(a.oid, t.oid, p || ' WITH GRANT OPTION')"
+        ),
+        format!(
+            "SELECT a.rolname || ' passes ' || o.privileges[1] || ' ' || o.name \
+             FROM ({logins}) a, ({others}) o \
+             WHERE o.privileges <> '{{}}' AND {reaches} \
+             AND NOT pg_has_role(a.oid, o.owner, 'USAGE') AND {passes}"
         ),
         "SELECT 'anyone creates in ' || n.nspname || ': ' || a.rolname \
              FROM pg_roles a, pg_namespace n \
@@ -440,6 +563,12 @@ async fn ask_postgres(
                               AND has_schema_privilege(x.oid, n.oid, 'USAGE WITH GRANT OPTION'))) \
                      AND (has_table_privilege(a.oid, t.oid, p) OR ({columns}) \
                           OR pg_has_role(a.oid, t.relowner, 'USAGE')) \
+                     UNION SELECT '{login} could ' || p || ' ' || o.name \
+                     FROM ({actors}) a, ({others}) o LEFT JOIN pg_namespace n ON n.oid = o.schema, \
+                     unnest(o.privileges) p WHERE NOT a.rolsuper \
+                     AND ({reaches} OR EXISTS (SELECT FROM ({actors}) x WHERE NOT x.rolsuper \
+                         AND has_schema_privilege(x.oid, n.oid, 'USAGE WITH GRANT OPTION'))) \
+                     AND ({uses} OR pg_has_role(a.oid, o.owner, 'USAGE')) \
                      UNION SELECT '{login} could be a superuser' FROM ({actors}) a WHERE a.rolsuper"
                 ),
             )
@@ -500,6 +629,7 @@ async fn the_access_map_agrees_with_postgresql() {
         .expect("a version");
     let has_options = version >= 160_000;
     let (mut said, mut told) = (BTreeSet::new(), 0);
+    let mut passed = [false; 2];
     for seed in 0..40 {
         let mut dice = StdRng::seed_from_u64(seed);
         run(&mut conn, "BEGIN").await;
@@ -514,6 +644,14 @@ async fn the_access_map_agrees_with_postgresql() {
             wrong.is_empty() && left_out.is_empty(),
             "seed {seed}: wrong {wrong:#?}, left out {left_out:#?}"
         );
+        for word in ["EXECUTE", "AS_OWNER", "USAGE"] {
+            assert!(ours.iter().any(|fact| fact.contains(word)), "no {word}");
+        }
+        for word in ["EXECUTE", "USAGE"] {
+            passed[usize::from(word == "USAGE")] |= ours
+                .iter()
+                .any(|fact| fact.contains(&format!(" passes {word} ")));
+        }
         told += ours.len();
         said.extend(
             ours.iter()
@@ -521,6 +659,7 @@ async fn the_access_map_agrees_with_postgresql() {
         );
     }
     // Guards against comparing nothing with nothing.
+    assert_eq!(passed, [true, true], "grant options on functions, servers");
     let kinds = [
         "columns", "could", "creates", "hands", "now", "opens", "owns", "passes", "set", "switches",
     ];
@@ -563,6 +702,15 @@ async fn handing_out_part_of_the_access_counts() {
                          AND has_schema_privilege(r.oid, n.oid, 'USAGE') \
                          AND (has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
                               OR has_any_column_privilege(r.oid, c.oid, 'SELECT, UPDATE')) \
+                         UNION SELECT n.nspname || '.' || p.proname || '()' FROM pg_proc p \
+                         JOIN pg_namespace n ON n.oid = p.pronamespace \
+                         JOIN pg_roles r ON r.rolname = '{recipient}' AND NOT r.rolsuper \
+                         WHERE n.nspname ~ '^map_' AND has_schema_privilege(r.oid, n.oid, 'USAGE') \
+                         AND p.prorettype <> 'event_trigger'::regtype \
+                         AND has_function_privilege(r.oid, p.oid, 'EXECUTE') \
+                         UNION SELECT 'outside.' || s.srvname FROM pg_foreign_server s \
+                         JOIN pg_roles r ON r.rolname = '{recipient}' AND NOT r.rolsuper \
+                         WHERE s.srvname ~ '^map_' AND has_server_privilege(r.oid, s.oid, 'USAGE') \
                          UNION ALL SELECT n.nspname || '.' \
                          FROM pg_namespace n JOIN pg_roles r ON r.rolname = '{recipient}' \
                          WHERE NOT r.rolsuper AND n.nspname ~ '^map_' \
@@ -584,11 +732,14 @@ async fn handing_out_part_of_the_access_counts() {
                         Vec::new()
                     };
                     run(&mut conn, "ROLLBACK TO given").await;
-                    for table in after.iter().filter(|table| !before.contains(*table)) {
+                    for object in after.iter().filter(|object| !before.contains(*object)) {
                         given += 1;
-                        let (schema, name) = table.split_once('.').expect("a schema");
+                        let (schema, name) = object.split_once('.').expect("a schema");
                         let schemas = &view.schemas;
-                        let s = schemas.iter().position(|s| s.name == schema).expect("it");
+                        let s = schemas
+                            .iter()
+                            .position(|s| s.name.as_deref().unwrap_or("outside") == schema);
+                        let s = s.expect("it");
                         let place = schemas[s].places.iter().position(|place| {
                             !place.future && place.names.iter().any(|other| other == name)
                         });
@@ -598,7 +749,7 @@ async fn handing_out_part_of_the_access_counts() {
                             found.role == hands.role && (!name.is_empty() || found.creates)
                         }) {
                             left_out.push(format!(
-                                "seed {seed}: {} gives {recipient} {table} with {}",
+                                "seed {seed}: {} gives {recipient} {object} with {}",
                                 login.name, hands.role
                             ));
                         }
@@ -628,4 +779,26 @@ async fn anyone_who_may_connect_can_read_the_map() {
     run(&mut conn, "ROLLBACK").await;
     found.roles.retain(|role| role.name != "map_nobody");
     assert_eq!(found, expected);
+}
+
+#[tokio::test]
+#[ignore = "needs a PostgreSQL superuser in DATABASE_URL"]
+async fn only_superusers_can_use_functions_for_event_triggers() {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let mut conn = PgConnection::connect(&url).await.expect("connect");
+    run(&mut conn, "BEGIN").await;
+    for sql in [
+        "CREATE ROLE map_event_owner LOGIN",
+        "CREATE SCHEMA map_event AUTHORIZATION map_event_owner",
+        "SET LOCAL ROLE map_event_owner",
+        "CREATE FUNCTION map_event.f() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'",
+        "RESET ROLE",
+    ] {
+        run(&mut conn, sql).await;
+    }
+    let create = "CREATE EVENT TRIGGER map_event ON ddl_command_end EXECUTE FUNCTION map_event.f()";
+    assert!(works(&mut conn, create).await);
+    let as_owner = format!("SET LOCAL ROLE map_event_owner; {create}");
+    assert!(!works(&mut conn, &as_owner).await);
+    run(&mut conn, "ROLLBACK").await;
 }
