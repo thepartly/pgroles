@@ -14,6 +14,7 @@ use sqlx::PgPool;
 
 use crate::DefaultPrivScopePattern;
 use crate::defaults::object_type_to_defacl_char;
+use crate::privileges::ForeignScope;
 
 /// Access one role holds in the inspected schemas without being declared.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,8 +27,8 @@ pub struct UndeclaredGrantee {
 /// One kind of object the role holds direct privileges on.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UndeclaredAccess {
-    /// `None` for the database itself and for default privileges that apply to
-    /// every schema.
+    /// `None` for the database itself, for foreign servers and foreign-data
+    /// wrappers, and for default privileges that apply to every schema.
     pub schema: Option<String>,
     pub kind: UndeclaredAccessKind,
     /// PostgreSQL's names, so a privilege pgroles does not model (such as
@@ -50,6 +51,8 @@ pub enum UndeclaredAccessKind {
     Sequence,
     Function,
     Type,
+    ForeignServer,
+    ForeignDataWrapper,
     /// Privileges that future objects will carry. Counted per owner.
     DefaultPrivileges,
 }
@@ -67,6 +70,8 @@ impl UndeclaredAccessKind {
             "sequence" => Self::Sequence,
             "function" => Self::Function,
             "type" => Self::Type,
+            "foreign_server" => Self::ForeignServer,
+            "foreign_data_wrapper" => Self::ForeignDataWrapper,
             "default" => Self::DefaultPrivileges,
             _ => return None,
         })
@@ -84,6 +89,8 @@ impl UndeclaredAccessKind {
             Self::Sequence => "sequence",
             Self::Function => "function",
             Self::Type => "type",
+            Self::ForeignServer => "foreign server",
+            Self::ForeignDataWrapper => "foreign-data wrapper",
             Self::DefaultPrivileges => "future objects",
         }
     }
@@ -110,8 +117,9 @@ impl std::fmt::Display for UndeclaredAccess {
                 self.example,
                 others(self.objects)
             ),
-            (_, schema) => {
-                let schema = schema.as_deref().unwrap_or_default();
+            (_, None) if self.objects == 1 => write!(f, "{noun} {}", self.example),
+            (_, None) => write!(f, "{} {noun}s such as {}", self.objects, self.example),
+            (_, Some(schema)) => {
                 if self.objects == 1 {
                     write!(f, "{noun} \"{schema}\".{}", self.example)
                 } else {
@@ -179,6 +187,9 @@ fn global_defaults(scopes: &[DefaultPrivScopePattern]) -> BTreeSet<(&str, &'stat
 /// Global default privileges reach every schema, so all of them are in scope
 /// once the policy manages any. Without a schema, only the ones it declares
 /// rules for are.
+///
+/// Foreign servers and wrappers are always read; [`derive`] keeps them only for
+/// a policy that manages the kind.
 ///
 /// The known roles are removed before ACLs are aggregated: on a converged
 /// database nearly every entry belongs to one of them.
@@ -274,6 +285,18 @@ pub(crate) async fn read(
             WHERE $2
               AND d.datname = current_database()
               AND acl.grantee <> d.datdba
+          UNION ALL
+            SELECT NULL, 'foreign_server', quote_ident(s.srvname),
+                   acl.grantee, acl.privilege_type, NULL
+            FROM pg_foreign_server s
+            CROSS JOIN LATERAL aclexplode(s.srvacl) acl
+            WHERE acl.grantee <> s.srvowner
+          UNION ALL
+            SELECT NULL, 'foreign_data_wrapper', quote_ident(w.fdwname),
+                   acl.grantee, acl.privilege_type, NULL
+            FROM pg_foreign_data_wrapper w
+            CROSS JOIN LATERAL aclexplode(w.fdwacl) acl
+            WHERE acl.grantee <> w.fdwowner
         )
         SELECT e.schema_name, e.kind, r.role_name, r.rolcanlogin AS can_login,
                array_agg(DISTINCT e.privilege_type) AS privileges,
@@ -299,6 +322,7 @@ pub(crate) fn derive(
     rows: &[UndeclaredRow],
     schemas: &BTreeSet<String>,
     include_database: bool,
+    foreign_scope: &ForeignScope,
     default_scopes: &[DefaultPrivScopePattern],
     known: &BTreeSet<String>,
 ) -> Vec<UndeclaredGrantee> {
@@ -314,6 +338,8 @@ pub(crate) fn derive(
         let in_scope = match (&row.schema_name, kind) {
             (Some(schema), _) => schemas.contains(schema),
             (None, UndeclaredAccessKind::Database) => include_database,
+            (None, UndeclaredAccessKind::ForeignServer) => foreign_scope.servers,
+            (None, UndeclaredAccessKind::ForeignDataWrapper) => foreign_scope.wrappers,
             (None, _) => {
                 !schemas.is_empty()
                     || row.default_type.as_deref().is_some_and(|on_type| {
@@ -416,7 +442,14 @@ mod tests {
             row(None, "database", "rogue", 1),
             row(None, "default", "rogue", 1),
         ];
-        let found = derive(&rows, &names(&["app"]), false, &[], &names(&["peer"]));
+        let found = derive(
+            &rows,
+            &names(&["app"]),
+            false,
+            &ForeignScope::default(),
+            &[],
+            &names(&["peer"]),
+        );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].role, "rogue");
         let kinds: Vec<_> = found[0].access.iter().map(|access| access.kind).collect();
@@ -428,11 +461,55 @@ mod tests {
             ]
         );
         // A policy with no schemas has no future objects to worry about.
-        let database_only = derive(&rows, &names(&[]), true, &[], &names(&[]));
+        let database_only = derive(
+            &rows,
+            &names(&[]),
+            true,
+            &ForeignScope::default(),
+            &[],
+            &names(&[]),
+        );
         assert_eq!(database_only.len(), 1);
         assert_eq!(
             database_only[0].access[0].kind,
             UndeclaredAccessKind::Database
+        );
+    }
+
+    #[test]
+    fn servers_and_wrappers_are_reported_only_where_the_policy_manages_the_kind() {
+        let rows = [
+            row(None, "foreign_server", "rogue", 1),
+            row(None, "foreign_data_wrapper", "rogue", 2),
+        ];
+        let found = |foreign_scope: &ForeignScope| {
+            derive(
+                &rows,
+                &names(&["app"]),
+                true,
+                foreign_scope,
+                &[],
+                &names(&[]),
+            )
+            .iter()
+            .flat_map(|grantee| &grantee.access)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+        };
+        assert!(found(&ForeignScope::default()).is_empty());
+        assert_eq!(
+            found(&ForeignScope {
+                servers: true,
+                ..Default::default()
+            }),
+            ["DELETE, SELECT on foreign server orders"]
+        );
+        assert_eq!(
+            found(&ForeignScope {
+                wrappers: true,
+                ..Default::default()
+            }),
+            ["DELETE, SELECT on 2 foreign-data wrappers such as orders"]
         );
     }
 
@@ -444,11 +521,18 @@ mod tests {
             default_row("other", "r", "INSERT"),
         ];
         let privileges = |schemas: &[&str], rules: &[DefaultPrivScopePattern]| {
-            derive(&rows, &names(schemas), false, rules, &names(&[]))
-                .into_iter()
-                .flat_map(|grantee| grantee.access)
-                .map(|access| (access.privileges, access.objects, access.example))
-                .collect::<Vec<_>>()
+            derive(
+                &rows,
+                &names(schemas),
+                false,
+                &ForeignScope::default(),
+                rules,
+                &names(&[]),
+            )
+            .into_iter()
+            .flat_map(|grantee| grantee.access)
+            .map(|access| (access.privileges, access.objects, access.example))
+            .collect::<Vec<_>>()
         };
         assert_eq!(privileges(&[], &[]), []);
         assert_eq!(
@@ -484,7 +568,14 @@ mod tests {
             default_row("orders", "r", "SELECT"),
             default_row("zoe", "r", "DELETE"),
         ];
-        let found = derive(&rows, &names(&["app"]), false, &[], &names(&[]));
+        let found = derive(
+            &rows,
+            &names(&["app"]),
+            false,
+            &ForeignScope::default(),
+            &[],
+            &names(&[]),
+        );
         assert_eq!(
             found[0].to_string(),
             "\"rogue\" (can log in): DELETE, SELECT on future objects created by \"orders\" in \

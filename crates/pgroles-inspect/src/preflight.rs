@@ -169,6 +169,20 @@ pub enum AuthorityIssue {
     /// the entry silently survives.
     RevokeGrantorUnavailable { grantor: String, executor: String },
 
+    /// A planned object revoke runs as `grantor`, who can't look up the object
+    /// without `USAGE` on its schema, even when owning it.
+    GrantorLacksSchemaUsage { grantor: String, schema: String },
+
+    /// A planned revoke takes a privilege from `role` that it has passed on to
+    /// `grantee`, whose grant this plan doesn't revoke. PostgreSQL refuses that.
+    DependentGrant {
+        role: String,
+        object_type: String,
+        schema: Option<String>,
+        name: String,
+        grantee: String,
+    },
+
     /// The plan itself removes the executor's membership path to a role it
     /// must still act as later in the same plan.
     ///
@@ -202,6 +216,8 @@ impl AuthorityIssue {
             Self::ForeignGrantorRevoke { .. } => "ForeignGrantorRevoke",
             Self::ForeignGrantorMembershipRevoke { .. } => "ForeignGrantorMembershipRevoke",
             Self::RevokeGrantorUnavailable { .. } => "RevokeGrantorUnavailable",
+            Self::GrantorLacksSchemaUsage { .. } => "GrantorLacksSchemaUsage",
+            Self::DependentGrant { .. } => "DependentGrant",
             Self::GrantorAuthorityRemovedByPlan { .. } => "GrantorAuthorityRemovedByPlan",
         }
     }
@@ -358,6 +374,33 @@ impl std::fmt::Display for AuthorityIssue {
                  \"{grantor}\"; grant the executor membership in \"{grantor}\" (with \
                  the SET option) or run the revoke as a role that has it"
             ),
+            AuthorityIssue::GrantorLacksSchemaUsage { grantor, schema } => write!(
+                f,
+                "UnsatisfiableRevoke: the plan revokes privileges in schema \"{schema}\" \
+                 that \"{grantor}\" granted, which runs as that role, but \"{grantor}\" has \
+                 no USAGE on the schema, so PostgreSQL would refuse it; grant \"{grantor}\" \
+                 USAGE on schema \"{schema}\""
+            ),
+            AuthorityIssue::DependentGrant {
+                role,
+                object_type,
+                schema,
+                name,
+                grantee,
+            } => {
+                let object = match schema {
+                    Some(schema) => format!("\"{schema}\".\"{name}\""),
+                    None => format!("\"{name}\""),
+                };
+                write!(
+                    f,
+                    "UnsatisfiableRevoke: the plan revokes privileges on {object_type} {object} \
+                     from \"{role}\", who passed them on to \"{grantee}\", and it leaves that \
+                     grant in place, so PostgreSQL would refuse the revoke; grant \
+                     \"{grantee}\" the access as the owner if it should stay, then revoke \
+                     what \"{role}\" granted"
+                )
+            }
             AuthorityIssue::GrantorAuthorityRemovedByPlan { grantor, executor } => write!(
                 f,
                 "UnsatisfiableRevoke: this plan removes the membership path that \
@@ -623,6 +666,9 @@ pub async fn preflight_authority_issues(
             )
         });
     }
+
+    issues.extend(crate::revoke_checks::grantors_without_schema_usage(pool, changes).await?);
+    issues.extend(crate::revoke_checks::revokes_with_dependents(pool, changes).await?);
 
     // --- Grantor authority removed by the plan itself ---
     // The feasibility checks above run against the *current* membership
@@ -1782,6 +1828,7 @@ async fn fetch_object_authority(
         ObjectType::Table
         | ObjectType::View
         | ObjectType::MaterializedView
+        | ObjectType::ForeignTable
         | ObjectType::Sequence => {
             // Only the relkinds this object type actually names. Selecting
             // every relation would report objects the planned statement cannot
@@ -1790,6 +1837,7 @@ async fn fetch_object_authority(
                 ObjectType::Table => vec!["r".to_string(), "p".to_string()],
                 ObjectType::View => vec!["v".to_string()],
                 ObjectType::MaterializedView => vec!["m".to_string()],
+                ObjectType::ForeignTable => vec!["f".to_string()],
                 _ => vec!["S".to_string()],
             };
             sqlx::query_as::<_, ObjectAuthorityRow>(
@@ -1878,6 +1926,32 @@ async fn fetch_object_authority(
             .fetch_all(pool)
             .await
         }
+        ObjectType::ForeignServer | ObjectType::ForeignDataWrapper => {
+            sqlx::query_as::<_, ObjectAuthorityRow>(
+                r#"
+                SELECT
+                    NULL::text AS schema_name,
+                    f.object_name,
+                    o.rolname::text AS owner_name,
+                    pg_has_role(current_user, f.owner, 'USAGE') AS can_act
+                FROM (
+                    SELECT srvname::text AS object_name, 'foreign_server' AS object_type,
+                           srvowner AS owner, srvacl AS acl
+                    FROM pg_foreign_server
+                    UNION ALL
+                    SELECT fdwname::text, 'foreign_data_wrapper', fdwowner, fdwacl
+                    FROM pg_foreign_data_wrapper
+                ) f
+                JOIN pg_roles o ON o.oid = f.owner
+                WHERE f.object_type = $1
+                  AND f.object_name = ANY($2)
+                "#,
+            )
+            .bind(object_type.to_string())
+            .bind(&names)
+            .fetch_all(pool)
+            .await
+        }
         ObjectType::Database => {
             sqlx::query_as::<_, ObjectAuthorityRow>(
                 r#"
@@ -1919,11 +1993,13 @@ async fn fetch_revoke_grantor_authority(
         ObjectType::Table
         | ObjectType::View
         | ObjectType::MaterializedView
+        | ObjectType::ForeignTable
         | ObjectType::Sequence => {
             let relkinds: Vec<String> = match object_type {
                 ObjectType::Table => vec!["r".to_string(), "p".to_string()],
                 ObjectType::View => vec!["v".to_string()],
                 ObjectType::MaterializedView => vec!["m".to_string()],
+                ObjectType::ForeignTable => vec!["f".to_string()],
                 _ => vec!["S".to_string()],
             };
             sqlx::query_as::<_, GrantorAuthorityRow>(
@@ -2039,6 +2115,42 @@ async fn fetch_revoke_grantor_authority(
                   AND acl.privilege_type = ANY($3)
                 "#,
             )
+            .bind(&names)
+            .bind(grantee)
+            .bind(privileges)
+            .fetch_all(pool)
+            .await
+        }
+        ObjectType::ForeignServer | ObjectType::ForeignDataWrapper => {
+            sqlx::query_as::<_, GrantorAuthorityRow>(
+                r#"
+                SELECT DISTINCT
+                    NULL::text AS schema_name,
+                    f.object_name,
+                    gr.rolname::text AS grantor_name,
+                    acl.privilege_type::text AS privilege_type,
+                    CASE WHEN (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+                         THEN acl.grantor = f.owner
+                         ELSE pg_has_role(current_user, acl.grantor, 'USAGE')
+                    END AS can_act
+                FROM (
+                    SELECT srvname::text AS object_name, 'foreign_server' AS object_type,
+                           srvowner AS owner, srvacl AS acl
+                    FROM pg_foreign_server
+                    UNION ALL
+                    SELECT fdwname::text, 'foreign_data_wrapper', fdwowner, fdwacl
+                    FROM pg_foreign_data_wrapper
+                ) f
+                CROSS JOIN LATERAL aclexplode(f.acl) AS acl
+                JOIN pg_roles gr ON gr.oid = acl.grantor
+                JOIN pg_roles ge ON ge.oid = acl.grantee
+                WHERE f.object_type = $1
+                  AND f.object_name = ANY($2)
+                  AND ge.rolname = $3
+                  AND acl.privilege_type = ANY($4)
+                "#,
+            )
+            .bind(object_type.to_string())
             .bind(&names)
             .bind(grantee)
             .bind(privileges)

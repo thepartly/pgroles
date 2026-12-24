@@ -2341,6 +2341,12 @@ pub enum PrivilegeScope {
     /// The database the policy connects to. Inspected only when the policy
     /// declares a database grant.
     Database,
+    /// Foreign servers of the database. Inspected only when the policy
+    /// declares a grant on one.
+    ForeignServers,
+    /// Foreign-data wrappers of the database. Inspected only when the policy
+    /// declares a grant on one.
+    ForeignDataWrappers,
     /// Global default privileges for objects this owner creates.
     GlobalDefaults(String),
 }
@@ -2350,6 +2356,8 @@ impl std::fmt::Display for PrivilegeScope {
         match self {
             PrivilegeScope::Schema(schema) => write!(f, "schema {schema}"),
             PrivilegeScope::Database => write!(f, "the database"),
+            PrivilegeScope::ForeignServers => write!(f, "foreign servers"),
+            PrivilegeScope::ForeignDataWrappers => write!(f, "foreign-data wrappers"),
             PrivilegeScope::GlobalDefaults(owner) => {
                 write!(f, "global default privileges of {owner}")
             }
@@ -2421,8 +2429,8 @@ pub struct OwnershipClaims {
     pub privilege_reach_roles: BTreeSet<String>,
     /// Where this policy inspects the roles in `privilege_reach_roles`: the
     /// schemas it names in grants, default privileges and `schemas`; the
-    /// database, if it declares a database grant; and the owners of its global
-    /// default privileges.
+    /// database, foreign servers and foreign-data wrappers, each if it declares
+    /// a grant on one; and the owners of its global default privileges.
     pub privilege_reach_scopes: BTreeSet<PrivilegeScope>,
     /// Roles whose undeclared members this policy removes: declared roles
     /// that are neither `external` nor predefined, retired roles, and the
@@ -3234,6 +3242,8 @@ impl PostgresPolicySpec {
             |dp: &DefaultPrivilege| dp.owner.clone().unwrap_or_else(|| "postgres".to_string());
         let grant_scope = |grant: &pgroles_core::manifest::Grant| match grant.object.object_type {
             ObjectType::Database => Some(PrivilegeScope::Database),
+            ObjectType::ForeignServer => Some(PrivilegeScope::ForeignServers),
+            ObjectType::ForeignDataWrapper => Some(PrivilegeScope::ForeignDataWrappers),
             ObjectType::Schema => grant.object.name.clone().map(PrivilegeScope::Schema),
             _ => grant.object.schema.clone().map(PrivilegeScope::Schema),
         };
@@ -3271,9 +3281,18 @@ impl PostgresPolicySpec {
                 .map(|role| role.name.clone())
                 .chain(retired.clone())
                 .collect();
+            // A PUBLIC rule on a foreign server does not make the policy
+            // inspect what roles hold on servers.
             let scopes: BTreeSet<PrivilegeScope> = expanded
                 .grants
                 .iter()
+                .filter(|grant| {
+                    not_public(&grant.role)
+                        || !matches!(
+                            grant.object.object_type,
+                            ObjectType::ForeignServer | ObjectType::ForeignDataWrapper
+                        )
+                })
                 .filter_map(grant_scope)
                 .chain(expanded.default_privileges.iter().filter_map(default_scope))
                 .chain(
@@ -3529,6 +3548,12 @@ pub fn undeclared_access_condition(
                 .map(|access| match (&access.schema, access.kind) {
                     (Some(schema), _) => schema.as_str(),
                     (None, pgroles_inspect::UndeclaredAccessKind::Database) => "the database",
+                    (None, pgroles_inspect::UndeclaredAccessKind::ForeignServer) => {
+                        "foreign servers"
+                    }
+                    (None, pgroles_inspect::UndeclaredAccessKind::ForeignDataWrapper) => {
+                        "foreign-data wrappers"
+                    }
                     (None, _) => "future objects in any schema",
                 })
                 .collect();
@@ -6130,6 +6155,32 @@ params:
                 .contains("same routine privilege: EXECUTE on shared.f for PUBLIC")
         );
         assert!(!bare.overlaps(&routine("g(integer)", "absent")));
+    }
+
+    #[test]
+    fn foreign_server_grants_are_revocable_only_by_policies_that_manage_servers() {
+        let policy = |role: &str, external: bool, grants: serde_json::Value| {
+            claims_of(serde_json::json!({
+                "roles": [{"name": role, "external": external}],
+                "grants": grants,
+            }))
+        };
+        let server = |role: &str, name: &str| {
+            serde_json::json!([{
+                "role": role,
+                "privileges": ["USAGE"],
+                "object": {"type": "foreign_server", "name": name},
+            }])
+        };
+        let ours = policy("app", true, server("app", "one"));
+        assert!(
+            ours.overlap_summary(&policy("app", false, server("app", "two")))
+                .contains("app in foreign servers")
+        );
+        // Neither a policy without server grants nor one that only writes
+        // PUBLIC on a server inspects what `app` holds there.
+        assert!(!ours.overlaps(&policy("app", false, serde_json::json!([]))));
+        assert!(!ours.overlaps(&policy("app", false, server("PUBLIC", "two"))));
     }
 
     #[test]

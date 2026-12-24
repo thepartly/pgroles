@@ -317,7 +317,7 @@ pub fn suggest_profiles(input: &PolicyManifest, opts: &SuggestOptions) -> Sugges
                     }
                     None => has_unrepresentable_grant = true,
                 },
-                ObjectType::Database => has_unrepresentable_grant = true,
+                object_type if object_type.is_database_wide() => has_unrepresentable_grant = true,
                 _ => match &g.object.schema {
                     Some(s) => {
                         schemas_seen.insert(s.clone());
@@ -754,9 +754,8 @@ fn validate_full_inventory(
 fn build_inventory(m: &PolicyManifest) -> Inventory {
     let mut inv: Inventory = BTreeMap::new();
     for g in &m.grants {
-        match g.object.object_type {
-            ObjectType::Schema | ObjectType::Database => continue,
-            _ => {}
+        if !g.object.object_type.is_schema_object() {
+            continue;
         }
         let Some(name) = g.object.name.as_ref() else {
             continue;
@@ -786,10 +785,9 @@ fn collapse_full_coverage_grants(grants: &mut Vec<Grant>, inventory: &Inventory)
     let mut buckets: BTreeMap<(String, ObjectType), Vec<usize>> = BTreeMap::new();
     let mut has_wildcard: BTreeSet<(String, ObjectType)> = BTreeSet::new();
     for (i, g) in grants.iter().enumerate() {
-        match g.object.object_type {
-            // A type target takes no wildcard.
-            ObjectType::Schema | ObjectType::Database | ObjectType::Type => continue,
-            _ => {}
+        // A type target takes no wildcard.
+        if !g.object.object_type.is_schema_object() || g.object.object_type == ObjectType::Type {
+            continue;
         }
         let Some(schema) = g.object.schema.as_ref() else {
             continue;
@@ -1153,15 +1151,8 @@ fn check_round_trip(
 fn expand_wildcards_in_place(grants: &mut Vec<Grant>, inventory: &Inventory) {
     let mut out: Vec<Grant> = Vec::with_capacity(grants.len());
     for g in grants.drain(..) {
-        let is_wildcard = matches!(
-            g.object.object_type,
-            ObjectType::Table
-                | ObjectType::View
-                | ObjectType::MaterializedView
-                | ObjectType::Sequence
-                | ObjectType::Function
-                | ObjectType::Type
-        ) && g.object.name.as_deref() == Some("*");
+        let is_wildcard =
+            g.object.object_type.is_schema_object() && g.object.name.as_deref() == Some("*");
         if !is_wildcard {
             out.push(g);
             continue;

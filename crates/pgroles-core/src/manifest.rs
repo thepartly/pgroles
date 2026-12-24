@@ -221,6 +221,26 @@ pub enum ObjectType {
     Schema,
     Database,
     Type,
+    ForeignTable,
+    ForeignServer,
+    ForeignDataWrapper,
+}
+
+impl ObjectType {
+    /// Whether objects of this type belong to the database itself instead of
+    /// to a schema. A target of such a type carries a name and no schema.
+    pub fn is_database_wide(self) -> bool {
+        matches!(
+            self,
+            ObjectType::Database | ObjectType::ForeignServer | ObjectType::ForeignDataWrapper
+        )
+    }
+
+    /// Whether a target of this type lives inside a schema, so that
+    /// `name: "*"` can select every object of the type there.
+    pub fn is_schema_object(self) -> bool {
+        self != ObjectType::Schema && !self.is_database_wide()
+    }
 }
 
 impl std::fmt::Display for ObjectType {
@@ -234,6 +254,9 @@ impl std::fmt::Display for ObjectType {
             ObjectType::Schema => write!(f, "schema"),
             ObjectType::Database => write!(f, "database"),
             ObjectType::Type => write!(f, "type"),
+            ObjectType::ForeignTable => write!(f, "foreign_table"),
+            ObjectType::ForeignServer => write!(f, "foreign_server"),
+            ObjectType::ForeignDataWrapper => write!(f, "foreign_data_wrapper"),
         }
     }
 }
@@ -724,16 +747,17 @@ pub struct ObjectTarget {
     /// PostgreSQL object kind.
     pub object_type: ObjectType,
 
-    /// Schema that contains the object. Required except for `schema` and
-    /// `database` targets, which must omit it.
+    /// Schema that contains the object. Required except for `schema`,
+    /// `database`, `foreign_server` and `foreign_data_wrapper` targets, which
+    /// must omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = MAX_IDENTIFIER))]
     pub schema: Option<String>,
 
     /// Object name, or "*" for all objects of the type in the schema. A
     /// `schema` target puts the schema's name here, and a `database` target the
-    /// connected database's. `schema`, `database` and `type` targets take no
-    /// wildcard.
+    /// connected database's. Only targets
+    /// inside a schema take a wildcard, and `type` targets do not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = MAX_OBJECT_NAME))]
     pub name: Option<String>,
@@ -1521,6 +1545,7 @@ pub(crate) fn expand_manifest_unchecked_grantees(
         &memberships,
     )?;
     validate_database_grant_targets(&grants)?;
+    validate_foreign_grant_targets(&grants)?;
     validate_grant_targets_complete(&grants)?;
     validate_grant_target_shapes(&grants)?;
     validate_default_privilege_scopes(&default_privileges)?;
@@ -1735,6 +1760,65 @@ fn validate_database_grant_targets(grants: &[Grant]) -> Result<(), ManifestError
     Ok(())
 }
 
+/// Foreign servers and foreign-data wrappers live outside any schema, have no
+/// `ALL ... IN SCHEMA` form, and carry only `USAGE`. Foreign tables carry what
+/// tables do. Anything else would reach PostgreSQL as an invalid or misdirected
+/// statement, and a name PostgreSQL truncates would reach a different object.
+fn validate_foreign_grant_targets(grants: &[Grant]) -> Result<(), ManifestError> {
+    for grant in grants {
+        let object = &grant.object;
+        let is_table = match object.object_type {
+            ObjectType::ForeignTable => true,
+            ObjectType::ForeignServer | ObjectType::ForeignDataWrapper => false,
+            _ => continue,
+        };
+        let too_long = object
+            .name
+            .as_ref()
+            .is_some_and(|name| name.len() > MAX_IDENTIFIER as usize);
+        let problem = if too_long {
+            "has a name over 63 bytes, which PostgreSQL would cut short"
+        } else if is_table {
+            if grant.privileges.iter().all(|p| is_table_privilege(*p)) {
+                continue;
+            }
+            "accepts only SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES and TRIGGER"
+        } else if object.schema.is_some() {
+            "must not have a schema and cannot be used in a profile; declare it under top-level \
+             `grants` with only a `name`"
+        } else if object.name.as_deref().is_none_or(|name| name == "*") {
+            "must name one object; `*` is not supported"
+        } else if grant.privileges.iter().any(|p| *p != Privilege::Usage) {
+            "accepts only the USAGE privilege"
+        } else {
+            continue;
+        };
+        return Err(ManifestError::InvalidGrantTarget {
+            role: grant.role.clone(),
+            target: describe_object_target(object),
+            problem,
+        });
+    }
+    Ok(())
+}
+
+fn is_table_privilege(privilege: Privilege) -> bool {
+    match privilege {
+        Privilege::Select
+        | Privilege::Insert
+        | Privilege::Update
+        | Privilege::Delete
+        | Privilege::Truncate
+        | Privilege::References
+        | Privilege::Trigger => true,
+        Privilege::Execute
+        | Privilege::Usage
+        | Privilege::Create
+        | Privilege::Connect
+        | Privilege::Temporary => false,
+    }
+}
+
 /// Every other grant names its schema, and schema objects also a name or `*`.
 ///
 /// Inspection keys each privilege by schema and object name, so a target
@@ -1744,7 +1828,7 @@ fn validate_grant_targets_complete(grants: &[Grant]) -> Result<(), ManifestError
     for grant in grants {
         let object = &grant.object;
         let field = match object.object_type {
-            ObjectType::Database => continue,
+            object_type if object_type.is_database_wide() => continue,
             ObjectType::Schema if object.name.is_none() => "name",
             ObjectType::Schema => continue,
             _ if object.schema.is_none() => "schema",
@@ -1789,10 +1873,11 @@ fn validate_grant_target_shapes(grants: &[Grant]) -> Result<(), ManifestError> {
 /// Resolve every default-privilege scope and check the on_type matrix.
 ///
 /// Database defaults do not exist in PostgreSQL. Schema defaults exist only in
-/// global scope because schemas are not contained in another schema. Views and
-/// materialized views are rejected because `pg_default_acl` stores them as
-/// plain relations ('r'), so a view-typed key could never converge — declare
-/// `on_type: table` instead, which is what PostgreSQL actually applies.
+/// global scope because schemas are not contained in another schema. Views,
+/// materialized views and foreign tables are rejected because `pg_default_acl`
+/// stores them as plain relations ('r'), so a view-typed key could never
+/// converge — declare `on_type: table` instead, which is what PostgreSQL
+/// actually applies. Foreign servers and wrappers have no default privileges.
 fn validate_default_privilege_scopes(
     default_privileges: &[DefaultPrivilege],
 ) -> Result<(), ManifestError> {
@@ -1804,7 +1889,14 @@ fn validate_default_privilege_scopes(
             let allowed = !matches!(
                 (&scope, grant.on_type),
                 (_, ObjectType::Database)
-                    | (_, ObjectType::View | ObjectType::MaterializedView)
+                    | (
+                        _,
+                        ObjectType::View
+                            | ObjectType::MaterializedView
+                            | ObjectType::ForeignTable
+                            | ObjectType::ForeignServer
+                            | ObjectType::ForeignDataWrapper
+                    )
                     | (DefaultPrivilegeScope::Schema { .. }, ObjectType::Schema)
             );
             if !allowed {
@@ -4008,5 +4100,119 @@ schemas:
             matches!(result, Err(ManifestError::ProfileAbsentGrant { .. })),
             "a profile grant asserting absence must be rejected, got: {result:?}"
         );
+    }
+
+    #[test]
+    fn foreign_server_targets_are_validated() {
+        let expand = |grants: &str| {
+            expand_manifest(
+                &parse_manifest(&format!("roles: [{{name: app}}]\ngrants:\n{grants}")).unwrap(),
+            )
+        };
+        for object_type in ["foreign_server", "foreign_data_wrapper"] {
+            let rule = |privilege: &str, target: &str| {
+                format!(
+                    "  - {{role: app, privileges: [{privilege}], object: {{type: {object_type}{target}}}}}"
+                )
+            };
+            expand(&rule("USAGE", ", name: remote")).unwrap();
+            for (privilege, target, expected) in [
+                ("USAGE", "", "must name one object"),
+                ("USAGE", ", name: '*'", "must name one object"),
+                (
+                    "USAGE",
+                    ", name: remote, schema: app",
+                    "must not have a schema",
+                ),
+                ("SELECT", ", name: remote", "only the USAGE privilege"),
+            ] {
+                let error = expand(&rule(privilege, target)).unwrap_err().to_string();
+                assert!(error.contains(expected), "{error}");
+                assert!(error.contains(object_type), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_table_privileges_and_foreign_names_are_validated() {
+        let expand = |privilege: &str, object: &str| {
+            expand_manifest(
+                &parse_manifest(&format!(
+                    "roles: [{{name: app}}]\ngrants:\n  - {{role: app, privileges: [{privilege}], \
+                     object: {object}}}"
+                ))
+                .unwrap(),
+            )
+        };
+        let table = "{type: foreign_table, schema: s, name: remote}";
+        for privilege in [
+            "SELECT",
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+            "TRUNCATE",
+            "REFERENCES",
+            "TRIGGER",
+        ] {
+            expand(privilege, table).unwrap();
+        }
+        for privilege in ["USAGE", "EXECUTE", "CREATE"] {
+            let error = expand(privilege, table).unwrap_err().to_string();
+            assert!(error.contains("accepts only SELECT"), "{error}");
+        }
+
+        // PostgreSQL counts bytes: 32 two-byte characters are one too many.
+        let fits = "é".repeat(31);
+        let too_long = "é".repeat(32);
+        for (privilege, target) in [
+            ("SELECT", "type: foreign_table, schema: s"),
+            ("USAGE", "type: foreign_server"),
+            ("USAGE", "type: foreign_data_wrapper"),
+        ] {
+            expand(privilege, &format!("{{{target}, name: {fits}}}")).unwrap();
+            let error = expand(privilege, &format!("{{{target}, name: {too_long}}}"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("over 63 bytes"), "{error}");
+        }
+    }
+
+    #[test]
+    fn profiles_accept_foreign_tables_but_not_servers() {
+        let expand = |privilege: &str, object: &str| {
+            expand_manifest(
+                &parse_manifest(&format!(
+                    "profiles:\n  reader:\n    grants:\n      - {{privileges: [{privilege}], object: {object}}}\n\
+                     schemas: [{{name: app, profiles: [reader]}}]"
+                ))
+                .unwrap(),
+            )
+        };
+        let expanded = expand("SELECT", "{type: foreign_table, name: '*'}").unwrap();
+        assert_eq!(
+            expanded.grants[0].object.object_type,
+            ObjectType::ForeignTable
+        );
+        assert_eq!(expanded.grants[0].object.schema.as_deref(), Some("app"));
+        let error = expand("USAGE", "{type: foreign_server, name: remote}").unwrap_err();
+        assert!(
+            error.to_string().contains("cannot be used in a profile"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn default_privileges_reject_foreign_types() {
+        for on_type in ["foreign_table", "foreign_server", "foreign_data_wrapper"] {
+            let manifest = parse_manifest(&format!(
+                "roles: [{{name: app}}]\ndefault_privileges:\n  - owner: app\n    schema: s\n    \
+                 grant: [{{role: app, privileges: [USAGE], on_type: {on_type}}}]"
+            ))
+            .unwrap();
+            assert!(matches!(
+                expand_manifest(&manifest),
+                Err(ManifestError::InvalidDefaultPrivilegeOnType { .. })
+            ));
+        }
     }
 }

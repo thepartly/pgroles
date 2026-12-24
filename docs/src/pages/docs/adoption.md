@@ -130,7 +130,8 @@ pgroles diff -f pgroles.yaml --database-url $DATABASE_URL --fail-on-undeclared
 The report covers grants on schemas, relations, columns, functions and types,
 and default privileges. In a manifest that names no schema, it covers the global
 default privileges the manifest has rules for. It covers the database when the manifest has a database
-grant. It leaves out `PUBLIC`, an object's owner, superusers and the managed
+grant, and foreign servers or foreign-data wrappers when it
+[manages that kind](/docs/grants#foreign-tables-and-servers). It leaves out `PUBLIC`, an object's owner, superusers and the managed
 services' equivalents, `pg_*` roles, and the role pgroles connects as. Those can
 hold access too, as can members of a role that is reported or declared. To see
 everyone who can use an object, run [`pgroles access`](/docs/effective-access).

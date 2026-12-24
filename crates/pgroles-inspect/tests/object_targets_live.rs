@@ -115,6 +115,7 @@ async fn correctly_declared_kinds_resolve() {
             ("type", "addr"),
             ("type", "status"),
             ("type", "code"),
+            ("foreign_table", "remote"),
             // A table's row type carries `USAGE` too, and `generate` exports it.
             ("type", "orders"),
             ("type", "orders_v"),
@@ -134,7 +135,8 @@ async fn every_wrong_kind_is_reported_with_the_kind_to_declare() {
         ("table", "order_seq", Some(ObjectType::Sequence)),
         ("table", "addr", Some(ObjectType::Type)),
         ("table", "status", Some(ObjectType::Type)),
-        ("table", "remote", None),
+        ("table", "remote", Some(ObjectType::ForeignTable)),
+        ("foreign_table", "orders", Some(ObjectType::Table)),
         ("table", "orders_idx", None),
         ("view", "orders", Some(ObjectType::Table)),
         ("sequence", "orders", Some(ObjectType::Table)),

@@ -42,7 +42,10 @@
                             "function",
                             "schema",
                             "database",
-                            "type"
+                            "type",
+                            "foreign_table",
+                            "foreign_server",
+                            "foreign_data_wrapper"
                           ],
                           "type": "string"
                         },
@@ -164,14 +167,14 @@
                     "description": "Object kind and target to which the privileges apply.",
                     "properties": {
                       "name": {
-                        "description": "Object name, or \"*\" for all objects of the type in the schema. A\n`schema` target puts the schema's name here, and a `database` target the\nconnected database's. `schema`, `database` and `type` targets take no\nwildcard.",
+                        "description": "Object name, or \"*\" for all objects of the type in the schema. A\n`schema` target puts the schema's name here, and a `database` target the\nconnected database's. Only targets\ninside a schema take a wildcard, and `type` targets do not.",
                         "maxLength": 256,
                         "minLength": 1,
                         "nullable": true,
                         "type": "string"
                       },
                       "schema": {
-                        "description": "Schema that contains the object. Required except for `schema` and\n`database` targets, which must omit it.",
+                        "description": "Schema that contains the object. Required except for `schema`,\n`database`, `foreign_server` and `foreign_data_wrapper` targets, which\nmust omit it.",
                         "maxLength": 63,
                         "minLength": 1,
                         "nullable": true,
@@ -187,7 +190,10 @@
                           "function",
                           "schema",
                           "database",
-                          "type"
+                          "type",
+                          "foreign_table",
+                          "foreign_server",
+                          "foreign_data_wrapper"
                         ],
                         "type": "string"
                       }
@@ -336,7 +342,10 @@
                             "function",
                             "schema",
                             "database",
-                            "type"
+                            "type",
+                            "foreign_table",
+                            "foreign_server",
+                            "foreign_data_wrapper"
                           ],
                           "type": "string"
                         },
@@ -414,7 +423,10 @@
                                 "function",
                                 "schema",
                                 "database",
-                                "type"
+                                "type",
+                                "foreign_table",
+                                "foreign_server",
+                                "foreign_data_wrapper"
                               ],
                               "type": "string"
                             }

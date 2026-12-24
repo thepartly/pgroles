@@ -25,6 +25,7 @@ const MESSAGE_TARGET_LIMIT: usize = 50;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TargetRule {
     subject: RuleSubject,
+    /// Empty for a target outside any schema.
     schema: String,
     /// This policy declares the schema, so its plan creates it when missing.
     schema_declared: bool,
@@ -42,6 +43,11 @@ enum RuleSubject {
     Routine(String),
     DefaultPrivileges,
     Object {
+        object_type: ObjectType,
+        name: String,
+    },
+    /// A foreign server or foreign-data wrapper.
+    DatabaseWide {
         object_type: ObjectType,
         name: String,
     },
@@ -122,17 +128,28 @@ pub(crate) fn rules_of(expanded: &ExpandedManifest) -> Vec<TargetRule> {
     for grant in &expanded.grants {
         let object = &grant.object;
         let (schema, subject) = match (object.object_type, &object.schema, &object.name) {
-            (ObjectType::Schema, _, Some(name)) => (name, RuleSubject::Schema),
+            (ObjectType::Schema, _, Some(name)) => (name.as_str(), RuleSubject::Schema),
             // A database target is checked against `current_database()`.
             (ObjectType::Schema | ObjectType::Database, _, _) => continue,
+            (
+                object_type @ (ObjectType::ForeignServer | ObjectType::ForeignDataWrapper),
+                _,
+                Some(name),
+            ) => (
+                "",
+                RuleSubject::DatabaseWide {
+                    object_type,
+                    name: name.clone(),
+                },
+            ),
             (object_type, Some(schema), Some(name)) if name == "*" => {
-                (schema, RuleSubject::Wildcard(object_type))
+                (schema.as_str(), RuleSubject::Wildcard(object_type))
             }
             (ObjectType::Function, Some(schema), Some(name)) => {
-                (schema, RuleSubject::Routine(name.clone()))
+                (schema.as_str(), RuleSubject::Routine(name.clone()))
             }
             (object_type, Some(schema), Some(name)) => (
-                schema,
+                schema.as_str(),
                 RuleSubject::Object {
                     object_type,
                     name: name.clone(),
@@ -142,8 +159,8 @@ pub(crate) fn rules_of(expanded: &ExpandedManifest) -> Vec<TargetRule> {
         };
         rules.insert(TargetRule {
             subject,
-            schema: schema.clone(),
-            schema_declared: declared.contains(schema.as_str()),
+            schema: schema.to_string(),
+            schema_declared: declared.contains(schema),
             grantee: grant.role.clone(),
             absent: grant.ensure == Ensure::Absent,
         });
@@ -175,6 +192,13 @@ impl TargetRule {
         }
     }
 
+    fn database_wide(&self) -> Option<(ObjectType, String)> {
+        match &self.subject {
+            RuleSubject::DatabaseWide { object_type, name } => Some((*object_type, name.clone())),
+            _ => None,
+        }
+    }
+
     fn describe(&self) -> String {
         let schema = &self.schema;
         match &self.subject {
@@ -184,6 +208,9 @@ impl TargetRule {
             RuleSubject::DefaultPrivileges => format!("default privileges in \"{schema}\""),
             RuleSubject::Object { object_type, name } => {
                 format!("{object_type} \"{schema}\".\"{name}\"")
+            }
+            RuleSubject::DatabaseWide { object_type, name } => {
+                format!("{object_type} \"{name}\"")
             }
         }
     }
@@ -213,7 +240,7 @@ impl CatalogKinds {
             Some('v') => ("view", Some(ObjectType::View)),
             Some('m') => ("materialized view", Some(ObjectType::MaterializedView)),
             Some('S') => ("sequence", Some(ObjectType::Sequence)),
-            Some('f') => ("foreign table", None),
+            Some('f') => ("foreign table", Some(ObjectType::ForeignTable)),
             Some('i' | 'I') => ("index", None),
             Some(COMPOSITE_TYPE) => ("composite type", Some(ObjectType::Type)),
             Some(_) => ("relation of another kind", None),
@@ -233,13 +260,38 @@ pub(crate) struct TargetCatalog {
     names_read: BTreeSet<(String, String)>,
     schemas: BTreeSet<String>,
     kinds: BTreeMap<(String, String), CatalogKinds>,
+    database_wide_read: BTreeSet<(ObjectType, String)>,
+    database_wide: BTreeSet<(ObjectType, String)>,
 }
 
 impl TargetCatalog {
     pub async fn read(pool: &PgPool, config: &InspectConfig) -> Result<Self, InspectError> {
+        let database_wide_read = database_wide_of(config);
+        let mut database_wide = BTreeSet::new();
+        if !database_wide_read.is_empty() {
+            let servers: Vec<String> =
+                sqlx::query_scalar("SELECT srvname::text FROM pg_catalog.pg_foreign_server")
+                    .fetch_all(pool)
+                    .await?;
+            let wrappers: Vec<String> =
+                sqlx::query_scalar("SELECT fdwname::text FROM pg_catalog.pg_foreign_data_wrapper")
+                    .fetch_all(pool)
+                    .await?;
+            database_wide.extend(servers.into_iter().map(|n| (ObjectType::ForeignServer, n)));
+            database_wide.extend(
+                wrappers
+                    .into_iter()
+                    .map(|n| (ObjectType::ForeignDataWrapper, n)),
+            );
+        }
+
         let schemas_read = schemas_of(config);
         if schemas_read.is_empty() {
-            return Ok(Self::default());
+            return Ok(Self {
+                database_wide_read,
+                database_wide,
+                ..Self::default()
+            });
         }
         let schemas: Vec<String> = sqlx::query_scalar(
             "SELECT nspname::text FROM pg_catalog.pg_namespace WHERE nspname = ANY($1)",
@@ -298,6 +350,8 @@ impl TargetCatalog {
             names_read,
             schemas: schemas.into_iter().collect(),
             kinds,
+            database_wide_read,
+            database_wide,
         })
     }
 
@@ -305,6 +359,12 @@ impl TargetCatalog {
     pub fn missing_target(&self, config: &InspectConfig) -> Option<String> {
         if let Some(schema) = schemas_of(config).difference(&self.schemas_read).next() {
             return Some(format!("target schema {schema:?} was not resolved"));
+        }
+        if let Some((object_type, name)) = database_wide_of(config)
+            .difference(&self.database_wide_read)
+            .next()
+        {
+            return Some(format!("target {object_type} {name:?} was not resolved"));
         }
         names_of(config)
             .difference(&self.names_read)
@@ -343,6 +403,10 @@ impl TargetCatalog {
     }
 
     fn resolve(&self, rule: &TargetRule) -> Option<UnresolvedTargetReason> {
+        if let Some(target) = rule.database_wide() {
+            return (!self.database_wide.contains(&target))
+                .then_some(UnresolvedTargetReason::ObjectMissing);
+        }
         if !self.schemas.contains(&rule.schema) && !rule.schema_declared {
             return Some(UnresolvedTargetReason::SchemaMissing {
                 schema: rule.schema.clone(),
@@ -363,7 +427,16 @@ fn schemas_of(config: &InspectConfig) -> BTreeSet<String> {
     config
         .target_rules
         .iter()
+        .filter(|rule| rule.database_wide().is_none())
         .map(|rule| rule.schema.clone())
+        .collect()
+}
+
+fn database_wide_of(config: &InspectConfig) -> BTreeSet<(ObjectType, String)> {
+    config
+        .target_rules
+        .iter()
+        .filter_map(TargetRule::database_wide)
         .collect()
 }
 
@@ -400,7 +473,7 @@ mod tests {
             ('m', Some(ObjectType::MaterializedView)),
             ('S', Some(ObjectType::Sequence)),
             ('c', Some(ObjectType::Type)),
-            ('f', None),
+            ('f', Some(ObjectType::ForeignTable)),
             ('i', None),
             ('I', None),
         ];
@@ -411,6 +484,7 @@ mod tests {
                 ObjectType::MaterializedView,
                 ObjectType::Sequence,
                 ObjectType::Type,
+                ObjectType::ForeignTable,
             ] {
                 let mismatch = relation(relkind).mismatch(declared);
                 if managed == Some(declared) {

@@ -290,7 +290,7 @@ fn lookup_bundle_change_owner(
                 });
             }
 
-            if *object_type == ObjectType::Database {
+            if object_type.is_database_wide() {
                 return ownership
                     .roles
                     .get(role.as_str())

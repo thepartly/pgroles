@@ -95,6 +95,16 @@ impl AccessTarget {
                 Some("*") => Err("a schema target takes no wildcard".to_string()),
                 Some(_) => Ok(()),
             },
+            ObjectType::ForeignServer | ObjectType::ForeignDataWrapper => {
+                match (&self.schema, self.name.as_deref()) {
+                    (Some(_), _) => Err(format!("a {} target takes no `schema`", self.object_type)),
+                    (None, None) => Err(format!("a {} target needs `name`", self.object_type)),
+                    (None, Some("*")) => {
+                        Err(format!("a {} target takes no wildcard", self.object_type))
+                    }
+                    (None, Some(_)) => Ok(()),
+                }
+            }
             _ if self.schema.is_none() || self.name.is_none() => Err(format!(
                 "a {} target needs `schema` and `name`",
                 self.object_type
@@ -108,14 +118,17 @@ impl AccessTarget {
 pub fn privileges_of(object_type: ObjectType) -> &'static [Privilege] {
     use Privilege::*;
     match object_type {
-        ObjectType::Table | ObjectType::View | ObjectType::MaterializedView => &[
+        ObjectType::Table
+        | ObjectType::View
+        | ObjectType::MaterializedView
+        | ObjectType::ForeignTable => &[
             Select, Insert, Update, Delete, Truncate, References, Trigger,
         ],
         ObjectType::Sequence => &[Select, Update, Usage],
         ObjectType::Function => &[Execute],
         ObjectType::Schema => &[Usage, Create],
         ObjectType::Database => &[Connect, Create, Temporary],
-        ObjectType::Type => &[Usage],
+        ObjectType::Type | ObjectType::ForeignServer | ObjectType::ForeignDataWrapper => &[Usage],
     }
 }
 

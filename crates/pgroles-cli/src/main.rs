@@ -460,7 +460,8 @@ enum AccessFormat {
 
 fn parse_object_type(value: &str) -> Result<pgroles_core::manifest::ObjectType, String> {
     serde_yaml::from_str(value).map_err(|_| {
-        "expected table, view, materialized_view, sequence, function, schema, database or type"
+        "expected table, view, materialized_view, sequence, function, schema, database, type, \
+         foreign_table, foreign_server or foreign_data_wrapper"
             .to_string()
     })
 }
@@ -1515,6 +1516,12 @@ fn authority_preflight_findings(
                 AuthorityIssue::ForeignGrantorRevoke { grantee, .. } => {
                     ("foreign_grantor_revoke", Some(grantee.clone()))
                 }
+                AuthorityIssue::DependentGrant { role, .. } => {
+                    ("dependent_grant", Some(role.clone()))
+                }
+                AuthorityIssue::GrantorLacksSchemaUsage { grantor, .. } => {
+                    ("grantor_schema_usage", Some(grantor.clone()))
+                }
                 AuthorityIssue::RevokeGrantorUnavailable { grantor, .. }
                 | AuthorityIssue::GrantorAuthorityRemovedByPlan { grantor, .. } => {
                     ("grantor_unavailable", Some(grantor.clone()))
@@ -1727,7 +1734,7 @@ async fn cmd_diff(
     if let Some(bundle_path) = bundle {
         let validated = validate_bundle_file(bundle_path)?;
         let pool = connect_db(connection).await?;
-        let inspect_config = inspect_config_for_bundle(&validated);
+        let inspect_config = inspect_config_for_bundle(&pool, &validated).await?;
         let (current, undeclared) =
             inspect_for_plan(&pool, inspect_config.clone(), &validated.composed.expanded).await?;
         info!(%mode, "reconciliation mode");
@@ -2027,7 +2034,7 @@ async fn cmd_apply(
     if let Some(bundle_path) = bundle {
         let validated = validate_bundle_file(bundle_path)?;
         let pool = connect_db(connection).await?;
-        let inspect_config = inspect_config_for_bundle(&validated);
+        let inspect_config = inspect_config_for_bundle(&pool, &validated).await?;
         let sql_ctx = detect_sql_context_with_config(&pool, &inspect_config).await?;
 
         // Detect cloud provider privilege level and warn about unsupported operations.
@@ -2264,7 +2271,7 @@ async fn cmd_inspect(
     let current = if let Some(ref validated) = validated_manifest {
         inspect_current(&pool, validated).await?
     } else if let Some(ref validated) = validated_bundle {
-        let inspect_config = inspect_config_for_bundle(validated);
+        let inspect_config = inspect_config_for_bundle(&pool, validated).await?;
         inspect_current_with_config(&pool, &inspect_config).await?
     } else {
         info!("no manifest provided, inspecting all non-system roles");
@@ -2512,7 +2519,7 @@ async fn cmd_graph_current(
         GraphScope::Managed => {
             if let Some(bundle_path) = bundle {
                 let validated = validate_bundle_file(bundle_path)?;
-                let inspect_config = inspect_config_for_bundle(&validated);
+                let inspect_config = inspect_config_for_bundle(&pool, &validated).await?;
                 let graph = inspect_current_with_config(&pool, &inspect_config).await?;
                 let mut visual = visual::build_visual_graph(&graph, VisualSource::Current);
                 if matches!(format, GraphFormat::Json) {
@@ -2774,8 +2781,23 @@ fn inspect_config_for_manifest(validated: &pgroles_cli::ValidatedManifest) -> In
     )
 }
 
-fn inspect_config_for_bundle(validated: &pgroles_cli::ValidatedBundle) -> InspectConfig {
-    InspectConfig::from_managed_scope(
+/// Also checks the bundle against the connected database, so that no command
+/// can plan from a bundle without that check.
+async fn inspect_config_for_bundle(
+    pool: &PgPool,
+    validated: &pgroles_cli::ValidatedBundle,
+) -> Result<InspectConfig> {
+    if validated.composed.depends_on_connected_database() {
+        let connected: String = sqlx::query_scalar("SELECT current_database()::text")
+            .fetch_one(pool)
+            .await
+            .context("failed to read the connected database's name")?;
+        for violation in validated.composed.check_connected_database(&connected)? {
+            tracing::warn!("{violation}. Set `scope_enforcement: strict` to reject this.");
+        }
+    }
+
+    Ok(InspectConfig::from_managed_scope(
         &validated.composed.managed_scope,
         &validated.composed.expanded,
         validated
@@ -2790,7 +2812,7 @@ fn inspect_config_for_bundle(validated: &pgroles_cli::ValidatedBundle) -> Inspec
             .retirements
             .iter()
             .map(|retirement| retirement.role.clone()),
-    )
+    ))
 }
 
 async fn inspect_current_with_config(
@@ -2840,9 +2862,9 @@ async fn inspect_for_plan(
     if let Some(message) = inspection.diagnostics.blocking_message() {
         anyhow::bail!("{message}");
     }
-    // Column-level grants are advisory only — pgroles doesn't manage them, but
-    // diff/apply should still proceed. Warn instead of failing.
-    for diagnostic in &inspection.diagnostics.column_level_grants {
+    // Access that pgroles doesn't manage is advisory only: diff/apply should
+    // still proceed. Warn instead of failing.
+    for diagnostic in inspection.diagnostics.advisories() {
         eprintln!("Warning: {diagnostic}");
     }
     let undeclared = inspection.diagnostics.undeclared_grantees;
