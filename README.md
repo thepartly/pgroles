@@ -169,6 +169,7 @@ docker run --rm ghcr.io/thepartly/pgroles --help
   resources. The supplied, CI-tested Kyverno reference policy demonstrates the
   required secure approval controls.
 - **Review in a browser** — `pgroles ui` serves a local page for approving plans and temporary access with your own kubeconfig, and for seeing who can reach which tables and why. Try it with `pgroles ui --demo`.
+- **Review in a terminal** — the `kubectl pgroles` plugin shows a plan's SQL, then approves or denies it. Scripts must name the digest that was reviewed.
 
 ## Documentation
 

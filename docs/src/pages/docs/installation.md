@@ -20,7 +20,7 @@ pgroles is written in Rust. Build and install with Cargo:
 cargo install --git https://github.com/thepartly/pgroles pgroles-cli
 ```
 
-This compiles the `pgroles` binary and places it in your Cargo bin directory (usually `~/.cargo/bin/`).
+This compiles `pgroles` and the [`kubectl pgroles`](/docs/kubectl-plugin) plugin and places them in your Cargo bin directory (usually `~/.cargo/bin/`).
 
 ## From crates.io
 
@@ -36,7 +36,7 @@ cd pgroles
 cargo build --release
 ```
 
-The binary will be at `target/release/pgroles`.
+The binaries will be at `target/release/pgroles` and `target/release/kubectl-pgroles`.
 
 ## From GitHub Releases
 

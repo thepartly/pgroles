@@ -996,17 +996,19 @@ jobs:
 
       # The candidate scenarios below drive the `pgroles` CLI against this live
       # cluster, so the binary has to exist on the runner. Built from the
-      # Dockerfile's existing `cli` target rather than with a second cargo
+      # Dockerfile's existing CLI stage rather than with a second cargo
       # toolchain: `setup-e2e` has just built the operator image, so the shared
       # `base` stage and the cargo registry/target cache mounts are warm and
       # only the CLI crate itself is compiled.
       - name: Build the pgroles CLI
         run: |
-          docker build -f docker/Dockerfile --target cli -t pgroles-cli:e2e .
+          docker build -f docker/Dockerfile --target builder-cli -t pgroles-cli:e2e .
           container="$(docker create pgroles-cli:e2e)"
           trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
-          docker cp "$container:/usr/local/bin/pgroles" /usr/local/bin/pgroles
+          docker cp "$container:/out/pgroles" /usr/local/bin/pgroles
+          docker cp "$container:/out/kubectl-pgroles" /usr/local/bin/kubectl-pgroles
           pgroles --version
+          kubectl pgroles --version
 
       # The cluster scenarios are Rust tests that drive this cluster through
       # the Kubernetes API and a port-forward to PostgreSQL. They wait on
@@ -1767,7 +1769,7 @@ jobs:
           # staying absent is meaningful.
           reconcile_baseline=$(kubectl get pgr promo-policy \
             -o jsonpath='{.status.last_successful_reconcile_time}')
-          approve_plan "$cand_plan"
+          scripts/e2e-plugin-decision.sh default "$cand_plan"
           for i in $(seq 1 20); do
             reconcile_now=$(kubectl get pgr promo-policy \
               -o jsonpath='{.status.last_successful_reconcile_time}' 2>/dev/null || true)

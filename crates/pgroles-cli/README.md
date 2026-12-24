@@ -3,7 +3,8 @@
 CLI package for `pgroles`.
 
 Installing this crate provides the `pgroles` binary for declarative PostgreSQL
-role management.
+role management, and the `kubectl pgroles` plugin for deciding the operator's
+plans.
 
 ## Install
 
