@@ -5,14 +5,16 @@
 
 use std::collections::BTreeSet;
 
+use pgroles_core::access::{AccessSource, AccessTarget};
 use pgroles_core::diff::{Change, diff};
 use pgroles_core::export::role_graph_to_manifest;
-use pgroles_core::manifest::{ObjectType, expand_manifest, parse_manifest};
+use pgroles_core::manifest::{ObjectType, Privilege, expand_manifest, parse_manifest};
 use pgroles_core::model::RoleGraph;
 use pgroles_core::sql::{SqlContext, render_statements_with_context};
 use pgroles_inspect::{
-    InspectAllConfig, InspectConfig, InspectError, InspectionResult, RawInspection,
-    fetch_owned_relations, fetch_relation_inventory, inspect_all, inspect_with_diagnostics,
+    AccessError, AccessReader, InspectAllConfig, InspectConfig, InspectError, InspectionResult,
+    RawInspection, UndeclaredAccessKind, UnresolvedTargetReason, fetch_owned_relations,
+    fetch_relation_inventory, inspect_all, inspect_with_diagnostics,
 };
 use sqlx::{Executor, PgPool};
 
@@ -463,8 +465,19 @@ grants:
                 .await
                 .err()
                 .unwrap();
+            let InspectError::UnresolvedTargets(targets) = &error else {
+                panic!("{error}");
+            };
+            let expected = if foreign {
+                ObjectType::ForeignTable
+            } else {
+                ObjectType::Table
+            };
             assert!(
-                matches!(error, InspectError::ForeignTableMismatch { is_foreign, .. } if is_foreign == foreign),
+                matches!(
+                    targets[0].reason,
+                    UnresolvedTargetReason::WrongKind { declare: Some(kind), .. } if kind == expected
+                ),
                 "{error}"
             );
         }
@@ -478,9 +491,178 @@ grants:
         .unwrap();
     assert!(raw.derive(&f.pool, &wrong).await.is_err());
     raw.derive(&f.pool, &right).await.unwrap();
-    let narrow = RawInspection::read(&f.pool, &right).await.unwrap();
-    assert!(!narrow.covers(&wrong));
+    f.cleanup().await;
+}
 
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL"]
+async fn a_rule_for_a_missing_server_or_wrapper_fails_before_planning() {
+    let f = Fixture::new().await;
+    let policy = |ensure: &str, server: &str, wrapper: &str| {
+        f.policy(&format!(
+            r#"
+roles: [{{name: reader_ID}}]
+grants:
+  - {{role: reader_ID, ensure: {ensure}, privileges: [USAGE], object: {{type: foreign_server, name: {server}}}}}
+  - {{role: reader_ID, ensure: {ensure}, privileges: [USAGE], object: {{type: foreign_data_wrapper, name: {wrapper}}}}}
+"#
+        ))
+        .1
+    };
+    let present = policy("present", "one_ID", "fdw_ID");
+    // A wrapper's name is no server's name.
+    let missing = policy("present", "fdw_ID", "one_ID");
+    let absent = policy("absent", "gone_ID", "gone_ID");
+
+    inspect_with_diagnostics(&f.pool, &present).await.unwrap();
+    inspect_with_diagnostics(&f.pool, &absent).await.unwrap();
+    let error = inspect_with_diagnostics(&f.pool, &missing)
+        .await
+        .err()
+        .unwrap();
+    let InspectError::UnresolvedTargets(targets) = error else {
+        panic!("{error}");
+    };
+    assert_eq!(
+        targets
+            .iter()
+            .map(|target| (target.target.as_str(), &target.reason))
+            .collect::<Vec<_>>(),
+        [
+            (
+                f.name("foreign_data_wrapper \"one_ID\"").as_str(),
+                &UnresolvedTargetReason::ObjectMissing
+            ),
+            (
+                f.name("foreign_server \"fdw_ID\"").as_str(),
+                &UnresolvedTargetReason::ObjectMissing
+            ),
+        ]
+    );
+    let narrow = RawInspection::read(&f.pool, &present).await.unwrap();
+    assert!(!narrow.covers(&missing));
+    f.cleanup().await;
+}
+
+/// Roles outside the policy hold access to a kind the policy manages.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL"]
+async fn undeclared_roles_are_reported_on_servers_the_policy_manages() {
+    let f = Fixture::new().await;
+    f.run(
+        r#"
+        GRANT USAGE ON FOREIGN SERVER "one_ID" TO "other_ID";
+        GRANT USAGE ON FOREIGN DATA WRAPPER "fdw_ID" TO "other_ID";
+        "#,
+    )
+    .await;
+    let reporting = |yaml: &str| {
+        f.policy(yaml)
+            .1
+            .reporting_undeclared_access([f.name("reader_ID")])
+    };
+    let servers = reporting(
+        r#"
+roles: [{name: reader_ID}]
+grants:
+  - {role: reader_ID, privileges: [USAGE], object: {type: foreign_server, name: two_ID}}
+"#,
+    );
+    let neither = reporting("roles: [{name: reader_ID}]");
+    let raw = RawInspection::read(&f.pool, &InspectConfig::union_of([&servers, &neither]))
+        .await
+        .unwrap();
+    let mut found = Vec::new();
+    for config in [&servers, &neither] {
+        let result = raw.derive(&f.pool, config).await.unwrap();
+        // Tests share the cluster, so other roles can appear as well.
+        found.push(
+            result
+                .diagnostics
+                .undeclared_grantees
+                .into_iter()
+                .filter(|grantee| grantee.role == f.name("other_ID"))
+                .flat_map(|grantee| grantee.access)
+                .map(|access| (access.kind, access.objects))
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(
+        found,
+        [vec![(UndeclaredAccessKind::ForeignServer, 1)], vec![]]
+    );
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL"]
+async fn effective_access_covers_foreign_objects() {
+    let f = Fixture::new().await;
+    f.run(
+        r#"
+        ALTER ROLE "reader_ID" LOGIN;
+        ALTER ROLE "other_ID" LOGIN;
+        GRANT USAGE ON SCHEMA "app_ID" TO "reader_ID";
+        GRANT SELECT ON "app_ID".remote_a TO "reader_ID";
+        GRANT USAGE ON FOREIGN SERVER "one_ID" TO "reader_ID";
+        GRANT USAGE ON FOREIGN DATA WRAPPER "fdw_ID" TO "other_ID";
+        "#,
+    )
+    .await;
+    let reader = AccessReader::new(&f.pool).await.unwrap();
+    for (object_type, schema, name, privilege, login) in [
+        (
+            ObjectType::ForeignTable,
+            Some("app_ID"),
+            "remote_a",
+            Privilege::Select,
+            "reader_ID",
+        ),
+        (
+            ObjectType::ForeignServer,
+            None,
+            "one_ID",
+            Privilege::Usage,
+            "reader_ID",
+        ),
+        (
+            ObjectType::ForeignDataWrapper,
+            None,
+            "fdw_ID",
+            Privilege::Usage,
+            "other_ID",
+        ),
+    ] {
+        let target = AccessTarget {
+            object_type,
+            schema: schema.map(|schema| f.name(schema)),
+            name: Some(f.name(name)),
+        };
+        let found = reader
+            .read(&target, &BTreeSet::from([privilege]))
+            .await
+            .unwrap();
+        let ours: Vec<_> = found[0]
+            .access
+            .iter()
+            .filter(|access| access.role.ends_with(&f.id))
+            .map(|access| (access.role.clone(), access.route.source))
+            .collect();
+        assert_eq!(ours, [(f.name(login), AccessSource::Grant)], "{target}");
+    }
+
+    // A foreign table is not an ordinary one here either.
+    let as_table = AccessTarget {
+        object_type: ObjectType::Table,
+        schema: Some(f.name("app_ID")),
+        name: Some("remote_a".to_string()),
+    };
+    assert!(matches!(
+        reader
+            .read(&as_table, &BTreeSet::from([Privilege::Select]))
+            .await,
+        Err(AccessError::NoSuchObject(_))
+    ));
     f.cleanup().await;
 }
 

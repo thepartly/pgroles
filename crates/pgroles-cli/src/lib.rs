@@ -311,7 +311,8 @@ impl PlanSummary {
 
     fn format_with_header(&self, header: &str) -> String {
         if self.is_empty() {
-            return "No changes needed. Database is in sync with manifest.".to_string();
+            return "No changes needed. The roles this manifest declares match the database."
+                .to_string();
         }
 
         let mut output = String::new();
@@ -630,6 +631,63 @@ pub fn format_role_graph_summary(graph: &RoleGraph) -> String {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Render who can use each object, one line per login and route.
+pub fn format_object_access(objects: &[pgroles_core::access::ObjectAccess]) -> String {
+    use std::fmt::Write;
+
+    let mut output = String::new();
+    for found in objects {
+        let _ = writeln!(output, "{}", found.object);
+        if found.access.is_empty() {
+            output.push_str("  no login has access\n");
+        }
+        let mut lines: Vec<(&str, String, Vec<String>)> = Vec::new();
+        for access in &found.access {
+            let mut route = access.route.to_string();
+            if access.columns_only {
+                route.push_str(" (some columns)");
+            }
+            let privilege = access.privilege.to_string();
+            match lines
+                .iter_mut()
+                .find(|(role, line_route, _)| *role == access.role && *line_route == route)
+            {
+                Some((_, _, privileges)) => privileges.push(privilege),
+                None => lines.push((&access.role, route, vec![privilege])),
+            }
+        }
+        for (role, route, privileges) in lines {
+            let _ = writeln!(output, "  \"{role}\": {} ({route})", privileges.join(", "));
+        }
+    }
+    output
+}
+
+/// Render check results, listing every violation under its check.
+pub fn format_access_checks(results: &[pgroles_core::access::AccessCheckResult]) -> String {
+    use std::fmt::Write;
+
+    let mut output = String::new();
+    for result in results {
+        let verdict = if result.passed { "PASS" } else { "FAIL" };
+        let _ = writeln!(output, "{verdict} {}", result.check);
+        for violation in &result.violations {
+            let _ = writeln!(output, "  {violation}");
+        }
+        if !result.superusers.is_empty() {
+            let names: Vec<&str> = result.superusers.iter().map(String::as_str).collect();
+            let _ = writeln!(
+                output,
+                "  note: superusers always have access: {}",
+                names.join(", ")
+            );
+        }
+    }
+    let failed = results.iter().filter(|result| !result.passed).count();
+    let _ = writeln!(output, "{} check(s), {failed} failed", results.len());
+    output
+}
 
 #[cfg(test)]
 mod tests {

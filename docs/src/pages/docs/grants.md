@@ -25,6 +25,18 @@ The preferred key is `object`. pgroles still accepts a quoted legacy `"on"` key 
 The grantee must be `PUBLIC` or a role declared under `roles:`. pgroles only inspects the privileges of declared roles, so a grant to an undeclared role could never converge, and validation rejects it. Declare roles that another system manages with `external: true`. The examples below leave out the `roles:` entries for brevity.
 {% /callout %}
 
+## Naming the target
+
+| `type` | `schema` | `name` |
+| --- | --- | --- |
+| `schema` | leave out | the schema |
+| `database` | leave out | the connected database |
+| `type` | required | one type; `"*"` is not supported |
+| anything else | required | one object, or `"*"` for all of that type |
+
+Validation rejects any other combination. In a profile, leave out `schema`, and
+leave out `name` too for a `schema` target: the schema comes from the binding.
+
 ## Function signatures
 
 Name individual functions and procedures by their input argument types:
@@ -185,10 +197,6 @@ and a profile cannot grant on them.
 privileges are different: PostgreSQL treats a foreign table as a table there, so
 `on_type: table` also applies to foreign tables created later.
 
-A rule that names one relation must give its real kind. `type: foreign_table` on
-an ordinary table, or `type: table` on a foreign table, stops `diff`, `apply`
-and the operator with an error.
-
 pgroles leaves privileges on foreign objects alone until the manifest names that
 kind in a rule for a role:
 
@@ -216,6 +224,17 @@ grants:
 ```
 
 Generates: `GRANT SELECT ON TABLE "public"."users" TO "analytics";`
+
+The object must exist, and `type` must match its kind: declare a view as `view`,
+a materialized view as `materialized_view` and a foreign table as
+`foreign_table`, even though PostgreSQL's own `GRANT ... ON TABLE` accepts them.
+Partitioned tables are `table`. Foreign servers and foreign-data wrappers must
+exist too. `diff` and `apply` stop before planning and list every target that is
+missing or is of another kind. An `ensure: absent` rule for an object that does not exist is
+already satisfied.
+
+The schema of every rule must exist too, unless the policy declares it under
+`schemas:`.
 
 ## Privilege merging
 

@@ -4,6 +4,7 @@
 //! representing the current state of roles, grants, default privileges, and
 //! memberships in a PostgreSQL database.
 
+mod access;
 pub mod access_map;
 pub mod auth;
 #[cfg(feature = "azure")]
@@ -18,12 +19,13 @@ mod memberships;
 mod preflight;
 mod privileges;
 mod public_grants;
-mod relation_kinds;
 mod revoke_checks;
 mod roles;
 mod routines;
 mod safety;
 mod snapshot;
+mod targets;
+mod undeclared;
 mod version;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +40,7 @@ use pgroles_core::model::RoleGraph;
 use pgroles_core::ownership::ManagedScope;
 
 // Re-export the sub-modules' public items for testing / advanced use.
+pub use access::{AccessError, AccessReader};
 pub use cloud::{CloudProvider, PrivilegeLevel, detect_privilege_level};
 pub use guards::{
     ExecutionBlocker, ExecutionGuard, ExecutionGuardFindings, ExecutionSettings,
@@ -58,6 +61,8 @@ pub use safety::{
     DropRoleSafetyAssessment, DropRoleSafetyIssue, DropRoleSafetyReport, inspect_drop_role_safety,
 };
 pub use snapshot::RawInspection;
+pub use targets::{UnresolvedTarget, UnresolvedTargetReason};
+pub use undeclared::{UndeclaredAccess, UndeclaredAccessKind, UndeclaredGrantee};
 pub use version::{PgVersion, detect_execution_role, detect_pg_version};
 
 // ---------------------------------------------------------------------------
@@ -95,25 +100,15 @@ pub enum InspectError {
         failure: RoutineResolutionFailure,
         candidates: Vec<String>,
     },
+    /// Every rule whose object or schema is missing, or is of another kind
+    /// than the rule declares.
+    #[error("{}", targets::describe_unresolved_targets(.0))]
+    UnresolvedTargets(Vec<UnresolvedTarget>),
     #[error(
         "database grant target {target:?} does not match connected database {connected:?}; \
          pgroles reconciles database ACLs only for the connected database"
     )]
     DatabaseTargetMismatch { target: String, connected: String },
-    #[error(
-        "{declared} rule for {schema:?}.{name:?}: {}",
-        if *.is_foreign {
-            "this relation is a foreign table; use `type: foreign_table`"
-        } else {
-            "this relation is not a foreign table; use its real type"
-        }
-    )]
-    ForeignTableMismatch {
-        schema: String,
-        name: String,
-        declared: pgroles_core::manifest::ObjectType,
-        is_foreign: bool,
-    },
     #[error(
         "a {object_type}{} is literally named \"*\", which a policy reads as every object of that \
          type; rename it, or revoke what managed roles hold on it",
@@ -175,6 +170,12 @@ pub struct InspectionDiagnostics {
     /// foreign-data wrappers that no rule brings under management. Advisory,
     /// like `column_level_grants`.
     pub unmanaged_foreign_grants: Vec<UnmanagedForeignGrant>,
+    /// Roles outside the policy that hold direct access in its schemas. Filled
+    /// only for a config built with
+    /// [`InspectConfig::reporting_undeclared_access`]. Advisory: a plan never
+    /// revokes these privileges, though it can remove such a role from a role
+    /// the policy manages.
+    pub undeclared_grantees: Vec<UndeclaredGrantee>,
 }
 
 impl InspectionDiagnostics {
@@ -182,9 +183,12 @@ impl InspectionDiagnostics {
         self.unsatisfiable_wildcard_grants.is_empty()
             && self.column_level_grants.is_empty()
             && self.unmanaged_foreign_grants.is_empty()
+            && self.undeclared_grantees.is_empty()
     }
 
-    /// Findings that never stop reconciliation, for callers to show as warnings.
+    /// Findings on managed roles that never stop reconciliation, for callers to
+    /// show as warnings. [`undeclared_grantees`](Self::undeclared_grantees)
+    /// needs an explanation of its own and is left out.
     pub fn advisories(&self) -> impl Iterator<Item = String> + '_ {
         self.column_level_grants
             .iter()
@@ -199,7 +203,8 @@ impl InspectionDiagnostics {
     /// Render the blocking diagnostics (unsatisfiable wildcard grants) as the
     /// error message `diff`/`apply` and the operator fail with, one per line.
     /// Returns `None` when nothing blocks reconciliation. Advisory
-    /// diagnostics ([`advisories`](Self::advisories)) are deliberately
+    /// diagnostics ([`advisories`](Self::advisories) and
+    /// [`undeclared_grantees`](Self::undeclared_grantees)) are deliberately
     /// excluded — callers surface those as warnings separately.
     pub fn blocking_message(&self) -> Option<String> {
         if self.unsatisfiable_wildcard_grants.is_empty() {
@@ -236,6 +241,13 @@ impl std::fmt::Display for InspectionDiagnostics {
                 writeln!(f)?;
             }
             write!(f, "{diagnostic}")?;
+            wrote_any = true;
+        }
+        for grantee in &self.undeclared_grantees {
+            if wrote_any {
+                writeln!(f)?;
+            }
+            write!(f, "undeclared role {grantee}")?;
             wrote_any = true;
         }
         Ok(())
@@ -491,8 +503,10 @@ pub(crate) struct DefaultPrivScopePattern {
 pub struct InspectConfig {
     /// Routine rules to resolve by catalog identity before planning.
     pub(crate) routine_grants: Vec<pgroles_core::manifest::Grant>,
-    /// Relations named by some rule, whose type must match the catalog.
-    pub(crate) relation_targets: BTreeSet<relation_kinds::RelationTarget>,
+
+    /// Objects and schemas that must resolve in the catalog before planning.
+    pub(crate) target_rules: Vec<targets::TargetRule>,
+
     /// The role names that the manifest manages (created by pgroles).
     /// Privileges and memberships are filtered to only include these roles.
     pub managed_roles: Vec<String>,
@@ -533,6 +547,9 @@ pub struct InspectConfig {
 
     /// Foreign objects some rule for a role names.
     pub(crate) foreign_scope: privileges::ForeignScope,
+    /// Roles accounted for when reporting access held by undeclared roles.
+    /// `None` skips that read.
+    pub(crate) accounted_roles: Option<BTreeSet<String>>,
 }
 
 impl InspectConfig {
@@ -664,11 +681,7 @@ impl InspectConfig {
                 .filter(|grant| grant.object.object_type == ObjectType::Function)
                 .cloned()
                 .collect(),
-            relation_targets: expanded
-                .grants
-                .iter()
-                .filter_map(relation_kinds::RelationTarget::from_grant)
-                .collect(),
+            target_rules: targets::rules_of(expanded),
             managed_roles: managed_roles.into_iter().collect(),
             membership_grantors: membership_grantors.into_iter().collect(),
             managed_schemas: managed_schemas.clone().into_iter().collect(),
@@ -697,6 +710,7 @@ impl InspectConfig {
                     },
                 )
                 .collect(),
+            accounted_roles: None,
             default_priv_scopes: default_scope_map
                 .into_iter()
                 .map(
@@ -735,11 +749,8 @@ impl InspectConfig {
                 .into_iter()
                 .filter(|grant| grant.object.schema.as_deref().is_some_and(has_bindings))
                 .collect(),
-            relation_targets: base
-                .relation_targets
-                .into_iter()
-                .filter(|target| has_bindings(&target.schema))
-                .collect(),
+            target_rules: base.target_rules,
+            accounted_roles: None,
             managed_roles: scope.roles.iter().cloned().collect(),
             membership_grantors: base.membership_grantors.clone(),
             managed_schemas: scope.schemas.keys().cloned().collect(),
@@ -814,7 +825,7 @@ impl InspectConfig {
         I: IntoIterator<Item = &'a InspectConfig>,
     {
         let mut routine_grants = Vec::new();
-        let mut relation_targets = BTreeSet::new();
+        let mut target_rules = Vec::new();
         let mut managed_roles: BTreeSet<String> = BTreeSet::new();
         let mut managed_schemas: BTreeSet<String> = BTreeSet::new();
         let mut privilege_schemas: BTreeSet<String> = BTreeSet::new();
@@ -836,10 +847,18 @@ impl InspectConfig {
         > = BTreeMap::new();
         let mut foreign_scope = privileges::ForeignScope::default();
 
+        // The read leaves out only roles every member accounts for.
+        let mut accounted_roles: Option<BTreeSet<String>> = None;
         for config in configs {
             foreign_scope.merge(&config.foreign_scope);
+            if let Some(accounted) = &config.accounted_roles {
+                accounted_roles = Some(match accounted_roles {
+                    Some(shared) => shared.intersection(accounted).cloned().collect(),
+                    None => accounted.clone(),
+                });
+            }
             routine_grants.extend(config.routine_grants.iter().cloned());
-            relation_targets.extend(config.relation_targets.iter().cloned());
+            target_rules.extend(config.target_rules.iter().cloned());
             managed_roles.extend(config.managed_roles.iter().cloned());
             membership_grantors.extend(config.membership_grantors.iter().cloned());
             managed_schemas.extend(config.managed_schemas.iter().cloned());
@@ -871,7 +890,8 @@ impl InspectConfig {
 
         Self {
             routine_grants,
-            relation_targets,
+            target_rules,
+            accounted_roles,
             managed_roles: managed_roles.into_iter().collect(),
             membership_grantors: membership_grantors.into_iter().collect(),
             managed_schemas: managed_schemas.into_iter().collect(),
@@ -914,6 +934,40 @@ impl InspectConfig {
         managed_roles.extend(roles);
         self.managed_roles = managed_roles.into_iter().collect();
         self
+    }
+
+    /// Also report direct access held in this scope by roles that are neither
+    /// managed here nor in `accounted`, as
+    /// [`InspectionDiagnostics::undeclared_grantees`]. Call it after
+    /// [`with_additional_roles`](Self::with_additional_roles).
+    pub fn reporting_undeclared_access<I>(mut self, accounted: I) -> Self
+    where
+        I: IntoIterator<Item = String>,
+    {
+        self.accounted_roles = Some(
+            self.managed_roles
+                .iter()
+                .cloned()
+                .chain(accounted)
+                .collect(),
+        );
+        self
+    }
+
+    /// Read the same scope without requiring the policy's objects and schemas
+    /// to resolve, for callers that report current state and plan nothing.
+    pub fn without_target_rules(mut self) -> Self {
+        self.target_rules.clear();
+        self
+    }
+
+    /// Read roles and memberships without requiring any object the policy
+    /// names to exist. Revoking temporary access must not wait on an unrelated
+    /// table or routine that has been dropped.
+    pub fn for_memberships(self) -> Self {
+        let mut config = self.without_target_rules();
+        config.routine_grants.clear();
+        config
     }
 }
 
@@ -1048,29 +1102,6 @@ pub async fn inspect_with_diagnostics(
 ) -> Result<InspectionResult, InspectError> {
     let raw = RawInspection::read(pool, config).await?;
     std::sync::Arc::new(raw).derive_bounded(pool, config).await
-}
-
-/// Fetch the names of all non-system schemas in the target database.
-///
-/// Used for pre-flight validation — the operator checks that every schema
-/// referenced by a policy exists before rendering GRANT statements that would
-/// otherwise fail mid-transaction with `schema "X" does not exist`.
-///
-/// Returns a [`BTreeSet`] for efficient membership lookup. Excludes
-/// `pg_catalog`, `pg_toast`, other `pg_*` schemas, and `information_schema`.
-pub async fn fetch_existing_schemas(
-    pool: &PgPool,
-) -> Result<std::collections::BTreeSet<String>, InspectError> {
-    let rows: Vec<(String,)> = sqlx::query_as(
-        r#"
-        SELECT nspname::text FROM pg_namespace
-        WHERE nspname NOT LIKE 'pg_%'
-          AND nspname <> 'information_schema'
-        "#,
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows.into_iter().map(|r| r.0).collect())
 }
 
 #[derive(Debug, sqlx::FromRow)]

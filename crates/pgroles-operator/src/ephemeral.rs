@@ -2477,7 +2477,8 @@ async fn apply_scoped_memberships_under_lock(
         .any(|grant| grant.object.object_type == pgroles_core::manifest::ObjectType::Database);
     let inspect_config =
         pgroles_inspect::InspectConfig::from_expanded(&expanded, has_database_grants)
-            .with_additional_roles(additional_roles);
+            .with_additional_roles(additional_roles)
+            .for_memberships();
     let inspection = pgroles_inspect::inspect_with_diagnostics(database.pool, &inspect_config)
         .await
         .map_err(ReconcileError::from)?;

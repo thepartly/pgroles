@@ -45,7 +45,6 @@ use crate::memberships::{MembershipRow, fetch_memberships};
 use crate::privileges::{
     self, RawGrantability, RawPrivilegeState, fetch_column_level_grants, fetch_database_privileges,
 };
-use crate::relation_kinds::RelationKinds;
 use crate::roles::{RoleRow, fetch_roles};
 use crate::{
     ColumnLevelGrantDiagnostic, DefaultPrivScopePattern, InspectConfig, InspectError,
@@ -81,7 +80,7 @@ async fn bounded_cpu<T: Send + 'static>(
 pub struct RawInspection {
     scope: InspectConfig,
     routines: crate::routines::RoutineCatalog,
-    relation_kinds: RelationKinds,
+    targets: crate::targets::TargetCatalog,
     roles: Vec<RoleRow>,
     memberships: Vec<MembershipRow>,
     schemas: Vec<SchemaRow>,
@@ -91,6 +90,7 @@ pub struct RawInspection {
     /// Owner-grantee keys among `database_grants` (see `AclRow::owner_name`).
     database_inherent_grants: BTreeSet<GrantKey>,
     default_privileges: BTreeMap<DefaultPrivKey, DefaultPrivState>,
+    undeclared: Vec<crate::undeclared::UndeclaredRow>,
     /// Durations of the shared read's phases, copied into every derived
     /// [`InspectionStats`]: they describe the one read all derivations share.
     phase_durations: BTreeMap<&'static str, Duration>,
@@ -129,10 +129,9 @@ impl RawInspection {
         let routines = crate::routines::RoutineCatalog::read(pool, scope).await?;
         record("routine_targets", started);
         let resolved_scope = routines.resolve_public_scopes(scope);
-
         let started = Instant::now();
-        let relation_kinds = RelationKinds::read(pool, &scope.relation_targets).await?;
-        record("relation_kinds", started);
+        let targets = crate::targets::TargetCatalog::read(pool, scope).await?;
+        record("object_targets", started);
 
         let role_refs: Vec<&str> = scope.managed_roles.iter().map(String::as_str).collect();
         let schema_refs: Vec<&str> = scope.managed_schemas.iter().map(String::as_str).collect();
@@ -241,10 +240,26 @@ impl RawInspection {
             (BTreeMap::new(), BTreeSet::new())
         };
 
+        let undeclared = if let Some(accounted) = &scope.accounted_roles {
+            let started = Instant::now();
+            let rows = crate::undeclared::read(
+                pool,
+                &scope.privilege_schemas,
+                scope.include_database_privileges,
+                &scope.default_priv_scopes,
+                accounted,
+            )
+            .await?;
+            record("undeclared_access", started);
+            rows
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             scope: scope.clone(),
             routines,
-            relation_kinds,
+            targets,
             roles,
             memberships,
             schemas,
@@ -253,6 +268,7 @@ impl RawInspection {
             database_grants,
             database_inherent_grants,
             default_privileges,
+            undeclared,
             phase_durations,
             grantability: Mutex::new(None),
         })
@@ -284,15 +300,8 @@ impl RawInspection {
         if let Some((schema, name)) = self.routines.missing_target(config) {
             return Some(format!("routine {schema}.{name} was not resolved"));
         }
-        if let Some(target) = config
-            .relation_targets
-            .difference(&self.scope.relation_targets)
-            .next()
-        {
-            return Some(format!(
-                "the kind of relation {}.{} was not read",
-                target.schema, target.name
-            ));
+        if let Some(axis) = self.targets.missing_target(config) {
+            return Some(axis);
         }
         let roles: BTreeSet<&str> = self
             .scope
@@ -331,6 +340,18 @@ impl RawInspection {
             })
             .collect();
 
+        if let Some(accounted) = &config.accounted_roles {
+            match &self.scope.accounted_roles {
+                None => return Some("access held by undeclared roles was not read".to_string()),
+                Some(left_out) => {
+                    if let Some(role) = left_out.difference(accounted).next() {
+                        return Some(format!(
+                            "access held by role {role:?} was left out of the read"
+                        ));
+                    }
+                }
+            }
+        }
         if config.include_database_privileges && !self.scope.include_database_privileges {
             return Some("database privileges were not read".to_string());
         }
@@ -451,8 +472,8 @@ impl RawInspection {
             return Err(InspectError::ScopeNotCovered(axis));
         }
 
+        self.targets.validate(config)?;
         self.routines.validate(config)?;
-        self.relation_kinds.validate(&config.relation_targets)?;
         let resolved_config = self.routines.resolve_public_scopes(config);
         let config = &resolved_config;
 
@@ -702,6 +723,17 @@ impl RawInspection {
         }
         stats.default_privileges = graph.default_privileges.len();
 
+        if let Some(accounted) = &config.accounted_roles {
+            diagnostics.undeclared_grantees = crate::undeclared::derive(
+                &self.undeclared,
+                &privilege_schemas,
+                config.include_database_privileges,
+                &config.foreign_scope,
+                &config.default_priv_scopes,
+                accounted,
+            );
+        }
+
         stats.phase_durations.insert("derive", started.elapsed());
 
         Ok(InspectionResult {
@@ -902,8 +934,9 @@ mod tests {
         wildcards: Vec<WildcardGrantPattern>,
     ) -> InspectConfig {
         InspectConfig {
+            target_rules: Vec::new(),
+            accounted_roles: None,
             routine_grants: Vec::new(),
-            relation_targets: BTreeSet::new(),
             managed_roles: roles.iter().map(|r| r.to_string()).collect(),
             membership_grantors: Vec::new(),
             managed_schemas: schemas.iter().map(|s| s.to_string()).collect(),
@@ -998,9 +1031,10 @@ mod tests {
         )];
 
         RawInspection {
+            targets: crate::targets::TargetCatalog::default(),
             routines: crate::routines::RoutineCatalog::default(),
-            relation_kinds: RelationKinds::default(),
             scope,
+            undeclared: Vec::new(),
             roles: vec![role_row("alice"), role_row("bob")],
             memberships: vec![
                 membership_row("alice", "bob"),
@@ -1408,8 +1442,8 @@ mod tests {
         // A snapshot is only ever as wide as the scope it was read over, so
         // proving the union config contains both members proves coverage.
         let snapshot = RawInspection {
+            targets: crate::targets::TargetCatalog::default(),
             routines: crate::routines::RoutineCatalog::default(),
-            relation_kinds: RelationKinds::default(),
             scope: union,
             roles: Vec::new(),
             memberships: Vec::new(),
@@ -1423,6 +1457,7 @@ mod tests {
             database_grants: BTreeMap::new(),
             database_inherent_grants: BTreeSet::new(),
             default_privileges: BTreeMap::new(),
+            undeclared: Vec::new(),
             phase_durations: BTreeMap::new(),
             grantability: Mutex::new(None),
         };

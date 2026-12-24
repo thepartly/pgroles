@@ -785,7 +785,8 @@ fn collapse_full_coverage_grants(grants: &mut Vec<Grant>, inventory: &Inventory)
     let mut buckets: BTreeMap<(String, ObjectType), Vec<usize>> = BTreeMap::new();
     let mut has_wildcard: BTreeSet<(String, ObjectType)> = BTreeSet::new();
     for (i, g) in grants.iter().enumerate() {
-        if !g.object.object_type.is_schema_object() {
+        // A type target takes no wildcard.
+        if !g.object.object_type.is_schema_object() || g.object.object_type == ObjectType::Type {
             continue;
         }
         let Some(schema) = g.object.schema.as_ref() else {
@@ -2823,6 +2824,39 @@ grants:
         assert_eq!(
             new_graph.roles["inventory-reader"].config["search_path"],
             "inventory"
+        );
+    }
+
+    #[test]
+    fn full_type_coverage_is_not_collapsed_into_a_wildcard() {
+        let named = |object_type, name: &str| Grant {
+            role: "reader".to_string(),
+            privileges: vec![Privilege::Usage],
+            object: ObjectTarget {
+                object_type,
+                schema: Some("app".to_string()),
+                name: Some(name.to_string()),
+            },
+            ensure: crate::manifest::Ensure::Present,
+        };
+        let inventory: Inventory = [ObjectType::Type, ObjectType::Sequence]
+            .map(|kind| (("app".to_string(), kind), BTreeSet::from(["x".to_string()])))
+            .into();
+        let mut grants = vec![
+            named(ObjectType::Type, "x"),
+            named(ObjectType::Sequence, "x"),
+        ];
+        collapse_full_coverage_grants(&mut grants, &inventory);
+        let names: Vec<_> = grants
+            .iter()
+            .map(|grant| (grant.object.object_type, grant.object.name.as_deref()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (ObjectType::Type, Some("x")),
+                (ObjectType::Sequence, Some("*"))
+            ]
         );
     }
 }

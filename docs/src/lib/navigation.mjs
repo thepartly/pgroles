@@ -92,6 +92,7 @@ const docsNavigation = [
       { title: 'CLI commands', href: '/docs/cli' },
       { title: 'Manifest fields', href: '/docs/manifest-reference' },
       { title: 'CRD API', href: '/docs/operator-api-reference' },
+      { title: 'Effective access checks', href: '/docs/effective-access' },
       { title: 'Limitations', href: '/docs/limitations' },
       { title: 'Architecture', href: '/docs/architecture' },
       { title: 'Related tools', href: '/docs/alternatives' },

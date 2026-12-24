@@ -56,7 +56,7 @@ Run `pgroles diff` locally to review changes before enabling apply:
 pgroles diff --database-url $DATABASE_URL -f pgroles.yaml --mode additive
 ```
 
-If the output is `-- No changes needed`, there are no pending changes within additive mode. Undeclared access and pre-existing attributes may still differ.
+If the output is `-- No changes needed`, there are no pending changes within additive mode. Excess grants on declared roles and pre-existing attributes may still differ.
 
 ### 4. Enable additive apply
 
@@ -78,6 +78,63 @@ For roles whose object grants are not yet fully declared, `preserve_undeclared_g
 ### 6. Authoritative control (optional)
 
 Use authoritative mode when your policy should also retire eligible roles in its managed scope. Preview `pgroles diff --mode authoritative -f pgroles.yaml`, review explicit retirements and their side effects, then change the operator mode. This does not give pgroles ownership of every role in the database.
+
+## Undeclared roles
+
+pgroles only changes roles the manifest declares. Cloud providers, other tools
+and other teams create roles too, so revoking everything unrecognised would
+break them. The cost is that a plan with no changes does not mean the manifest
+describes everyone with access: a role deleted from the manifest keeps its login
+and its grants, and so does a role someone created by hand.
+
+`diff` and `apply` therefore warn about roles the manifest does not declare that
+hold direct privileges in the schemas it manages:
+
+```text
+Warning: 2 role(s) the manifest does not declare hold direct access in the schemas it manages. The plan does not revoke it, but can remove such a role from a role the manifest declares:
+  - "alice" (can log in): USAGE on schema "app"; DELETE, SELECT on 12 tables in "app" such as invoices
+  - "etl_vendor" (can log in): SELECT on table "app".orders
+```
+
+The operator reports the same roles in the `UndeclaredAccess` condition, leaving
+out any that another policy on the same database names. `Ready` is not affected.
+
+The privileges in the report stay. Membership is different: if an undeclared
+role belongs to a role the manifest manages, `adopt` and `authoritative` remove
+it from that role, as they do any member the manifest does not list.
+
+Decide each role once. `external: true` alone only stops pgroles creating,
+altering or dropping the role. It also makes its access the manifest's business,
+so whatever you leave out can be revoked. Declare each part it should keep:
+
+| It holds | To keep it, declare |
+| --- | --- |
+| Privileges on schemas and objects | the grants under `grants`, or [preserve its undeclared grants](/docs/manifest-reference#preserving-undeclared-grants) |
+| Default privileges on future objects | the same rules under `default_privileges` |
+| Membership in a role the manifest manages | the role as a member under `memberships` |
+
+To take its access away but leave the role, declare it `external: true` with
+none of these. To remove the role, add it under
+[`retirements`](/docs/manifest-reference#retirements).
+
+Read the plan from `pgroles diff` before applying. In `adopt` and
+`authoritative` modes it shows every revoke and membership removal; `additive`
+makes none. Only `authoritative` drops a role.
+
+Once the list is empty, keep it empty in CI:
+
+```shell
+pgroles diff -f pgroles.yaml --database-url $DATABASE_URL --fail-on-undeclared
+```
+
+The report covers grants on schemas, relations, columns, functions and types,
+and default privileges. In a manifest that names no schema, it covers the global
+default privileges the manifest has rules for. It covers the database when the manifest has a database
+grant, and foreign servers or foreign-data wrappers when it
+[manages that kind](/docs/grants#foreign-tables-and-servers). It leaves out `PUBLIC`, an object's owner, superusers and the managed
+services' equivalents, `pg_*` roles, and the role pgroles connects as. Those can
+hold access too, as can members of a role that is reported or declared. To see
+everyone who can use an object, run [`pgroles access`](/docs/effective-access).
 
 ## Multi-team adoption with bundles
 
