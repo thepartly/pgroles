@@ -13,7 +13,7 @@ use kube::Client;
 use kube::client::Body;
 use serde_json::{Value, json};
 
-use super::sha256_hex;
+use crate::cluster::sha256_hex;
 
 /// Who the demo's visitor is.
 const VISITOR: &str = "ana@example.com";

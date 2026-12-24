@@ -9,10 +9,15 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
+default-run = "pgroles"
 
 [[bin]]
 name = "pgroles"
 path = "src/main.rs"
+
+[[bin]]
+name = "kubectl-pgroles"
+path = "src/bin/kubectl-pgroles.rs"
 
 [dependencies]
 pgroles-core = { workspace = true }
