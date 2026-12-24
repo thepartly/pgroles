@@ -6,7 +6,7 @@
 # ---------------------------------------------------------------------------
 # Stage 1: Shared build base
 # ---------------------------------------------------------------------------
-FROM rust:1.94-alpine@sha256:ef7b340d4201444fa2757dfddfd4c03be9d2bde468de7b7a68b0e9fabb794334 AS base
+FROM rust:1.100-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS base
 
 RUN apk add --no-cache musl-dev openssl-dev openssl-libs-static pkgconf
 
@@ -23,7 +23,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/build/target \
     cargo build --release --package pgroles-cli && \
-    install -Dm755 /build/target/release/pgroles /out/pgroles
+    install -Dm755 /build/target/release/pgroles /out/pgroles && \
+    install -Dm755 /build/target/release/kubectl-pgroles /out/kubectl-pgroles
 
 FROM base AS builder-operator
 ARG OPERATOR_FEATURES=""

@@ -40,9 +40,11 @@ impl Drop for Cleanup {
             if let Ok(pool) = PgPool::connect(&database_url()).await {
                 let _ = pool.execute("DROP TABLE IF EXISTS pdg_t").await;
                 for role in ROLES {
-                    let _ = pool.execute(format!("DROP OWNED BY {role}").as_str()).await;
                     let _ = pool
-                        .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                        .execute(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role}")))
+                        .await;
+                    let _ = pool
+                        .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                         .await;
                 }
             }
@@ -75,7 +77,7 @@ async fn apply(pool: &PgPool, changes: &[Change]) {
     let mut tx = conn.begin().await.expect("transaction should begin");
     for change in changes {
         for statement in render_statements(change).unwrap() {
-            tx.execute(statement.as_str())
+            tx.execute(sqlx::AssertSqlSafe(statement.clone()))
                 .await
                 .unwrap_or_else(|error| panic!("failed `{statement}`: {error}"));
         }
@@ -105,7 +107,7 @@ fn delegated_public_grant_converges_for_a_non_superuser_executor() {
         let _ = pool.execute("DROP TABLE IF EXISTS pdg_t").await;
         for role in ROLES {
             let _ = pool
-                .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                 .await;
         }
         // The reviewer's reproduction: the delegate grants SELECT to PUBLIC,
@@ -190,9 +192,11 @@ impl Drop for LpCleanup {
             if let Ok(pool) = PgPool::connect(&database_url()).await {
                 let _ = pool.execute("DROP TABLE IF EXISTS pdl_t").await;
                 for role in LP_ROLES {
-                    let _ = pool.execute(format!("DROP OWNED BY {role}").as_str()).await;
                     let _ = pool
-                        .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                        .execute(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role}")))
+                        .await;
+                    let _ = pool
+                        .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                         .await;
                 }
             }
@@ -234,7 +238,7 @@ fn delegated_public_grant_converges_without_owner_membership() {
         let _ = pool.execute("DROP TABLE IF EXISTS pdl_t").await;
         for role in LP_ROLES {
             let _ = pool
-                .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                 .await;
         }
         pool.execute(

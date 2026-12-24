@@ -104,9 +104,11 @@ spec:
 
 | Value | Behavior |
 | --- | --- |
-| `authoritative` (default) | Full convergence — anything not in the manifest is revoked or dropped |
-| `additive` | Preserve undeclared access and enforce explicit grant/default-privilege absences; leave pre-existing role attributes/comments unchanged |
-| `adopt` | Manage declared roles fully, but never drop undeclared roles |
+| `authoritative` (default) | Full convergence of declared roles — access beyond the policy is revoked, and `retirements` are dropped |
+| `additive` | Preserve undeclared access and enforce explicit grant and default-privilege absences; leave pre-existing role attributes/comments unchanged |
+| `adopt` | Manage declared roles fully, but drop no roles |
+
+No mode revokes privileges from a role the policy does not name, though `adopt` and `authoritative` remove it from roles the policy manages. The `UndeclaredAccess` condition lists those that [hold access in its schemas](/docs/adoption#undeclared-roles).
 
 This is the same behavior as the CLI `--mode` flag. See the [CLI reconciliation modes](/docs/cli#reconciliation-modes) section for detailed semantics.
 

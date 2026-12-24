@@ -489,14 +489,14 @@
                           "description": "Object kind and target to which the privileges apply.",
                           "properties": {
                             "name": {
-                              "description": "Object name, or \"*\" for all objects. Omit for schema-level grants;\nrequired for database grants, where it names the connected database.",
+                              "description": "Object name, or \"*\" for all objects of the type in the schema. A\n`schema` target puts the schema's name here, and a `database` target the\nconnected database's. `schema`, `database` and `type` targets take no\nwildcard.",
                               "maxLength": 256,
                               "minLength": 1,
                               "nullable": true,
                               "type": "string"
                             },
                             "schema": {
-                              "description": "Schema name. Required for most object types except database.",
+                              "description": "Schema that contains the object. Required except for `schema` and\n`database` targets, which must omit it.",
                               "maxLength": 63,
                               "minLength": 1,
                               "nullable": true,
@@ -950,6 +950,11 @@
                               "description": "Generate a random password and store it in a new Kubernetes Secret.\nMutually exclusive with `secretRef`.",
                               "nullable": true,
                               "properties": {
+                                "adoptExistingSecret": {
+                                  "description": "Use the password in a Secret this policy did not create, such as one\nrestored from a backup or created ahead of time to keep an existing\npassword. Without it, a pre-existing Secret at the generated name is\nrefused, because anyone able to create Secrets in the namespace could\notherwise choose the role's password. Once the operator applies the\npassword it records the Secret's UID, and the flag can be removed.",
+                                  "nullable": true,
+                                  "type": "boolean"
+                                },
                                 "length": {
                                   "description": "Password length. Defaults to 32. Minimum 16, maximum 128.",
                                   "format": "uint32",
@@ -1261,6 +1266,20 @@
                     ],
                     "type": "object"
                   },
+                  "generated_secret_pending": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "Per role, a commitment to the password of a generated Secret the\noperator is creating, kept until the Secret's UID is recorded in\n`generated_secret_uids`. Mirrored in the\n`pgroles.io/generated-secret-pending` annotation.",
+                    "type": "object"
+                  },
+                  "generated_secret_uids": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "UID of the generated password Secret this policy trusts, per role.\nMirrored in the `pgroles.io/generated-secret-uids` annotation.",
+                    "type": "object"
+                  },
                   "lastAttemptedReconcileAt": {
                     "description": "Last force-reconcile annotation value whose reconcile ran, whatever its\noutcome — including a refusal or failure. Lock contention does not\ncount: that reconcile has not evaluated the policy yet.",
                     "nullable": true,
@@ -1331,6 +1350,30 @@
                       "type": "string"
                     },
                     "type": "array"
+                  },
+                  "resolved_database_target": {
+                    "description": "The database this policy's connection reached, as the server reports\nit. Other policies compare against this to detect ownership conflicts\non one database, or on one server, reached through different Secrets\nor namespaces.",
+                    "nullable": true,
+                    "properties": {
+                      "connection_identity": {
+                        "description": "The [`DatabaseIdentity`] the key was resolved through. A peer's key is\ntrusted only while this still matches the peer's spec, so a key left\nover from before a connection change cannot match.",
+                        "type": "string"
+                      },
+                      "key": {
+                        "description": "Opaque digest of the server-reported identity: `system_identifier`,\n`inet_server_addr()`, `inet_server_port()` and `current_database()`.",
+                        "type": "string"
+                      },
+                      "server_key": {
+                        "description": "Opaque digest of the server alone: the same identity without\n`current_database()`. Roles and memberships live in catalogs that every\ndatabase of a server shares, so policies on different databases of one\nserver are compared on those. A target without one is compared per\ndatabase only.",
+                        "nullable": true,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "connection_identity",
+                      "key"
+                    ],
+                    "type": "object"
                   },
                   "transient_failure_count": {
                     "default": 0,

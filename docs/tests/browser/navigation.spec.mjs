@@ -23,7 +23,7 @@ test('the explorer tool is full width and its snapshot format page keeps Explore
   await page.goto('docs/explorer/')
   await expect(page.getByRole('navigation', { name: 'Explorer navigation', exact: true })).toHaveCount(0)
   await expect(page.getByRole('navigation', { name: 'Breadcrumb' })).toHaveCount(0)
-  await page.getByRole('main').getByRole('link', { name: 'snapshot format', exact: true }).click()
+  await page.getByRole('main').getByRole('link', { name: 'snapshot', exact: true }).click()
   await expect(page).toHaveURL(/\/docs\/explorer-snapshots\/$/)
   const breadcrumb = page.getByRole('navigation', { name: 'Breadcrumb' })
   await expect(breadcrumb).toHaveText('Explorer / Snapshot format')
@@ -75,7 +75,7 @@ test('recorded review guide leads to the separate Explorer destination', async (
   await expect(navigation).toHaveCount(0)
   await expect(page.getByRole('navigation', { name: 'Breadcrumb' })).toHaveCount(0)
   await expect(page.getByRole('heading', { name: 'Plan explorer', exact: true })).toHaveCount(1)
-  await expect(page.getByText('Author a policy', { exact: false })).toContainText('Compare a snapshot')
+  await expect(page.getByRole('main').getByRole('link', { name: 'recorded CLI review', exact: true })).toBeVisible()
   await page.getByLabel('Recorded review file').setInputFiles(reviewFixture)
   await expect(page.getByRole('region', { name: 'Recorded plan review' })).toBeVisible()
 })
@@ -266,4 +266,31 @@ test('documentation identifies its source build and minimum review export versio
   await expect(page.getByLabel('Documentation build')).toContainText(/(?:Development|Release) docs/)
   await expect(page.getByLabel('Documentation build').getByRole('link')).toHaveAttribute('href', /\/commit\/[0-9a-f]{40}$/)
   await expect(page.locator('article')).toContainText('Requires pgroles v0.13.0 or later')
+})
+
+test('a chosen theme survives reload and follows into other open tabs', async ({ page, context }) => {
+  await page.goto('docs/quick-start/')
+  const other = await context.newPage()
+  await other.goto('docs/quick-start/')
+  const chooseTheme = async (tab, name) => {
+    await tab.getByRole('button', { name: 'Theme', exact: true }).click()
+    await tab.getByRole('menuitemradio', { name, exact: true }).click()
+    // The next click would otherwise land while this menu is still closing.
+    await expect(tab.getByRole('menu')).toBeHidden()
+  }
+  const expectTheme = async (tab, name) => {
+    await expect(tab.locator('html')).toHaveAttribute('data-theme', name.toLowerCase())
+    await tab.getByRole('button', { name: 'Theme', exact: true }).click()
+    await expect(tab.getByRole('menuitemradio', { name, exact: true })).toHaveAttribute('aria-checked', 'true')
+    // Escape goes to whatever has focus, so the menu must have taken it.
+    await expect(tab.locator('[role=menu]:focus-within')).toBeVisible()
+    await tab.keyboard.press('Escape')
+    await expect(tab.getByRole('menu')).toBeHidden()
+  }
+
+  await chooseTheme(page, 'Dark')
+  await expectTheme(page, 'Dark')
+  await expectTheme(other, 'Dark')
+  await page.reload()
+  await expectTheme(page, 'Dark')
 })

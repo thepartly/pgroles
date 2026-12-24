@@ -338,14 +338,18 @@ that could be misread: a policy that does not exist is distinguished from a
 policy with no candidates, a candidate with no plan from a plan with no SQL,
 and `--replaces` naming a candidate of a different policy is refused.
 
-### Deciding stays `kubectl`-shaped
+### Deciding a candidate's plan
 
-There is deliberately no `pgroles candidate approve` or `reject`. A decision is
-a write to the plan's status subresource, gated by admission so that `decidedBy`
-records an authenticated identity rather than an assertion by whoever wrote the
-status. A CLI verb in front of that write would obscure which identity
-authenticated the decision, and recording that identity unambiguously is the
-point of the approval mechanism. See [Deciding a
+Decide the candidate's plan, not the candidate. [`kubectl
+pgroles`](/docs/kubectl-plugin) and [`pgroles ui`](/docs/ui) show the SQL and the
+identity they act as before you confirm:
+
+```bash
+kubectl pgroles approve orders-change-x7k2p-plan-9f21c4
+```
+
+The decision is a write to the plan's status subresource, gated by admission so
+that `decidedBy` records an authenticated identity. See [Deciding a
 plan](/docs/operator-plan-approval#deciding-a-plan) for the exact patch, which
 is identical for a candidate's plan and a policy's.
 

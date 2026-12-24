@@ -60,20 +60,28 @@ before enabling execution.
 
 ## Policy Scope And Conflicts
 
-Prefer one policy per database. Multiple policies may share a database only when
-their ownership claims are disjoint.
+Prefer one policy per database. Multiple policies may share a database, or the
+databases of one server, only when neither can undo the other's work.
 
-Claims conservatively include declared and profile-expanded roles, grant and
-default-privilege grantees, both sides of memberships, and declared or referenced
-schemas. Sharing a referenced schema conflicts even if policies intend to manage
-different objects inside it.
+A policy claims the roles it creates, the schemas it declares and each grant it
+asserts; a role it only grants to is a reference. `adopt` and `authoritative`
+revoke undeclared privileges of declared roles (external included) in the
+schemas the policy names, on the database if it declares a database grant, and
+in global default privileges of owners it names, and remove undeclared members
+of roles it creates or lists `exclusive`. `additive` revokes only what it names.
+Read the `ConflictingPolicy` message: it names the peer and each rule. The
+full rule list is in the operator troubleshooting guide.
 
-Conflict detection compares policies with the same operator database identity.
-That identity comes from namespace-qualified connection references or structured
-connection inputs, not from resolving every connection to a PostgreSQL endpoint.
-Use the same canonical connection reference for policies intended to share a
-database. Different Secrets can point to the same database without being
-recognized as the same identity.
+For a shared role, create it in one policy and declare it `external: true` in
+the others. That is safe in any mode while no two policies name the same
+schema; otherwise run the non-creating policies `additive`.
+
+Peers are matched by the server's own report (`status.resolved_database_target`),
+not by Secret, across every namespace the operator watches. Policies on other
+databases of the same server are compared on role, membership and retirement
+rules only. A peer is compared only after it has connected once, so two new
+policies can each apply once before both report the conflict. Separate
+namespace-scoped operator installs do not see each other.
 
 For Azure Database for PostgreSQL Flexible Server on AKS, use structured
 `connection.params` with `auth.type: azure_workload_identity`. Set the operator
@@ -90,13 +98,19 @@ identity settings or `AZURE_AUTHORITY_HOST`. The assertion file is re-read on
 every exchange.
 
 Azure may attribute creator ADMIN memberships to `azuresu`; inspect and
-preserve their actual options. If CREATE ROLE followed by a self-ADMIN grant
-fails, separate role bootstrap from membership adoption and object-grant
-reconciliation. Token authentication success alone does not certify this SQL
-lifecycle. See the Azure connection guide for the observed constraint.
+preserve their actual options. When a plan creates a role and declares the
+executor as its member with `admin: true`, pgroles grants that membership
+without ADMIN, because `CREATE ROLE` already gave it. pgroles verifies that
+edge with a rolled-back probe first. On AlloyDB an executor holding
+`alloydbsuperuser` gets no creator edge and its grants are recorded as the
+bootstrap superuser's, so ADMIN stays in the grant and those memberships are
+changed or revoked without `GRANTED BY`. Token authentication success alone
+does not certify the SQL lifecycle; see the Azure connection guide.
 
-Observe-only policies retain claims. A suspended policy returns before checking
-peers, but an active peer can still detect overlap with its claims.
+Observe-only and suspended policies do not block peers, since they cannot
+execute. An observe policy still reports its own conflict, and either kind runs
+the check again before it next applies. A policy that can no longer connect
+keeps its last target and can keep blocking a peer; suspend or delete it.
 
 ## Rollout Workflow
 
@@ -176,6 +190,17 @@ Approve or reject the current plan explicitly:
 A decision is a write to the plan's status subresource: one terminal `Approved`
 or `Denied` condition plus the deciding identity, in the same write. There are
 no approval annotations — setting `pgroles.io/approved` does nothing.
+
+Prefer the `kubectl pgroles` plugin. It refuses if the plan is no longer the one
+that was reviewed. Decide only when a person asked for that decision on that
+plan, and pass the digest they reviewed:
+
+```bash
+kubectl pgroles show <plan-name> -n <namespace>
+kubectl pgroles approve <plan-name> -n <namespace> --digest <reviewed-digest>
+```
+
+A person can also decide in a browser with `pgroles ui`. Without either:
 
 ```bash
 kubectl -n <namespace> patch pgplan <plan-name> \
@@ -305,7 +330,9 @@ Interpretation:
 
 Use `EphemeralAccessPolicy` for a GitOps-managed, bounded bundle of concrete
 memberships and `EphemeralAccessRequest` for one runtime lease. Do not patch
-`PostgresPolicy` memberships for just-in-time access.
+`PostgresPolicy` memberships for just-in-time access. When a provider provisions logins
+independently, `subjectMode: ExistingLogin` allows them without declaring them
+in the target policy. Enforce requester-to-login mapping before enabling it.
 
 For `approval.mode: Required`, first choose an admission-enforced or trusted
 broker model. Kubernetes RBAC cannot isolate approval writes on a CRD's
@@ -313,9 +340,9 @@ broker model. Kubernetes RBAC cannot isolate approval writes on a CRD's
 `k8s/security/` are the CI-tested reference implementation, not an operator
 runtime dependency. Any alternative must authenticate requester and decision
 identities, define who may select each PostgreSQL subject, authorize the logical
-`use`, `approve`, and `manage` actions, bind the exact resolved bundle hash and
-duration, restrict cross-request deletion, reject client-owned finalizers, and
-protect controller-owned lifecycle state. The reference `use` check delegates
+`use`, `approve`, `approve-unentitled`, and `manage` actions, bind the exact
+resolved bundle hash and duration, restrict cross-request deletion, reject
+client-owned finalizers, and protect controller-owned lifecycle state. The reference `use` check delegates
 selection of any concrete subject; add an identity mapping where that is too
 broad. Verify `status.observedGeneration`, request phase, expiry, request-owned
 scoped plan, and database membership rather than treating creation or approval
@@ -325,6 +352,19 @@ Every request supplies `spec.requestedBy`. The supplied Kyverno reference policy
 replaces it from authenticated admission `userInfo` and records the identity
 which approves or denies in write-once `status.decidedBy`. Without that
 admission boundary both fields are broker assertions, not independent proof.
+A requester without `use` still gets a request object: admission records
+`spec.entitlement: Unentitled` and the controller decides. Under the default
+`approval.unentitledRequesters: Reject` the request ends in phase `Denied` with
+reason `RequesterNotEntitled` and no resolved bundle; that is the expected
+answer, not a fault. With `RequireApproval` it waits in `PendingApproval` with
+`status.approvalRequirement: Escalated`, and only a holder of
+`approve-unentitled` other than the requester can approve it, with
+`approvalRequirement: Escalated` on the `Approved` condition. Never set
+`spec.entitlement` by hand, and do not grant `use` merely to make a denial go
+away. The controller keeps the newest entitlement denials only
+(`EPHEMERAL_REQUEST_RETENTION_UNENTITLED`, default 5 per requester); label a
+request `pgroles.io/keep=true` to retain it.
+
 Apply a namespace `ResourceQuota` for
 `count/ephemeralaccessrequests.pgroles.io` and
 `count/ephemeralaccesspolicies.pgroles.io`; the repository ships

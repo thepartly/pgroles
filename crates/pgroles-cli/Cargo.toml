@@ -6,28 +6,39 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
+default-run = "pgroles"
 
 [[bin]]
 name = "pgroles"
 path = "src/main.rs"
 
+[[bin]]
+name = "kubectl-pgroles"
+path = "src/bin/kubectl-pgroles.rs"
+
 [dependencies]
 pgroles-core = { workspace = true }
 pgroles-inspect = { workspace = true, features = ["azure"] }
 anyhow = { workspace = true }
+axum = { workspace = true }
 clap = { workspace = true }
-flate2 = "1.1.5"
+flate2 = "1.1.11"
+futures = { workspace = true }
 k8s-openapi = { workspace = true }
 kube = { workspace = true }
 jiff = "0.2.23"
+rand = "0.10.4"
+rustls = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
+sha2 = "0.11"
 sqlx = { workspace = true }
 tokio = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 

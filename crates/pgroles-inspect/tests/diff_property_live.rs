@@ -122,7 +122,7 @@ fn with_runtime<T>(future: impl std::future::Future<Output = T>) -> T {
 }
 
 async fn execute_sql(pool: &PgPool, statement: &str, seed: u64, phase: &str) {
-    pool.execute(statement)
+    pool.execute(sqlx::AssertSqlSafe(statement.to_owned()))
         .await
         .unwrap_or_else(|error| panic!("seed {seed} [{phase}]: failed `{statement}`: {error}"));
 }
@@ -162,7 +162,7 @@ async fn execute_changes(pool: &PgPool, changes: &[Change], seed: u64, phase: &s
         .unwrap_or_else(|error| panic!("seed {seed} [{phase}]: failed to acquire: {error}"));
     for change in &changes {
         for statement in render_statements(change).unwrap() {
-            conn.execute(statement.as_str())
+            conn.execute(sqlx::AssertSqlSafe(statement.clone()))
                 .await
                 .unwrap_or_else(|error| {
                     panic!("seed {seed} [{phase}]: failed `{statement}`: {error}")
@@ -183,7 +183,10 @@ impl SeedCleanup {
     async fn run(pool: &PgPool, roles: &[String], schemas: &[String]) {
         for schema in schemas {
             let _ = pool
-                .execute(format!("DROP SCHEMA IF EXISTS {} CASCADE;", quote_ident(schema)).as_str())
+                .execute(sqlx::AssertSqlSafe(format!(
+                    "DROP SCHEMA IF EXISTS {} CASCADE;",
+                    quote_ident(schema)
+                )))
                 .await;
         }
         for role in roles {
@@ -191,10 +194,16 @@ impl SeedCleanup {
             // would otherwise block DROP ROLE. It fails when the role does
             // not exist — ignored like everything else here.
             let _ = pool
-                .execute(format!("DROP OWNED BY {};", quote_ident(role)).as_str())
+                .execute(sqlx::AssertSqlSafe(format!(
+                    "DROP OWNED BY {};",
+                    quote_ident(role)
+                )))
                 .await;
             let _ = pool
-                .execute(format!("DROP ROLE IF EXISTS {};", quote_ident(role)).as_str())
+                .execute(sqlx::AssertSqlSafe(format!(
+                    "DROP ROLE IF EXISTS {};",
+                    quote_ident(role)
+                )))
                 .await;
         }
     }

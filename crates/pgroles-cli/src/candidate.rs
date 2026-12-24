@@ -5,10 +5,8 @@
 //! `docs/src/pages/docs/operator-candidates.md`: propose content, see what the
 //! operator planned for it, and read the SQL a reviewer would be approving.
 //!
-//! **Deciding a plan is deliberately not here.** A decision is a write to the
-//! plan's status subresource, gated by admission so that `decidedBy` records an
-//! authenticated identity. Wrapping that in a CLI verb would blur who
-//! authenticated it, so approval and rejection stay `kubectl`-shaped — see
+//! Deciding a plan is not here. `kubectl pgroles` and `pgroles ui` do that,
+//! after showing the reviewer the SQL and the identity they act as. See
 //! [Deciding a plan](/docs/operator-plan-approval#deciding-a-plan).
 //!
 //! The Kubernetes objects are read as [`DynamicObject`] rather than through the
@@ -27,6 +25,7 @@ use kube::core::GroupVersionKind;
 use kube::{Api, Client, ResourceExt};
 use serde_json::{Map, Value, json};
 
+use crate::cluster::client_in;
 use crate::{read_manifest_file, validate_manifest};
 
 // ---------------------------------------------------------------------------
@@ -696,7 +695,7 @@ pub async fn cmd_create(
     policy: &str,
     file: &Path,
     replaces: Option<&str>,
-    namespace: &str,
+    namespace: Option<&str>,
 ) -> Result<()> {
     let yaml = read_manifest_file(file)?;
     let content = extract_candidate_content(&yaml)?;
@@ -709,9 +708,8 @@ pub async fn cmd_create(
     let validated = validate_manifest(&content_yaml)
         .with_context(|| format!("policy content in {} is not valid", file.display()))?;
 
-    let client = Client::try_default()
-        .await
-        .context("failed to create Kubernetes client")?;
+    let (client, namespace) = client_in(namespace).await?;
+    let namespace = namespace.as_str();
     let candidates = candidate_api(client.clone(), namespace);
 
     // A typo in --policy would otherwise produce a candidate that sits Pending
@@ -770,10 +768,9 @@ pub async fn cmd_create(
 }
 
 /// `pgroles candidate list` — candidates filed against one policy.
-pub async fn cmd_list(policy: &str, namespace: &str) -> Result<()> {
-    let client = Client::try_default()
-        .await
-        .context("failed to create Kubernetes client")?;
+pub async fn cmd_list(policy: &str, namespace: Option<&str>) -> Result<()> {
+    let (client, namespace) = client_in(namespace).await?;
+    let namespace = namespace.as_str();
 
     // Distinguishing "no such policy" from "no candidates" is the whole point
     // of looking the policy up before listing.
@@ -809,10 +806,9 @@ pub async fn cmd_list(policy: &str, namespace: &str) -> Result<()> {
 }
 
 /// `pgroles candidate status` — one candidate and its plan in detail.
-pub async fn cmd_status(name: &str, namespace: &str) -> Result<()> {
-    let client = Client::try_default()
-        .await
-        .context("failed to create Kubernetes client")?;
+pub async fn cmd_status(name: &str, namespace: Option<&str>) -> Result<()> {
+    let (client, namespace) = client_in(namespace).await?;
+    let namespace = namespace.as_str();
     let candidate = candidate_api(client.clone(), namespace)
         .get(name)
         .await
@@ -841,10 +837,9 @@ pub async fn cmd_status(name: &str, namespace: &str) -> Result<()> {
 }
 
 /// `pgroles candidate diff` — the SQL approving this candidate's plan would run.
-pub async fn cmd_diff(name: &str, namespace: &str) -> Result<()> {
-    let client = Client::try_default()
-        .await
-        .context("failed to create Kubernetes client")?;
+pub async fn cmd_diff(name: &str, namespace: Option<&str>) -> Result<()> {
+    let (client, namespace) = client_in(namespace).await?;
+    let namespace = namespace.as_str();
     let candidate = candidate_api(client.clone(), namespace)
         .get(name)
         .await

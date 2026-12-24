@@ -1725,17 +1725,26 @@ pub(crate) async fn execute_changes_in_transaction(
     sql_context: &pgroles_core::sql::SqlContext,
 ) -> Result<usize, ReconcileError> {
     let mut transaction = pool.begin().await?;
+    let count = execute_statements(&mut transaction, changes, sql_context).await?;
+    transaction.commit().await?;
+    Ok(count)
+}
+
+pub(crate) async fn execute_statements(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    changes: &[pgroles_core::diff::Change],
+    sql_context: &pgroles_core::sql::SqlContext,
+) -> Result<usize, ReconcileError> {
     let mut statements_executed = 0usize;
 
     for statement in pgroles_core::sql::render_batch_with_context(changes, sql_context)? {
         tracing::debug!(sql = %statement.redacted_sql, "executing");
-        sqlx::query(&statement.sql)
+        sqlx::query(sqlx::AssertSqlSafe(statement.sql.clone()))
             .execute(transaction.as_mut())
             .await?;
         statements_executed += 1;
     }
 
-    transaction.commit().await?;
     Ok(statements_executed)
 }
 
@@ -4690,9 +4699,8 @@ mod tests {
         let reader = format!("batch_reader_{suffix}");
         let schema = format!("batch_{suffix}");
         admin
-            .execute(
-                format!(
-                    r#"
+            .execute(sqlx::AssertSqlSafe(format!(
+                r#"
             CREATE ROLE "{login}" LOGIN NOINHERIT PASSWORD 'batch_password';
             CREATE ROLE "{executor}" NOINHERIT;
             CREATE ROLE "{owner}";
@@ -4707,9 +4715,7 @@ mod tests {
             GRANT SELECT ON "{schema}".a, "{schema}".b TO "{reader}";
             RESET ROLE;
         "#
-                )
-                .as_str(),
-            )
+            )))
             .await
             .unwrap();
         let hook_role = executor.clone();
@@ -4718,7 +4724,7 @@ mod tests {
             .after_connect(move |conn, _| {
                 let stmt = format!("SET ROLE {};", pgroles_core::sql::quote_ident(&hook_role));
                 Box::pin(async move {
-                    conn.execute(stmt.as_str()).await?;
+                    conn.execute(sqlx::AssertSqlSafe(stmt)).await?;
                     Ok(())
                 })
             })
@@ -4754,7 +4760,7 @@ mod tests {
             reader, schema
         );
         assert!(
-            sqlx::query_scalar::<_, bool>(&check)
+            sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(check))
                 .fetch_one(&admin)
                 .await
                 .unwrap()
@@ -4777,14 +4783,19 @@ mod tests {
                 reader, schema, table
             );
             assert!(
-                !sqlx::query_scalar::<_, bool>(&check)
+                !sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(check))
                     .fetch_one(&admin)
                     .await
                     .unwrap()
             );
         }
         pool.close().await;
-        admin.execute(format!(r#"DROP SCHEMA "{schema}" CASCADE; DROP ROLE "{login}", "{executor}", "{owner}", "{reader}";"#).as_str()).await.unwrap();
+        admin
+            .execute(sqlx::AssertSqlSafe(format!(
+                r#"DROP SCHEMA "{schema}" CASCADE; DROP ROLE "{login}", "{executor}", "{owner}", "{reader}";"#
+            )))
+            .await
+            .unwrap();
         admin.close().await;
     }
 

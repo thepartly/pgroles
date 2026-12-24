@@ -30,6 +30,8 @@ default_privileges:
         on_type: sequence
 ```
 
+As with [grants](/docs/grants), each grantee must be `PUBLIC` or declared under `roles:` (with `external: true` if another system manages it); the examples here leave those entries out. The owner does not need to be declared.
+
 This generates:
 
 ```sql

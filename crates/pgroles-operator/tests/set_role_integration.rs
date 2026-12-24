@@ -80,7 +80,7 @@ async fn set_role_grants_create_role_privilege_to_low_priv_user() {
         "#
     );
     admin
-        .execute(setup_sql.as_str())
+        .execute(sqlx::AssertSqlSafe(setup_sql))
         .await
         .expect("failed to set up test roles");
 
@@ -93,7 +93,9 @@ async fn set_role_grants_create_role_privilege_to_low_priv_user() {
         .expect("low-priv pool without SET ROLE should still be able to connect");
 
     let create_without_set_role = plain_pool
-        .execute(format!(r#"CREATE ROLE "{target_role}""#).as_str())
+        .execute(sqlx::AssertSqlSafe(format!(
+            r#"CREATE ROLE "{target_role}""#
+        )))
         .await;
     assert!(
         create_without_set_role.is_err(),
@@ -119,7 +121,7 @@ async fn set_role_grants_create_role_privilege_to_low_priv_user() {
         .after_connect(move |conn, _meta| {
             let stmt = build_set_role_stmt(&high_role_for_hook);
             Box::pin(async move {
-                sqlx::Executor::execute(&mut *conn, stmt.as_str()).await?;
+                sqlx::Executor::execute(&mut *conn, sqlx::AssertSqlSafe(stmt)).await?;
                 Ok(())
             })
         })
@@ -139,7 +141,9 @@ async fn set_role_grants_create_role_privilege_to_low_priv_user() {
     );
 
     set_role_pool
-        .execute(format!(r#"CREATE ROLE "{target_role}""#).as_str())
+        .execute(sqlx::AssertSqlSafe(format!(
+            r#"CREATE ROLE "{target_role}""#
+        )))
         .await
         .expect("CREATE ROLE must succeed once SET ROLE is applied");
 
@@ -163,7 +167,7 @@ async fn set_role_grants_create_role_privilege_to_low_priv_user() {
         "#
     );
     admin
-        .execute(cleanup_sql.as_str())
+        .execute(sqlx::AssertSqlSafe(cleanup_sql))
         .await
         .expect("failed to clean up test roles");
 }

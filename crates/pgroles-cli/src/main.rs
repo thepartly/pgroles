@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -10,15 +9,16 @@ use clap::{Parser, Subcommand};
 use kube::api::{ApiResource, DynamicObject, Patch, PatchParams};
 use kube::core::GroupVersionKind;
 use kube::{Api, Client};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
 use tracing::{info, warn};
 
+use pgroles_cli::cluster::client_in;
+use pgroles_cli::database::{self, DatabaseAuth};
 use pgroles_cli::{
     PlanSummary, candidate, format_bundle_plan_json, format_bundle_validation_result,
     format_managed_scope_summary, format_plan_json, format_plan_sql_with_context,
     format_rendered_bundle, format_role_graph_summary, format_validation_result,
-    inject_password_changes, read_manifest_file, resolve_passwords, validate_bundle_file,
+    inject_password_changes, read_manifest_file, resolve_passwords, ui, validate_bundle_file,
     validate_manifest,
 };
 use pgroles_core::diff::{ReconciliationMode, additive_ignores_absence_assertions, plan_changes};
@@ -61,11 +61,6 @@ struct DatabaseArgs {
     auth: Option<DatabaseAuth>,
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum DatabaseAuth {
-    AzureWorkloadIdentity,
-}
-
 #[derive(Subcommand)]
 enum Commands {
     /// Validate a manifest or bundle file. No database connection required.
@@ -100,9 +95,11 @@ enum Commands {
 
         /// Reconciliation mode: how aggressively to converge the database.
         ///
-        /// - authoritative: full convergence — anything not in the manifest is revoked/dropped (default).
+        /// - authoritative: converge declared roles fully, revoking access the manifest does not grant them and dropping roles listed under `retirements` (default).
         /// - additive: preserve undeclared access and enforce explicit privilege absences.
-        /// - adopt: manage declared roles fully, but never drop undeclared roles.
+        /// - adopt: converge declared roles fully, but drop no roles.
+        ///
+        /// No mode changes a role the manifest does not name.
         #[arg(long, default_value = "authoritative")]
         mode: CliReconciliationMode,
 
@@ -113,6 +110,12 @@ enum Commands {
         /// Disable non-zero exit when drift is detected.
         #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "exit_code")]
         no_exit_code: bool,
+
+        /// Also exit with code 2 when a role the manifest does not declare
+        /// holds direct access in the schemas it manages. Such roles are always
+        /// reported as a warning; pgroles never changes their access.
+        #[arg(long, conflicts_with = "no_exit_code")]
+        fail_on_undeclared: bool,
 
         /// Evaluate the plan as `apply --allow-schema-owner-transfers` would.
         /// Without it, an adopt-mode schema ownership transfer is reported as
@@ -156,9 +159,11 @@ enum Commands {
 
         /// Reconciliation mode: how aggressively to converge the database.
         ///
-        /// - authoritative: full convergence — anything not in the manifest is revoked/dropped (default).
+        /// - authoritative: converge declared roles fully, revoking access the manifest does not grant them and dropping roles listed under `retirements` (default).
         /// - additive: preserve undeclared access and enforce explicit privilege absences.
-        /// - adopt: manage declared roles fully, but never drop undeclared roles.
+        /// - adopt: converge declared roles fully, but drop no roles.
+        ///
+        /// No mode changes a role the manifest does not name.
         #[arg(long, default_value = "authoritative")]
         mode: CliReconciliationMode,
 
@@ -183,6 +188,43 @@ enum Commands {
         /// the composed bundle ownership boundaries.
         #[arg(long, conflicts_with = "file")]
         bundle: Option<PathBuf>,
+
+        #[command(flatten)]
+        database: DatabaseArgs,
+    },
+
+    /// Show or check which logins can use an object, by any route.
+    ///
+    /// PostgreSQL answers, so memberships, SET ROLE, ownership, PUBLIC,
+    /// predefined roles, superusers and column grants all count, whether or not
+    /// a manifest declares them. Name one object with --type, --schema and
+    /// --name, or pass a file of assertions with --check.
+    Access {
+        /// Path to an access checks YAML file. Exits with code 2 when a check
+        /// fails.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["object_type", "schema", "name", "privileges"])]
+        check: Option<PathBuf>,
+
+        /// Kind of object to look up.
+        #[arg(long = "type", default_value = "table", value_parser = parse_object_type)]
+        object_type: pgroles_core::manifest::ObjectType,
+
+        /// Schema of the object.
+        #[arg(long)]
+        schema: Option<String>,
+
+        /// Object name, or "*" for every object of the type in the schema. A
+        /// function may be named with or without its input types.
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Privilege to look up; repeat for several. Default: all of them.
+        #[arg(long = "privilege", value_name = "PRIVILEGE", value_parser = parse_privilege)]
+        privileges: Vec<pgroles_core::manifest::Privilege>,
+
+        /// Output format.
+        #[arg(long, default_value = "text")]
+        format: AccessFormat,
 
         #[command(flatten)]
         database: DatabaseArgs,
@@ -220,9 +262,10 @@ enum Commands {
         /// Resource to reconcile, either NAME or postgrespolicy/NAME.
         resource: String,
 
-        /// Kubernetes namespace containing the PostgresPolicy.
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
+        /// Kubernetes namespace containing the PostgresPolicy. Defaults to
+        /// the kubeconfig context's namespace.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
 
         /// Wait until the operator has run this request. Succeeds once
         /// status.lastHandledReconcileAt reflects it; fails with the Ready
@@ -239,14 +282,20 @@ enum Commands {
     /// Work with PostgresPolicyCandidates: propose content, review what the
     /// operator planned for it, and read the SQL approving it would run.
     ///
-    /// Deciding a plan is deliberately not here: a decision is a status write
-    /// gated by admission so `decidedBy` records an authenticated identity, and
-    /// a CLI verb would blur who authenticated it. Approve and reject with
-    /// `kubectl` — see the plan-approval docs.
+    /// Decide a plan with `kubectl pgroles approve` or `kubectl pgroles deny`,
+    /// or with `pgroles ui`.
     Candidate {
         #[command(subcommand)]
         command: CandidateCommands,
     },
+
+    /// Serve a page on this machine to review plans and handle temporary
+    /// access.
+    ///
+    /// It acts on the cluster as you, with your kubeconfig, and adds nothing
+    /// to it. RBAC and the admission policies decide what you may do, as they
+    /// do for `kubectl`.
+    Ui(ui::Options),
 
     /// Visualize the role graph structure.
     ///
@@ -305,9 +354,10 @@ enum CandidateCommands {
         #[arg(long)]
         replaces: Option<String>,
 
-        /// Kubernetes namespace.
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
+        /// Kubernetes namespace. Defaults to the kubeconfig context's
+        /// namespace.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
     },
 
     /// List the candidates filed against a policy.
@@ -316,9 +366,10 @@ enum CandidateCommands {
         #[arg(long)]
         policy: String,
 
-        /// Kubernetes namespace.
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
+        /// Kubernetes namespace. Defaults to the kubeconfig context's
+        /// namespace.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
     },
 
     /// Show one candidate in detail: its plan, the plan's decision and decider,
@@ -327,9 +378,10 @@ enum CandidateCommands {
         /// Name of the PostgresPolicyCandidate.
         name: String,
 
-        /// Kubernetes namespace.
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
+        /// Kubernetes namespace. Defaults to the kubeconfig context's
+        /// namespace.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
     },
 
     /// Show the reviewed plan's SQL — what approving this candidate would mean.
@@ -337,9 +389,10 @@ enum CandidateCommands {
         /// Name of the PostgresPolicyCandidate.
         name: String,
 
-        /// Kubernetes namespace.
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
+        /// Kubernetes namespace. Defaults to the kubeconfig context's
+        /// namespace.
+        #[arg(short = 'n', long)]
+        namespace: Option<String>,
     },
 }
 
@@ -399,6 +452,23 @@ enum GraphFormat {
     Mermaid,
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum AccessFormat {
+    Text,
+    Json,
+}
+
+fn parse_object_type(value: &str) -> Result<pgroles_core::manifest::ObjectType, String> {
+    serde_yaml::from_str(value).map_err(|_| {
+        "expected table, view, materialized_view, sequence, function, schema, database or type"
+            .to_string()
+    })
+}
+
+fn parse_privilege(value: &str) -> Result<pgroles_core::manifest::Privilege, String> {
+    serde_yaml::from_str(&value.to_uppercase()).map_err(|_| "unknown privilege".to_string())
+}
+
 #[derive(Clone, Debug, clap::ValueEnum)]
 enum GraphScope {
     Managed,
@@ -437,6 +507,8 @@ impl From<CliReconciliationMode> for ReconciliationMode {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     // Initialise tracing (respects RUST_LOG env var, defaults to info).
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -477,6 +549,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             mode,
             exit_code,
             no_exit_code,
+            fail_on_undeclared,
             allow_schema_owner_transfers,
             review_out,
             target_label,
@@ -492,7 +565,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     mode: mode.into(),
                     allow_schema_owner_transfers,
                 },
-                exit_code && !no_exit_code,
+                ExitPolicy {
+                    on_drift: exit_code && !no_exit_code,
+                    on_undeclared: fail_on_undeclared,
+                },
                 DiffReviewOptions {
                     review_out: review_out.as_deref(),
                     target_label: target_label.as_deref(),
@@ -529,6 +605,28 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             cmd_inspect(file.as_deref(), bundle.as_deref(), &database).await?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Access {
+            check,
+            object_type,
+            schema,
+            name,
+            privileges,
+            format,
+            database,
+        } => {
+            cmd_access(
+                check.as_deref(),
+                pgroles_core::access::AccessTarget {
+                    object_type,
+                    schema,
+                    name,
+                },
+                privileges,
+                format,
+                &database,
+            )
+            .await
+        }
         Commands::Generate {
             database,
             output,
@@ -550,7 +648,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             wait,
             timeout,
         } => {
-            cmd_reconcile(&resource, &namespace, wait, &timeout).await?;
+            cmd_reconcile(&resource, namespace.as_deref(), wait, &timeout).await?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::RenderBundle {
@@ -566,17 +664,24 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     file,
                     replaces,
                     namespace,
-                } => candidate::cmd_create(&policy, &file, replaces.as_deref(), &namespace).await?,
+                } => {
+                    candidate::cmd_create(&policy, &file, replaces.as_deref(), namespace.as_deref())
+                        .await?
+                }
                 CandidateCommands::List { policy, namespace } => {
-                    candidate::cmd_list(&policy, &namespace).await?
+                    candidate::cmd_list(&policy, namespace.as_deref()).await?
                 }
                 CandidateCommands::Status { name, namespace } => {
-                    candidate::cmd_status(&name, &namespace).await?
+                    candidate::cmd_status(&name, namespace.as_deref()).await?
                 }
                 CandidateCommands::Diff { name, namespace } => {
-                    candidate::cmd_diff(&name, &namespace).await?
+                    candidate::cmd_diff(&name, namespace.as_deref()).await?
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Ui(options) => {
+            ui::cmd_ui(&options).await?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Graph { source } => match source {
@@ -788,11 +893,15 @@ fn handled_reconcile_at_least(handled: &str, requested: &str) -> Result<bool> {
     Ok(handled >= requested)
 }
 
-async fn cmd_reconcile(resource: &str, namespace: &str, wait: bool, timeout: &str) -> Result<()> {
+async fn cmd_reconcile(
+    resource: &str,
+    namespace: Option<&str>,
+    wait: bool,
+    timeout: &str,
+) -> Result<()> {
     let target = parse_reconcile_target(resource)?;
-    let client = Client::try_default()
-        .await
-        .context("failed to create Kubernetes client")?;
+    let (client, namespace) = client_in(namespace).await?;
+    let namespace = namespace.as_str();
     let policies = match target.kind {
         ReconcileTargetKind::PostgresPolicy => postgres_policy_api(client, namespace),
     };
@@ -1387,6 +1496,12 @@ fn authority_preflight_findings(
                 AuthorityIssue::MembershipOptionsBlocked { role, .. } => {
                     ("membership_options_blocked", Some(role.clone()))
                 }
+                AuthorityIssue::SchemaOwnerSet { owner, .. } => {
+                    ("schema_owner_set", Some(owner.clone()))
+                }
+                AuthorityIssue::SchemaCurrentOwner { owner, .. } => {
+                    ("schema_current_owner", Some(owner.clone()))
+                }
                 AuthorityIssue::DefaultPrivilegeOwner { owner, .. }
                 | AuthorityIssue::MissingDefaultPrivilegeOwner { owner } => {
                     ("default_privilege_owner", Some(owner.clone()))
@@ -1464,6 +1579,24 @@ struct ApplySettings {
     allow_schema_owner_transfers: bool,
 }
 
+/// Findings that make `diff` exit with [`EXIT_DRIFT`].
+#[derive(Clone, Copy)]
+struct ExitPolicy {
+    on_drift: bool,
+    on_undeclared: bool,
+}
+
+impl ExitPolicy {
+    fn signals(
+        self,
+        summary: &PlanSummary,
+        undeclared: &[pgroles_inspect::UndeclaredGrantee],
+    ) -> bool {
+        (self.on_drift && summary.has_structural_changes())
+            || (self.on_undeclared && !undeclared.is_empty())
+    }
+}
+
 struct DiffReviewOptions<'a> {
     review_out: Option<&'a Path>,
     target_label: Option<&'a str>,
@@ -1511,7 +1644,9 @@ fn render_diff_report(
     match format {
         OutputFormat::Sql => {
             if summary.is_empty() {
-                report.stdout = "-- No changes needed. Database is in sync with manifest.\n".into();
+                report.stdout =
+                    "-- No changes needed. The roles this manifest declares match the database.\n"
+                        .into();
             } else {
                 let sql_context = sql_context.expect("SQL output requested SQL context");
                 report.stdout = format_plan_sql_with_context(changes, sql_context)?;
@@ -1546,7 +1681,7 @@ fn finish_diff(
     report: DiffReport,
     review_out: Option<&Path>,
     export: Option<Result<String>>,
-    drift: bool,
+    signal: bool,
 ) -> Result<ExitCode> {
     print!("{}", report.stdout);
     eprint!("{}", report.stderr);
@@ -1560,7 +1695,7 @@ fn finish_diff(
         (_, Some(Err(error))) => return Err(error),
         _ => {}
     }
-    Ok(if drift {
+    Ok(if signal {
         ExitCode::from(EXIT_DRIFT)
     } else {
         ExitCode::SUCCESS
@@ -1573,7 +1708,7 @@ async fn cmd_diff(
     connection: &DatabaseArgs,
     format: &OutputFormat,
     apply: ApplySettings,
-    use_exit_code: bool,
+    exit_policy: ExitPolicy,
     review: DiffReviewOptions<'_>,
 ) -> Result<ExitCode> {
     let ApplySettings {
@@ -1593,7 +1728,8 @@ async fn cmd_diff(
         let validated = validate_bundle_file(bundle_path)?;
         let pool = connect_db(connection).await?;
         let inspect_config = inspect_config_for_bundle(&validated);
-        let current = inspect_current_for_plan_with_config(&pool, &inspect_config).await?;
+        let (current, undeclared) =
+            inspect_for_plan(&pool, inspect_config.clone(), &validated.composed.expanded).await?;
         info!(%mode, "reconciliation mode");
         warn_additive_absence_assertions(&validated.composed.desired, mode);
         warn_unenforceable_absence_assertions(&current, &validated.composed.desired);
@@ -1628,7 +1764,13 @@ async fn cmd_diff(
         let drop_safety = &guards.drop_safety;
         let summary = PlanSummary::from_changes(&changes);
         let sql_context = if matches!(format, OutputFormat::Sql) || review_out.is_some() {
-            Some(detect_sql_context_with_config(&pool, &inspect_config).await?)
+            Some(
+                detect_sql_context_with_config(&pool, &inspect_config)
+                    .await?
+                    .with_implicit_membership_grantor(
+                        detect_implicit_membership_grantor(&pool, &changes).await?,
+                    ),
+            )
         } else {
             None
         };
@@ -1698,7 +1840,7 @@ async fn cmd_diff(
             report,
             review_out,
             export,
-            use_exit_code && summary.has_structural_changes(),
+            exit_policy.signals(&summary, &undeclared),
         );
     }
 
@@ -1707,7 +1849,12 @@ async fn cmd_diff(
     let validated = validate_manifest(&yaml)?;
 
     let pool = connect_db(connection).await?;
-    let current = inspect_current_for_plan(&pool, &validated).await?;
+    let (current, undeclared) = inspect_for_plan(
+        &pool,
+        inspect_config_for_manifest(&validated),
+        &validated.expanded,
+    )
+    .await?;
 
     info!(%mode, "reconciliation mode");
     warn_additive_absence_assertions(&validated.desired, mode);
@@ -1739,7 +1886,13 @@ async fn cmd_diff(
     let drop_safety = &guards.drop_safety;
     let summary = PlanSummary::from_changes(&changes);
     let sql_context = if matches!(format, OutputFormat::Sql) || review_out.is_some() {
-        Some(detect_sql_context(&pool, &validated.expanded).await?)
+        Some(
+            detect_sql_context(&pool, &validated.expanded)
+                .await?
+                .with_implicit_membership_grantor(
+                    detect_implicit_membership_grantor(&pool, &changes).await?,
+                ),
+        )
     } else {
         None
     };
@@ -1797,8 +1950,70 @@ async fn cmd_diff(
         report,
         review_out,
         export,
-        use_exit_code && summary.has_structural_changes(),
+        exit_policy.signals(&summary, &undeclared),
     )
+}
+
+async fn cmd_access(
+    check: Option<&Path>,
+    target: pgroles_core::access::AccessTarget,
+    privileges: Vec<pgroles_core::manifest::Privilege>,
+    format: AccessFormat,
+    connection: &DatabaseArgs,
+) -> Result<ExitCode> {
+    // Everything about the request is validated before connecting.
+    let checks = match check {
+        Some(path) => {
+            let yaml = std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read access checks: {}", path.display()))?;
+            Some(pgroles_core::access::parse_access_checks(&yaml)?)
+        }
+        None => None,
+    };
+    let Some(checks) = checks else {
+        let applicable = pgroles_core::access::privileges_of(target.object_type);
+        target
+            .validate()
+            .map_err(|problem| anyhow::anyhow!("{problem} (or pass --check)"))?;
+        if let Some(privilege) = privileges.iter().find(|p| !applicable.contains(p)) {
+            anyhow::bail!("{privilege} does not apply to a {}", target.object_type);
+        }
+        let privileges: std::collections::BTreeSet<_> = if privileges.is_empty() {
+            applicable.iter().copied().collect()
+        } else {
+            privileges.into_iter().collect()
+        };
+        let pool = connect_db(connection).await?;
+        let found = pgroles_inspect::AccessReader::new(&pool)
+            .await?
+            .read(&target, &privileges)
+            .await?;
+        match format {
+            AccessFormat::Text => print!("{}", pgroles_cli::format_object_access(&found)),
+            AccessFormat::Json => println!("{}", serde_json::to_string_pretty(&found)?),
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+
+    let pool = connect_db(connection).await?;
+    let reader = pgroles_inspect::AccessReader::new(&pool).await?;
+    let mut results = Vec::with_capacity(checks.checks.len());
+    for check in &checks.checks {
+        let found = reader
+            .read(&check.object, &check.privileges)
+            .await
+            .with_context(|| format!("access check {}", check.label()))?;
+        results.push(check.evaluate(&found));
+    }
+    match format {
+        AccessFormat::Text => print!("{}", pgroles_cli::format_access_checks(&results)),
+        AccessFormat::Json => println!("{}", serde_json::to_string_pretty(&results)?),
+    }
+    Ok(if results.iter().all(|result| result.passed) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_DRIFT)
+    })
 }
 
 async fn cmd_apply(
@@ -1821,7 +2036,8 @@ async fn cmd_apply(
             .context("failed to detect privilege level")?;
         info!(level = %privilege_level, "detected privilege level");
 
-        let current = inspect_current_for_plan_with_config(&pool, &inspect_config).await?;
+        let (current, _) =
+            inspect_for_plan(&pool, inspect_config, &validated.composed.expanded).await?;
 
         info!(%mode, "reconciliation mode");
         warn_additive_absence_assertions(&validated.composed.desired, mode);
@@ -1842,6 +2058,9 @@ async fn cmd_apply(
             .context("failed to resolve role passwords")?;
         let changes = inject_password_changes(changes, &resolved_passwords);
         let changes = pgroles_inspect::resolve_membership_options(&pool, changes, &current).await?;
+        let sql_ctx = sql_ctx.with_implicit_membership_grantor(
+            detect_implicit_membership_grantor(&pool, &changes).await?,
+        );
         validate_changes_against_managed_surface(
             &changes,
             &validated.composed.managed_change_surface,
@@ -1873,7 +2092,7 @@ async fn cmd_apply(
         let summary = PlanSummary::from_changes(&changes);
 
         if summary.is_empty() {
-            println!("No changes needed. Database is in sync with manifest.");
+            println!("No changes needed. The roles this manifest declares match the database.");
             return Ok(());
         }
 
@@ -1926,7 +2145,12 @@ async fn cmd_apply(
         .context("failed to detect privilege level")?;
     info!(level = %privilege_level, "detected privilege level");
 
-    let current = inspect_current_for_plan(&pool, &validated).await?;
+    let (current, _) = inspect_for_plan(
+        &pool,
+        inspect_config_for_manifest(&validated),
+        &validated.expanded,
+    )
+    .await?;
 
     info!(%mode, "reconciliation mode");
     warn_additive_absence_assertions(&validated.desired, mode);
@@ -1947,6 +2171,9 @@ async fn cmd_apply(
         resolve_passwords(&validated.expanded).context("failed to resolve role passwords")?;
     let changes = inject_password_changes(changes, &resolved_passwords);
     let changes = pgroles_inspect::resolve_membership_options(&pool, changes, &current).await?;
+    let sql_ctx = sql_ctx.with_implicit_membership_grantor(
+        detect_implicit_membership_grantor(&pool, &changes).await?,
+    );
     // Validate changes against privilege level.
     let priv_warnings =
         pgroles_inspect::cloud::validate_changes_for_privilege_level(&changes, &privilege_level);
@@ -1972,7 +2199,7 @@ async fn cmd_apply(
     let summary = PlanSummary::from_changes(&changes);
 
     if summary.is_empty() {
-        println!("No changes needed. Database is in sync with manifest.");
+        println!("No changes needed. The roles this manifest declares match the database.");
         return Ok(());
     }
 
@@ -2346,29 +2573,7 @@ fn write_output(content: &str, output: Option<&Path>) -> Result<()> {
 
 async fn connect_db(connection: &DatabaseArgs) -> Result<PgPool> {
     info!("connecting to database");
-    // The CLI is a one-shot tool, so prefer a single pooled connection. This
-    // avoids hopping across different backends when a hostname resolves to
-    // multiple PostgreSQL servers.
-    let options = match connection.auth {
-        None => PgConnectOptions::from_str(&connection.database_url)
-            .context("invalid PostgreSQL connection URL")?,
-        Some(DatabaseAuth::AzureWorkloadIdentity) => {
-            let options =
-                pgroles_inspect::azure_auth::connection_options(&connection.database_url)?;
-            let config = pgroles_inspect::azure_auth::WorkloadIdentityConfig::from_env()
-                .context("invalid Azure Workload Identity configuration")?;
-            let token = pgroles_inspect::azure_auth::AzureTokenSource::new(config)
-                .fetch()
-                .await
-                .context("could not acquire Azure PostgreSQL access token")?;
-            options.password(&token.value)
-        }
-    };
-    PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .context("failed to connect to database")
+    database::connect(&connection.database_url, connection.auth).await
 }
 
 #[derive(Debug, Clone)]
@@ -2469,7 +2674,7 @@ async fn execute_changes(
 
     for statement in pgroles_core::sql::render_batch_with_context(changes, sql_ctx)? {
         info!(sql = %statement.redacted_sql, "executing");
-        if let Err(error) = sqlx::query(&statement.sql)
+        if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(statement.sql.clone()))
             .execute(transaction.as_mut())
             .await
         {
@@ -2536,6 +2741,15 @@ async fn detect_sql_context_with_config(
     )
 }
 
+async fn detect_implicit_membership_grantor(
+    pool: &PgPool,
+    changes: &[pgroles_core::diff::Change],
+) -> Result<Option<String>> {
+    pgroles_inspect::implicit_membership_grantor(pool, changes)
+        .await
+        .context("failed to detect how membership changes are attributed")
+}
+
 async fn inspect_current(
     pool: &PgPool,
     validated: &pgroles_cli::ValidatedManifest,
@@ -2558,14 +2772,6 @@ fn inspect_config_for_manifest(validated: &pgroles_cli::ValidatedManifest) -> In
             .iter()
             .map(|retirement| retirement.role.clone()),
     )
-}
-
-async fn inspect_current_for_plan(
-    pool: &PgPool,
-    validated: &pgroles_cli::ValidatedManifest,
-) -> Result<pgroles_core::model::RoleGraph> {
-    let config = inspect_config_for_manifest(validated);
-    inspect_current_for_plan_with_config(pool, &config).await
 }
 
 fn inspect_config_for_bundle(validated: &pgroles_cli::ValidatedBundle) -> InspectConfig {
@@ -2598,15 +2804,27 @@ async fn inspect_current_with_config(
         "inspecting current database state"
     );
 
-    pgroles_inspect::inspect(pool, config)
+    pgroles_inspect::inspect(pool, &config.clone().without_target_rules())
         .await
         .context("failed to inspect database state")
 }
 
-async fn inspect_current_for_plan_with_config(
+/// Inspect current state for `diff` and `apply`: refuse what cannot be planned,
+/// and warn about access in the managed schemas that the plan will not show.
+async fn inspect_for_plan(
     pool: &PgPool,
-    config: &InspectConfig,
-) -> Result<pgroles_core::model::RoleGraph> {
+    config: InspectConfig,
+    expanded: &pgroles_core::manifest::ExpandedManifest,
+) -> Result<(
+    pgroles_core::model::RoleGraph,
+    Vec<pgroles_inspect::UndeclaredGrantee>,
+)> {
+    let config = config.reporting_undeclared_access(
+        expanded
+            .roles
+            .iter()
+            .map(|definition| definition.name.clone()),
+    );
     info!(
         managed_roles = config.managed_roles.len(),
         managed_schemas = config.managed_schemas.len(),
@@ -2614,7 +2832,7 @@ async fn inspect_current_for_plan_with_config(
         "inspecting current database state"
     );
 
-    let inspection = pgroles_inspect::inspect_with_diagnostics(pool, config)
+    let inspection = pgroles_inspect::inspect_with_diagnostics(pool, &config)
         .await
         .context("failed to inspect database state")?;
     // Unsatisfiable wildcard grants mean the desired state cannot be reliably
@@ -2627,7 +2845,35 @@ async fn inspect_current_for_plan_with_config(
     for diagnostic in &inspection.diagnostics.column_level_grants {
         eprintln!("Warning: {diagnostic}");
     }
-    Ok(inspection.graph)
+    let undeclared = inspection.diagnostics.undeclared_grantees;
+    if let Some(warning) = undeclared_access_warning(&undeclared) {
+        eprintln!("{warning}");
+    }
+    Ok((inspection.graph, undeclared))
+}
+
+fn undeclared_access_warning(undeclared: &[pgroles_inspect::UndeclaredGrantee]) -> Option<String> {
+    use std::fmt::Write;
+
+    if undeclared.is_empty() {
+        return None;
+    }
+    let mut warning = format!(
+        "Warning: {} role(s) the manifest does not declare hold direct access in the schemas it \
+         manages. The plan does not revoke it, but can remove such a role from a role the manifest \
+         declares:",
+        undeclared.len()
+    );
+    for grantee in undeclared {
+        let _ = write!(warning, "\n  - {grantee}");
+    }
+    warning.push_str(
+        "\nTo keep a role, declare it with `external: true` and the grants, default privileges and \
+         memberships it needs, then review the plan: `adopt` and `authoritative` can revoke what \
+         you leave out. To remove one, list it under `retirements`. See \
+         https://thepartly.github.io/pgroles/docs/adoption/#undeclared-roles",
+    );
+    Some(warning)
 }
 
 /// The apply guards, under the settings `pgroles apply` runs with.
@@ -3210,7 +3456,7 @@ mod tests {
         );
         assert_eq!(
             render(&OutputFormat::Sql, None).stdout,
-            "-- No changes needed. Database is in sync with manifest.\n"
+            "-- No changes needed. The roles this manifest declares match the database.\n"
         );
     }
 

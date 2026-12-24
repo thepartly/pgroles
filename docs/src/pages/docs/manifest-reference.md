@@ -197,6 +197,10 @@ Only `login: true` roles may have a password. Declaring a password on a non-logi
 
 Use `external: true` for roles whose lifecycle is owned by another system, such as Cloud SQL IAM users or groups created by Terraform or the cloud provider API. pgroles may still reference external roles in grants, schema ownership, default privileges, and as members of managed roles, but it will not create, alter, drop, or password-manage the role itself.
 
+Every grantee in `grants` and `default_privileges` other than `PUBLIC` must be declared under `roles`, including `pg_*` roles. pgroles only inspects the privileges of declared roles, so a rule for an undeclared grantee could never converge: a grant would be re-planned on every run, and an `ensure: absent` rule would never revoke. Validation rejects such a manifest; declare the role, with `external: true` when another system manages it. In a [bundle](/docs/bundle-composition), a role declared in any fragment counts. Memberships and default-privilege owners do not need declaring.
+
+`external` does not narrow what `adopt` and `authoritative` revoke: they still revoke an external role's undeclared object grants and default privileges in the schemas the policy names. Several policies can grant to one role when each grants where the others do not inspect; the operator reports a policy that can revoke another's grants as a [policy conflict](/docs/operator-troubleshooting#policy-conflicts).
+
 Memberships granted **from** an external role follow declared intent: members listed in a `memberships` stanza converge, undeclared live members are left untouched, and a stanza-level `exclusive: true` opts undeclared members into revocation. PostgreSQL's predefined `pg_*` roles get the same treatment without any declaration — see [memberships](/docs/memberships#predefined-and-external-granted-roles). A `roles:` entry for a `pg_*` name must set `external: true`.
 
 ### Preserving undeclared grants
@@ -268,6 +272,9 @@ List-valued parameters (`search_path`, `temp_tablespaces`, and the `*_preload_li
 Grants define object privileges:
 
 ```yaml
+roles:
+  - name: analytics
+
 grants:
   - role: analytics
     privileges: [SELECT]
@@ -296,7 +303,7 @@ Each entry also accepts `ensure`:
 
 | Field | Default | Description |
 |---|---|---|
-| `role` | required | Grantee. The exact value `PUBLIC` means the PostgreSQL pseudo-role |
+| `role` | required | Grantee. The exact value `PUBLIC` means the PostgreSQL pseudo-role; any other grantee must be declared under `roles` (with `external: true` if another system manages it) |
 | `ensure` | `present` | `present` grants the privileges; `absent` revokes them where held |
 
 In `additive` reconciliation, explicit `absent` grants and default privileges are enforced while undeclared access is preserved. `adopt` and `authoritative` also enforce them. After convergence, a rule can be removed without additive mode restoring the grant; retain it to correct future reintroductions.
@@ -316,6 +323,10 @@ See [Grants](/docs/grants#asserting-a-privilege-is-absent) for what `absent` doe
 Default privileges configure what happens when new objects are created:
 
 ```yaml
+roles:
+  - name: app_migrator
+  - name: analytics
+
 default_privileges:
   - owner: app_migrator
     schema: app
@@ -338,7 +349,7 @@ If `owner` is omitted, the top-level `default_owner` is used.
 | `owner` | `default_owner` | The role whose newly created objects get these defaults |
 | `schema` | — | Shorthand for `scope: {type: schema, schema: ...}` |
 | `scope` | — | `{type: schema, schema: NAME}` or `{type: global}`. Set exactly one of `schema` and `scope` |
-| `grant[].role` | required | Grantee; `PUBLIC` means the pseudo-role |
+| `grant[].role` | required | Grantee; `PUBLIC` means the pseudo-role, and any other grantee must be declared under `roles` |
 | `grant[].ensure` | `present` | `absent` revokes the default where it exists |
 | `grant[].on_type` | required | `table`, `sequence`, `function`, `type`, or `schema` (global scope only) |
 
@@ -412,7 +423,6 @@ The CLI can compose a bundle from one root file plus multiple scoped policy docu
 ```yaml
 # pgroles.bundle.yaml
 shared:
-  default_owner: app_owner
   profiles:
     editor:
       grants:
@@ -463,9 +473,10 @@ Bundle composition is a CLI/core feature. The Kubernetes operator reconciles a s
 
 | Field | Description |
 |---|---|
-| `shared.default_owner` | Default owner context shared across source documents |
+| `shared.default_owner` | Default owner context shared across source documents. Like a top-level `default_owner`, it becomes the owner of every schema without an explicit `owner`, so one fragment must hold the `owner` facet of each such schema |
 | `shared.auth_providers` | Shared auth provider metadata |
 | `shared.profiles` | Shared profile registry used by source documents |
+| `scope_enforcement` | `warn` (default) or `strict`: whether a fragment that manages memberships, database privileges or roles outside its scope is reported or rejected. See [scope enforcement](/docs/bundle-composition#scope-enforcement) |
 | `sources` | Relative file paths to policy documents that will be composed together |
 
 ### Policy fragment fields
@@ -475,6 +486,12 @@ Bundle composition is a CLI/core feature. The Kubernetes operator reconciles a s
 | `policy.name` | Human-readable source label used in conflict and plan output |
 | `scope` | The ownership boundary this document is allowed to manage |
 
+| Scope field | What the document manages |
+|---|---|
+| `scope.roles` | Roles it defines or retires, and any role, such as `pg_monitor`, whose members it declares |
+| `scope.schemas` | Schema facets, listed below |
+| `scope.databases` | Databases whose `PUBLIC` privileges it declares, or where it grants to roles other documents own |
+
 Schema scope is split into explicit facets:
 
 | Facet | Description |
@@ -482,7 +499,7 @@ Schema scope is split into explicit facets:
 | `owner` | Manage schema creation and ownership convergence |
 | `bindings` | Manage profile expansion, grants, and default privileges tied to the schema |
 
-Two source documents may reference the same schema only when they manage disjoint facets. If two documents claim the same role, grant, default-privilege rule, membership selector, or schema facet, composition fails before any database inspection begins.
+Two source documents may reference the same schema only when they manage disjoint facets. If two documents claim the same role, grant, default-privilege rule, membership selector, schema facet, or database, composition fails before any database inspection begins.
 
 ## Size limits
 
@@ -508,6 +525,18 @@ API server.
 | `default_privileges` | 512 entries, each with ≤ 64 `grant` entries |
 | `memberships` | 2048 entries, each with ≤ 512 `members` |
 | `retirements` | 512 entries |
+
+Profile expansion multiplies these limits, so core validation also bounds the
+expanded policy: one-off entries plus everything generated by
+`schemas × profiles`. OpenAPI cannot express this product, so the API server
+accepts a manifest over these totals and `pgroles validate` or the operator
+rejects it.
+
+| Expanded total | Limit |
+|---|---|
+| Roles — `roles` plus one per schema × profile binding | 8192 |
+| Grants — `grants` plus each binding's profile `grants` | 65536 |
+| Default-privilege blocks — `default_privileges` plus one per binding whose profile declares any | 4096 |
 
 Every object was always bounded, by the ~1.5MiB limit Kubernetes inherits from
 etcd — that limit was simply implicit, and produced an opaque

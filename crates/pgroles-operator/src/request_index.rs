@@ -244,6 +244,21 @@ impl RequestIndex {
         ))
     }
 
+    /// Every cached request in one namespace.
+    pub async fn in_namespace(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<Arc<EphemeralAccessRequest>>, IndexNotReady> {
+        self.wait_ready().await?;
+        let state = self.live.read().expect("request index poisoned");
+        Ok(state
+            .objects
+            .values()
+            .filter(|request| request.namespace().as_deref() == Some(namespace))
+            .cloned()
+            .collect())
+    }
+
     pub fn len(&self) -> usize {
         self.live
             .read()
@@ -287,6 +302,7 @@ mod tests {
                 },
                 requested_duration: None,
                 justification: None,
+                entitlement: None,
             },
         );
         request.metadata.namespace = Some("ns".into());
@@ -300,6 +316,8 @@ mod tests {
                     target_database_fingerprint: "sha256:test".into(),
                     granted_duration: "1h".into(),
                     bundle_encoding: "test".into(),
+                    subject_mode: crate::crd::EphemeralSubjectMode::Declared,
+                    subject_oid: None,
                     bundle_hash: "sha256:test".into(),
                     memberships: vec![],
                 }),

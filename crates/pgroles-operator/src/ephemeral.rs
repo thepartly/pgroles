@@ -15,13 +15,15 @@ use kube::{Api, Resource, ResourceExt};
 
 use crate::context::{ContextError, OperatorContext};
 use crate::crd::{
-    ChangeSummary, DatabaseIdentity, EPHEMERAL_BUNDLE_ENCODING_V1, EphemeralAccessCondition,
-    EphemeralAccessPolicy, EphemeralAccessPolicyStatus, EphemeralAccessRequest,
-    EphemeralAccessRequestPhase, EphemeralAccessRequestStatus, EphemeralApprovalMode,
-    LABEL_ACCESS_POLICY_UID, LABEL_POLICY, LABEL_TARGET_POLICY_UID, PlanOrigin, PlanPhase,
-    PlanScope, PolicyCondition, PolicyPlanRef, PostgresPolicy, PostgresPolicyPlan,
-    PostgresPolicyPlanSpec, PostgresPolicyPlanStatus, ResolvedEphemeralAccess,
-    ResolvedEphemeralMembership, ScopedPlanOperation,
+    ChangeSummary, DatabaseIdentity, DecisionActor, ENTITLEMENT_DENIAL_ACTOR,
+    EPHEMERAL_BUNDLE_ENCODING_V1, EphemeralAccessCondition, EphemeralAccessPolicy,
+    EphemeralAccessPolicyStatus, EphemeralAccessRequest, EphemeralAccessRequestPhase,
+    EphemeralAccessRequestStatus, EphemeralApprovalMode, EphemeralApprovalPolicy,
+    EphemeralApprovalRequirement, EphemeralSubjectMode, LABEL_ACCESS_POLICY_UID, LABEL_POLICY,
+    LABEL_TARGET_POLICY_UID, PlanOrigin, PlanPhase, PlanScope, PolicyCondition, PolicyPlanRef,
+    PostgresPolicy, PostgresPolicyPlan, PostgresPolicyPlanSpec, PostgresPolicyPlanStatus,
+    REASON_REQUESTER_NOT_ENTITLED, RequesterEntitlement, ResolvedEphemeralAccess,
+    ResolvedEphemeralMembership, ScopedPlanOperation, UnentitledRequesterHandling,
 };
 use crate::k8s_names::LabelValue;
 use crate::reconciler::ReconcileError;
@@ -31,6 +33,11 @@ const ACCESS_REQUEST_FINALIZER: &str = "ephemeralaccessrequest.pgroles.io/finali
 const DEFAULT_CLUSTER_MAXIMUM: &str = "24h";
 const DEFAULT_CLUSTER_PENDING_MAXIMUM: &str = "1h";
 const RETRY_DELAY: Duration = Duration::from_secs(5);
+const REASON_ESCALATED_APPROVAL_REQUIRED: &str = "EscalatedApprovalRequired";
+/// One message for every entitlement denial. It must not say
+/// whether the referenced policy exists: a requester without `use` could
+/// otherwise enumerate policy names by reading their own rejections.
+const ENTITLEMENT_DENIAL_MESSAGE: &str = "The requester does not hold the use verb on the referenced access policy, and the policy does not exist or does not accept such requests";
 
 /// Delete every ephemeral access policy attached to a target policy.
 ///
@@ -77,6 +84,8 @@ pub enum EphemeralError {
     Context(#[from] Box<ContextError>),
     #[error("invalid ephemeral access resource: {0}")]
     Invalid(String),
+    #[error("subject role {0} is not in the expanded target policy")]
+    UndeclaredSubject(String),
     #[error("waiting for {0} request(s) to be revoked")]
     PendingCleanup(usize),
     #[error("ephemeral request index unavailable: {0}")]
@@ -418,6 +427,7 @@ fn access_condition(
         last_transition_time: Some(crate::crd::now_rfc3339()),
         bundle_hash: None,
         granted_duration: None,
+        approval_requirement: None,
     }
 }
 
@@ -544,6 +554,9 @@ pub async fn reconcile_access_request(
         match event {
             FinalizerEvent::Apply(request) => {
                 match reconcile_access_request_apply(&request, &ctx).await {
+                    Err(error @ EphemeralError::UndeclaredSubject(_)) => {
+                        update_request_validation_error(&request, &ctx, &error.to_string()).await
+                    }
                     Err(EphemeralError::Invalid(message)) => {
                         update_request_validation_error(&request, &ctx, &message).await
                     }
@@ -601,29 +614,140 @@ async fn reconcile_access_request_apply(
     let mut status = request.status.clone().unwrap_or_default();
 
     if status.resolved_access.is_none() {
-        let (resolved, approval_deadline, mode, suspended) =
-            match resolve_request(request, ctx).await {
-                Ok(resolved) => resolved,
-                Err(EphemeralError::Invalid(message)) => {
-                    return update_request_resolution_failure(request, ctx, &message).await;
+        if status.phase == EphemeralAccessRequestPhase::Cancelled {
+            return Ok(Action::await_change());
+        }
+        // A denial needs no resolved bundle: the operator records one for an
+        // unentitled requester, and an approver may deny before resolution.
+        if let Some(denied) = decision_condition(&status, "Denied") {
+            let entitlement_denial =
+                denied.reason.as_deref() == Some(REASON_REQUESTER_NOT_ENTITLED);
+            if status.phase != EphemeralAccessRequestPhase::Denied {
+                transition_request(
+                    request,
+                    ctx,
+                    &mut status,
+                    EphemeralAccessRequestPhase::Denied,
+                    "Denied",
+                )
+                .await?;
+            }
+            // Run here, not straight after the denial is written: this
+            // reconcile is the one the watch delivers once the request cache
+            // holds that denial.
+            if entitlement_denial {
+                prune_entitlement_denials(request, ctx).await?;
+            }
+            return Ok(Action::await_change());
+        }
+        let maximum = cluster_duration(
+            "EPHEMERAL_ACCESS_MAX_PENDING_TTL",
+            DEFAULT_CLUSTER_PENDING_MAXIMUM,
+        )?;
+        if let Some(created) = &request.metadata.creation_timestamp
+            && now_epoch_secs().saturating_sub(created.0.as_second().max(0) as u64)
+                >= maximum.as_secs()
+        {
+            return cancel_unresolved(
+                request,
+                ctx,
+                &mut status,
+                "ResolutionExpired",
+                "The request exceeded the cluster pending limit before resolution",
+            )
+            .await;
+        }
+        // An unentitled request is decided from the policy's declared handling
+        // alone, before any other validation and before any database work, so a
+        // caller without `use` learns nothing about a policy that does not
+        // accept them and costs no database connection.
+        if is_unentitled(request) {
+            let namespace = request
+                .namespace()
+                .ok_or_else(|| EphemeralError::Invalid("resource has no namespace".to_string()))?;
+            let policies: Api<EphemeralAccessPolicy> =
+                Api::namespaced(ctx.kube_client.clone(), &namespace);
+            let policy = policies
+                .get_opt(&request.spec.access_policy_ref.name)
+                .await?;
+            match unentitled_disposition(policy.as_ref().map(|policy| &policy.spec.approval)) {
+                Disposition::Deny => return deny_unentitled(request, ctx, &mut status).await,
+                Disposition::Proceed(_) => {
+                    if !has_justification(request) {
+                        return update_request_resolution_failure(
+                            request,
+                            ctx,
+                            "InvalidRequest",
+                            "justification is required for a request from an unentitled requester",
+                        )
+                        .await;
+                    }
                 }
-                Err(error) => return Err(error),
-            };
+            }
+        }
+        let Resolution {
+            resolved,
+            approval_deadline,
+            approval,
+            suspended,
+        } = match resolve_request(request, ctx).await {
+            Ok(resolution) => resolution,
+            // The policy was deleted between the handling check above and this
+            // read. Treat it as that check would have.
+            Err(EphemeralError::Kube(kube::Error::Api(error)))
+                if error.code == 404 && is_unentitled(request) =>
+            {
+                return deny_unentitled(request, ctx, &mut status).await;
+            }
+            Err(EphemeralError::Invalid(message)) => {
+                return update_request_resolution_failure(request, ctx, "InvalidRequest", &message)
+                    .await;
+            }
+            Err(error @ EphemeralError::UndeclaredSubject(_)) => {
+                return update_request_resolution_failure(
+                    request,
+                    ctx,
+                    "SubjectNotDeclared",
+                    &error.to_string(),
+                )
+                .await;
+            }
+            Err(error) => return Err(error),
+        };
+        // Decided from the same policy read that produced the bundle, so the
+        // recorded requirement and the resolved bundle cannot disagree.
+        let requirement = match request_disposition(request.spec.entitlement, &approval) {
+            Disposition::Deny => return deny_unentitled(request, ctx, &mut status).await,
+            Disposition::Proceed(requirement) => requirement,
+        };
         if suspended {
             return update_request_resolution_failure(
                 request,
                 ctx,
+                "Suspended",
                 "access policy or target PostgresPolicy is suspended",
+            )
+            .await;
+        }
+        // A retry does not pass through CREATE admission again. In particular,
+        // a rejected Declared request must not become a new login lease.
+        if resolved.subject_mode == EphemeralSubjectMode::ExistingLogin
+            && previously_undeclared(request)
+        {
+            return cancel_unresolved(
+                request,
+                ctx,
+                &mut status,
+                "ResubmissionRequired",
+                "Submit a fresh ExistingLogin request after a Declared subject rejection",
             )
             .await;
         }
         status.resolved_access = Some(resolved.clone());
         status.last_error = None;
         status.approval_expires_at = Some(timestamp_from_epoch(approval_deadline)?);
-        status.phase = match mode {
-            EphemeralApprovalMode::Automatic => EphemeralAccessRequestPhase::Applying,
-            EphemeralApprovalMode::Required => EphemeralAccessRequestPhase::PendingApproval,
-        };
+        status.approval_requirement = Some(requirement);
+        status.phase = phase_after_resolution(requirement);
         set_condition(
             &mut status.conditions,
             access_condition(
@@ -637,13 +761,14 @@ async fn reconcile_access_request_apply(
             &mut status.conditions,
             access_condition("Ready", true, "Resolved", "Request is ready to progress"),
         );
-        if mode == EphemeralApprovalMode::Automatic {
+        if requirement == EphemeralApprovalRequirement::NotRequired {
             persist_activation_deadline(&mut status, &resolved)?;
         }
+        let reason = resolution_reason(requirement);
         patch_request_index_labels(request, ctx, &resolved).await;
-        patch_request_status(request, ctx, &status).await?;
-        audit_transition(request, ctx, None, &status, "Resolved");
-        publish_request_event_best_effort(request, ctx, &status, "Resolved").await;
+        let status = patch_request_status(request, ctx, &status).await?;
+        audit_transition(request, ctx, None, &status, reason);
+        publish_request_event_best_effort(request, ctx, &status, reason).await;
         return Ok(Action::requeue(Duration::ZERO));
     }
 
@@ -693,24 +818,22 @@ async fn reconcile_access_request_apply(
         return Ok(Action::await_change());
     }
 
-    let (mode, suspended) = if matches!(
+    let requirement = snapshot_requirement(request, &status);
+    let suspended = if matches!(
         status.phase,
         EphemeralAccessRequestPhase::PendingApproval | EphemeralAccessRequestPhase::Applying
     ) {
-        let (current_resolved, _, mode, suspended) = resolve_request(request, ctx).await?;
-        let snapshot_mode = if status.phase == EphemeralAccessRequestPhase::PendingApproval
-            || decision_condition(&status, "Approved").is_some()
-            || decision_condition(&status, "Denied").is_some()
-        {
-            EphemeralApprovalMode::Required
-        } else {
-            EphemeralApprovalMode::Automatic
-        };
+        let Resolution {
+            resolved: current_resolved,
+            approval,
+            suspended,
+            ..
+        } = resolve_request(request, ctx).await?;
         let changed = current_resolved.access_policy_uid != resolved.access_policy_uid
             || current_resolved.target_policy_uid != resolved.target_policy_uid
             || current_resolved.compute_bundle_hash() != resolved.bundle_hash
             || current_resolved.granted_duration != resolved.granted_duration
-            || mode != snapshot_mode;
+            || requirement_changed(request.spec.entitlement, &approval, requirement);
         if changed || (suspended && status.phase == EphemeralAccessRequestPhase::Applying) {
             if status.phase == EphemeralAccessRequestPhase::Applying
                 && request_has_scoped_activation_plan(&ctx.kube_client, request, &resolved, true)
@@ -737,9 +860,9 @@ async fn reconcile_access_request_apply(
             .await?;
             return Ok(Action::await_change());
         }
-        (mode, suspended)
+        suspended
     } else {
-        (EphemeralApprovalMode::Automatic, false)
+        false
     };
 
     if status.phase == EphemeralAccessRequestPhase::PendingApproval {
@@ -767,22 +890,20 @@ async fn reconcile_access_request_apply(
                     .max(1),
             )));
         }
-        let Some(approved) = decision_condition(&status, "Approved") else {
+        if decision_condition(&status, "Approved").is_none() {
             return Ok(Action::requeue(Duration::from_secs(
                 approval_deadline
                     .saturating_sub(now_epoch_secs())
                     .min(RETRY_DELAY.as_secs())
                     .max(1),
             )));
-        };
-        if mode != EphemeralApprovalMode::Required
-            || approved.bundle_hash.as_deref() != Some(resolved.bundle_hash.as_str())
-            || approved.granted_duration.as_deref() != Some(resolved.granted_duration.as_str())
-        {
+        }
+        if requirement == EphemeralApprovalRequirement::NotRequired {
             return Err(EphemeralError::Invalid(
-                "approval does not attest to the resolved bundle hash and duration".to_string(),
+                "a request that needs no approval cannot be pending approval".to_string(),
             ));
         }
+        verify_approval(request, &status, &resolved, requirement)?;
         persist_activation_deadline(&mut status, &resolved)?;
         transition_request(
             request,
@@ -796,20 +917,9 @@ async fn reconcile_access_request_apply(
     }
 
     if status.phase == EphemeralAccessRequestPhase::Applying
-        && mode == EphemeralApprovalMode::Required
+        && requirement != EphemeralApprovalRequirement::NotRequired
     {
-        let approved = decision_condition(&status, "Approved").ok_or_else(|| {
-            EphemeralError::Invalid(
-                "Required request cannot apply without Approved=True".to_string(),
-            )
-        })?;
-        if approved.bundle_hash.as_deref() != Some(resolved.bundle_hash.as_str())
-            || approved.granted_duration.as_deref() != Some(resolved.granted_duration.as_str())
-        {
-            return Err(EphemeralError::Invalid(
-                "approval does not attest to the resolved bundle hash and duration".to_string(),
-            ));
-        }
+        verify_approval(request, &status, &resolved, requirement)?;
     }
 
     match status.phase {
@@ -1004,10 +1114,284 @@ fn decision_condition<'a>(
         .find(|condition| condition.condition_type == condition_type && condition.status == "True")
 }
 
+/// One read of the access policy and its target, resolved for a request.
+struct Resolution {
+    resolved: ResolvedEphemeralAccess,
+    /// Epoch seconds after which a pending approval is no longer actionable.
+    approval_deadline: u64,
+    /// The policy's approval handling, from the same read as `resolved`.
+    approval: EphemeralApprovalPolicy,
+    suspended: bool,
+}
+
+/// What the controller does with an unresolved request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Disposition {
+    /// Record `Denied=True` with reason `RequesterNotEntitled`.
+    Deny,
+    /// Resolve it and record this approval requirement.
+    Proceed(EphemeralApprovalRequirement),
+}
+
+/// The only place the entitlement table lives.
+///
+/// An absent `entitlement` means no admission layer recorded one; such a
+/// request is handled as entitled, which is what a cluster without the
+/// admission profile has always done.
+fn request_disposition(
+    entitlement: Option<RequesterEntitlement>,
+    approval: &EphemeralApprovalPolicy,
+) -> Disposition {
+    match entitlement {
+        Some(RequesterEntitlement::Unentitled) => match approval.unentitled_requesters {
+            UnentitledRequesterHandling::Reject => Disposition::Deny,
+            UnentitledRequesterHandling::RequireApproval => {
+                Disposition::Proceed(EphemeralApprovalRequirement::Escalated)
+            }
+        },
+        Some(RequesterEntitlement::Entitled) | None => match approval.mode {
+            EphemeralApprovalMode::Automatic => {
+                Disposition::Proceed(EphemeralApprovalRequirement::NotRequired)
+            }
+            EphemeralApprovalMode::Required => {
+                Disposition::Proceed(EphemeralApprovalRequirement::Standard)
+            }
+        },
+    }
+}
+
+/// Disposition of an unentitled request from the policy's handling alone. A
+/// missing policy is indistinguishable from one that does not accept them.
+fn unentitled_disposition(approval: Option<&EphemeralApprovalPolicy>) -> Disposition {
+    match approval {
+        Some(approval) => request_disposition(Some(RequesterEntitlement::Unentitled), approval),
+        None => Disposition::Deny,
+    }
+}
+
+fn is_unentitled(request: &EphemeralAccessRequest) -> bool {
+    request.spec.entitlement == Some(RequesterEntitlement::Unentitled)
+}
+
+fn has_justification(request: &EphemeralAccessRequest) -> bool {
+    request
+        .spec
+        .justification
+        .as_deref()
+        .is_some_and(|justification| !justification.trim().is_empty())
+}
+
+/// Only a request that needs no approval may start applying at resolution.
+fn phase_after_resolution(
+    requirement: EphemeralApprovalRequirement,
+) -> EphemeralAccessRequestPhase {
+    match requirement {
+        EphemeralApprovalRequirement::NotRequired => EphemeralAccessRequestPhase::Applying,
+        EphemeralApprovalRequirement::Standard | EphemeralApprovalRequirement::Escalated => {
+            EphemeralAccessRequestPhase::PendingApproval
+        }
+    }
+}
+
+fn resolution_reason(requirement: EphemeralApprovalRequirement) -> &'static str {
+    match requirement {
+        EphemeralApprovalRequirement::Escalated => REASON_ESCALATED_APPROVAL_REQUIRED,
+        EphemeralApprovalRequirement::NotRequired | EphemeralApprovalRequirement::Standard => {
+            "Resolved"
+        }
+    }
+}
+
+/// The approval requirement a resolved request was resolved under.
+///
+/// An unentitled request is always escalated, whatever status says: the CRD
+/// refuses any other recorded value, and reading it this way keeps the
+/// controller fail-closed if that rule is ever absent. A request resolved by a
+/// controller that predates the field carries no requirement; for those the
+/// requirement is inferred from the phase and decision, as it was then.
+fn snapshot_requirement(
+    request: &EphemeralAccessRequest,
+    status: &EphemeralAccessRequestStatus,
+) -> EphemeralApprovalRequirement {
+    if is_unentitled(request) {
+        return EphemeralApprovalRequirement::Escalated;
+    }
+    status.approval_requirement.unwrap_or_else(|| {
+        if status.phase == EphemeralAccessRequestPhase::PendingApproval
+            || decision_condition(status, "Approved").is_some()
+            || decision_condition(status, "Denied").is_some()
+        {
+            EphemeralApprovalRequirement::Standard
+        } else {
+            EphemeralApprovalRequirement::NotRequired
+        }
+    })
+}
+
+/// Whether the policy now disposes of this request differently from the
+/// requirement it was resolved under, including by no longer accepting it.
+fn requirement_changed(
+    entitlement: Option<RequesterEntitlement>,
+    approval: &EphemeralApprovalPolicy,
+    snapshot: EphemeralApprovalRequirement,
+) -> bool {
+    request_disposition(entitlement, approval) != Disposition::Proceed(snapshot)
+}
+
+/// Check the recorded approval for a request that needs one.
+///
+/// The approval must attest to the resolved bundle and duration. An escalated
+/// request must also carry an approval that attests the escalation and was
+/// recorded by someone other than its requester.
+fn verify_approval(
+    request: &EphemeralAccessRequest,
+    status: &EphemeralAccessRequestStatus,
+    resolved: &ResolvedEphemeralAccess,
+    requirement: EphemeralApprovalRequirement,
+) -> Result<(), EphemeralError> {
+    let approved = decision_condition(status, "Approved").ok_or_else(|| {
+        EphemeralError::Invalid(
+            "a request that requires approval cannot apply without Approved=True".to_string(),
+        )
+    })?;
+    if approved.bundle_hash.as_deref() != Some(resolved.bundle_hash.as_str())
+        || approved.granted_duration.as_deref() != Some(resolved.granted_duration.as_str())
+    {
+        return Err(EphemeralError::Invalid(
+            "approval does not attest to the resolved bundle hash and duration".to_string(),
+        ));
+    }
+    if requirement == EphemeralApprovalRequirement::Escalated {
+        if approved.approval_requirement != Some(EphemeralApprovalRequirement::Escalated) {
+            return Err(EphemeralError::Invalid(
+                "approval of an escalated request must attest approvalRequirement Escalated"
+                    .to_string(),
+            ));
+        }
+        if status
+            .decided_by
+            .as_ref()
+            .is_none_or(|actor| actor.username == request.spec.requested_by.username)
+        {
+            return Err(EphemeralError::Invalid(
+                "an escalated request must be approved by an identity other than its requester"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a request that is applying or active may contribute memberships.
+///
+/// This is the last gate before SQL. A request from an unentitled requester,
+/// or one resolved as needing approval, contributes nothing unless it carries
+/// an approval that passes [`verify_approval`] for its resolved bundle.
+fn activation_is_approved(
+    request: &EphemeralAccessRequest,
+    status: &EphemeralAccessRequestStatus,
+    resolved: &ResolvedEphemeralAccess,
+) -> bool {
+    let requirement = if is_unentitled(request) {
+        Some(EphemeralApprovalRequirement::Escalated)
+    } else {
+        status.approval_requirement
+    };
+    match requirement {
+        None | Some(EphemeralApprovalRequirement::NotRequired) => true,
+        Some(requirement) => verify_approval(request, status, resolved, requirement).is_ok(),
+    }
+}
+
+/// Record the operator's denial of an unentitled request.
+///
+/// The decision vocabulary is the plan lifecycle's: a terminal condition and
+/// the actor that decided, written together. No bundle is resolved, so nothing
+/// about the policy is disclosed.
+fn mark_entitlement_denied(status: &mut EphemeralAccessRequestStatus, ended_at: String) {
+    set_condition(
+        &mut status.conditions,
+        access_condition(
+            "Denied",
+            true,
+            REASON_REQUESTER_NOT_ENTITLED,
+            ENTITLEMENT_DENIAL_MESSAGE,
+        ),
+    );
+    status.decided_by = Some(DecisionActor {
+        username: ENTITLEMENT_DENIAL_ACTOR.to_string(),
+        uid: None,
+        groups: Vec::new(),
+    });
+    status.ended_at = Some(ended_at);
+}
+
+/// Deny an unentitled request in one status write, then audit it.
+///
+/// Every entitlement denial takes this path with the same reason and message,
+/// whether the policy is missing or declines such requests.
+async fn deny_unentitled(
+    request: &EphemeralAccessRequest,
+    ctx: &OperatorContext,
+    status: &mut EphemeralAccessRequestStatus,
+) -> Result<Action, EphemeralError> {
+    mark_entitlement_denied(status, crate::crd::now_rfc3339());
+    transition_request(
+        request,
+        ctx,
+        status,
+        EphemeralAccessRequestPhase::Denied,
+        REASON_REQUESTER_NOT_ENTITLED,
+    )
+    .await?;
+    Ok(Action::await_change())
+}
+
+/// Delete entitlement denials beyond the retention bounds in this request's
+/// namespace, reading the request cache.
+async fn prune_entitlement_denials(
+    request: &EphemeralAccessRequest,
+    ctx: &OperatorContext,
+) -> Result<(), EphemeralError> {
+    let namespace = request.namespace().unwrap_or_else(|| "default".to_string());
+    let cached = ctx.request_index.in_namespace(&namespace).await?;
+    let evict = crate::request_retention::entitlement_denials_to_evict(
+        &cached,
+        ctx.entitlement_denial_retention,
+    );
+    if evict.is_empty() {
+        return Ok(());
+    }
+    let api: Api<EphemeralAccessRequest> = Api::namespaced(ctx.kube_client.clone(), &namespace);
+    for stale in evict {
+        // Selection read the cache. Pinning the delete to that exact copy
+        // makes the API server refuse when the request changed since (for
+        // example, it gained the keep label); the next pass judges it afresh.
+        let Some(params) = crate::request_retention::eviction_delete_params(&stale) else {
+            continue;
+        };
+        match api.delete(&stale.name_any(), &params).await {
+            Ok(_) => {}
+            Err(kube::Error::Api(error)) if error.code == 404 || error.code == 409 => continue,
+            Err(error) => return Err(error.into()),
+        }
+        ctx.observability.record_ephemeral_retention_deletion();
+        tracing::info!(
+            audit_event = "pgroles.ephemeral_access.retention",
+            request_name = %stale.name_any(),
+            request_uid = %stale.uid().unwrap_or_default(),
+            requester = %stale.spec.requested_by.username,
+            reason = REASON_REQUESTER_NOT_ENTITLED,
+            "deleted an entitlement denial beyond the retention bound"
+        );
+    }
+    Ok(())
+}
+
 async fn resolve_request(
     request: &EphemeralAccessRequest,
     ctx: &OperatorContext,
-) -> Result<(ResolvedEphemeralAccess, u64, EphemeralApprovalMode, bool), EphemeralError> {
+) -> Result<Resolution, EphemeralError> {
     let namespace = request
         .namespace()
         .ok_or_else(|| EphemeralError::Invalid("resource has no namespace".to_string()))?;
@@ -1076,15 +1460,20 @@ async fn resolve_request(
             )));
         }
     }
-    if !expanded_target
-        .roles
-        .iter()
-        .any(|role| role.name == request.spec.subject.role)
+    let resolving_existing_login = request
+        .status
+        .as_ref()
+        .and_then(|status| status.resolved_access.as_ref())
+        .is_some_and(|resolved| resolved.subject_mode == EphemeralSubjectMode::ExistingLogin);
+    // Allow an already resolved login to reach the bundle-change check when
+    // switching back to Declared, so an in-flight activation can clean up.
+    if policy.spec.subject_mode == EphemeralSubjectMode::Declared
+        && !resolving_existing_login
+        && !target_roles.contains_key(request.spec.subject.role.as_str())
     {
-        return Err(EphemeralError::Invalid(format!(
-            "subject role {} is not in the expanded target policy",
-            request.spec.subject.role
-        )));
+        return Err(EphemeralError::UndeclaredSubject(
+            request.spec.subject.role.clone(),
+        ));
     }
     let requested = match request
         .spec
@@ -1119,7 +1508,40 @@ async fn resolve_request(
             inherit: membership.inherit,
         })
         .collect::<Vec<_>>();
+    // Bind approvals to the database identity before recording a decision.
+    // A disappeared login changes an existing snapshot, so cancellation and
+    // cleanup must still be reachable on the second resolution.
+    let subject_oid = if policy.spec.subject_mode == EphemeralSubjectMode::ExistingLogin {
+        let pool = ctx
+            .get_or_create_pool(&namespace, &target.spec.connection)
+            .await
+            .map_err(Box::new)?;
+        let row = sqlx::query_as::<_, (i64, bool)>(
+            "SELECT oid::bigint, rolcanlogin FROM pg_catalog.pg_roles WHERE rolname::text = $1",
+        )
+        .bind(&request.spec.subject.role)
+        .fetch_optional(&pool)
+        .await
+        .map_err(ReconcileError::from)?;
+        match row {
+            Some((oid, true)) => Some(oid),
+            _ if resolving_existing_login => None,
+            None => {
+                return Err(EphemeralError::Invalid(
+                    "subject must already exist in PostgreSQL".into(),
+                ));
+            }
+            _ => {
+                return Err(EphemeralError::Invalid(
+                    "subject must be an existing PostgreSQL login".into(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
     let mut resolved = ResolvedEphemeralAccess {
+        subject_oid,
         access_policy_uid: policy.uid().unwrap_or_default(),
         access_policy_generation: policy.metadata.generation.unwrap_or(0),
         target_policy_uid: target.uid().unwrap_or_default(),
@@ -1128,6 +1550,7 @@ async fn resolve_request(
         granted_duration: format_duration(requested),
         bundle_encoding: EPHEMERAL_BUNDLE_ENCODING_V1.to_string(),
         bundle_hash: String::new(),
+        subject_mode: policy.spec.subject_mode,
         memberships,
     };
     resolved.bundle_hash = resolved.compute_bundle_hash();
@@ -1137,32 +1560,47 @@ async fn resolve_request(
         .and_then(|status| status.approval_expires_at.as_deref())
         .and_then(parse_timestamp)
         .unwrap_or(now_epoch_secs() + parse_duration(&policy.spec.pending_request_ttl)?.as_secs());
-    Ok((
+    Ok(Resolution {
         resolved,
-        pending_deadline,
-        policy.spec.approval.mode,
-        policy.spec.suspend || target.spec.suspend,
-    ))
+        approval_deadline: pending_deadline,
+        approval: policy.spec.approval.clone(),
+        suspended: policy.spec.suspend || target.spec.suspend,
+    })
 }
 
 async fn patch_request_status(
     request: &EphemeralAccessRequest,
     ctx: &OperatorContext,
     status: &EphemeralAccessRequestStatus,
-) -> Result<(), kube::Error> {
+) -> Result<EphemeralAccessRequestStatus, kube::Error> {
     let namespace = request.namespace().unwrap_or_else(|| "default".to_string());
     let api: Api<EphemeralAccessRequest> = Api::namespaced(ctx.kube_client.clone(), &namespace);
     let status_patch = request_status_patch_value(status);
-    api.patch_status(
-        &request.name_any(),
-        &PatchParams::apply("pgroles-operator"),
-        &Patch::Merge(serde_json::json!({
-            "metadata": { "resourceVersion": request.resource_version() },
-            "status": status_patch,
-        })),
-    )
-    .await?;
-    Ok(())
+    let stored = api
+        .patch_status(
+            &request.name_any(),
+            &PatchParams::apply("pgroles-operator"),
+            &Patch::Merge(serde_json::json!({
+                "metadata": { "resourceVersion": request.resource_version() },
+                "status": status_patch,
+            })),
+        )
+        .await?;
+    Ok(stored_status(stored, status))
+}
+
+/// The status the API server stored for a write, which is what audit records
+/// and Events must describe.
+///
+/// Admission may change what was sent: the reference policy replaces
+/// `decidedBy` with the authenticated writer, so the operator's reserved actor
+/// name becomes its ServiceAccount. `sent` is used only if the response
+/// carries no status at all.
+fn stored_status(
+    stored: EphemeralAccessRequest,
+    sent: &EphemeralAccessRequestStatus,
+) -> EphemeralAccessRequestStatus {
+    stored.status.unwrap_or_else(|| sent.clone())
 }
 
 fn request_status_patch_value(status: &EphemeralAccessRequestStatus) -> serde_json::Value {
@@ -1178,17 +1616,62 @@ fn request_status_patch_value(status: &EphemeralAccessRequestStatus) -> serde_js
     status_patch
 }
 
+async fn cancel_unresolved(
+    request: &EphemeralAccessRequest,
+    ctx: &OperatorContext,
+    status: &mut EphemeralAccessRequestStatus,
+    reason: &str,
+    message: &str,
+) -> Result<Action, EphemeralError> {
+    set_condition(
+        &mut status.conditions,
+        access_condition("Resolved", false, reason, message),
+    );
+    transition_request(
+        request,
+        ctx,
+        status,
+        EphemeralAccessRequestPhase::Cancelled,
+        reason,
+    )
+    .await?;
+    Ok(Action::await_change())
+}
+
+fn previously_undeclared(request: &EphemeralAccessRequest) -> bool {
+    let Some(condition) = request.status.as_ref().and_then(|status| {
+        status
+            .conditions
+            .iter()
+            .find(|c| c.condition_type == "Resolved" && c.status == "False")
+    }) else {
+        return false;
+    };
+    match condition.reason.as_deref() {
+        Some("SubjectNotDeclared") => true,
+        // Older controllers used InvalidRequest for every resolution error.
+        Some("InvalidRequest") => {
+            let rejection = EphemeralError::UndeclaredSubject(request.spec.subject.role.clone());
+            condition.message.as_deref() == Some(rejection.to_string().as_str())
+        }
+        _ => false,
+    }
+}
+
 async fn update_request_resolution_failure(
     request: &EphemeralAccessRequest,
     ctx: &OperatorContext,
+    reason: &str,
     message: &str,
 ) -> Result<Action, EphemeralError> {
     let mut status = request.status.clone().unwrap_or_default();
     status.last_error = Some(truncate_utf8(message, 4096));
-    let reason = if message.contains("suspended") {
-        "Suspended"
+    // Keep the admission boundary across intermediate retries, including
+    // the window before the new policy generation has been accepted.
+    let reason = if previously_undeclared(request) {
+        "SubjectNotDeclared"
     } else {
-        "InvalidRequest"
+        reason
     };
     set_condition(
         &mut status.conditions,
@@ -1220,8 +1703,27 @@ async fn transition_request(
     phase: EphemeralAccessRequestPhase,
     reason: &str,
 ) -> Result<(), EphemeralError> {
+    let previous = enter_phase(status, phase);
+    // Audit what was stored, not what was sent: admission can rewrite it.
+    *status = patch_request_status(request, ctx, status).await?;
+    audit_transition(request, ctx, Some(previous), status, reason);
+    publish_request_event_best_effort(request, ctx, status, reason).await;
+    Ok(())
+}
+
+/// Move `status` into `phase`, returning the phase it left.
+fn enter_phase(
+    status: &mut EphemeralAccessRequestStatus,
+    phase: EphemeralAccessRequestPhase,
+) -> EphemeralAccessRequestPhase {
     let previous = status.phase;
     status.phase = phase;
+    if !matches!(
+        phase,
+        EphemeralAccessRequestPhase::Active | EphemeralAccessRequestPhase::Applying
+    ) {
+        status.conditions.retain(|c| c.condition_type != CONFLICT);
+    }
     status.last_error = None;
     set_condition(
         &mut status.conditions,
@@ -1232,10 +1734,7 @@ async fn transition_request(
             "Request lifecycle is progressing normally",
         ),
     );
-    patch_request_status(request, ctx, status).await?;
-    audit_transition(request, ctx, Some(previous), status, reason);
-    publish_request_event_best_effort(request, ctx, status, reason).await;
-    Ok(())
+    previous
 }
 
 fn audit_transition(
@@ -1264,6 +1763,8 @@ fn audit_transition(
         requester = %request.spec.requested_by.username,
         requester_uid = %request.spec.requested_by.uid.as_deref().unwrap_or(""),
         requester_groups = ?request.spec.requested_by.groups,
+        entitlement = %request.spec.entitlement.map(|value| value.to_string()).unwrap_or_default(),
+        approval_requirement = %status.approval_requirement.map(|value| value.to_string()).unwrap_or_default(),
         decision,
         decision_maker = %decided_by.map(|actor| actor.username.as_str()).unwrap_or(""),
         decision_maker_uid = %decided_by.and_then(|actor| actor.uid.as_deref()).unwrap_or(""),
@@ -1357,13 +1858,135 @@ fn graph_membership_key(membership: &pgroles_core::model::MembershipEdge) -> Mem
     (membership.role.clone(), membership.member.clone())
 }
 
+/// An external login can disappear or be replaced independently of pgroles.
+/// Preserve its live edge during ordinary reconciliation, but leave all
+/// writes for that edge to the request controller.
+pub(crate) fn retain_live_unmanaged_memberships(
+    desired: &mut pgroles_core::model::RoleGraph,
+    current: &pgroles_core::model::RoleGraph,
+    overlays: &BTreeSet<pgroles_core::model::MembershipEdge>,
+) -> MembershipConflicts {
+    let mut conflicts = MembershipConflicts::default();
+    if overlays.is_empty() {
+        return conflicts;
+    }
+    let live: BTreeMap<_, _> = current
+        .memberships
+        .iter()
+        .map(|edge| ((edge.role.as_str(), edge.member.as_str()), edge))
+        .collect();
+    for edge in overlays {
+        if !desired.memberships.contains(edge) {
+            continue;
+        }
+        match live.get(&(edge.role.as_str(), edge.member.as_str())) {
+            None => {
+                desired.memberships.remove(edge);
+            }
+            Some(actual) if *actual != edge => {
+                conflicts.0.insert(graph_membership_key(edge), format!(
+                    "ExistingLogin membership {} -> {} conflicts with approved options: expected ADMIN {}, INHERIT {}; found ADMIN {}, INHERIT {}",
+                    edge.member, edge.role, edge.admin, edge.inherit, actual.admin, actual.inherit
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    conflicts
+}
+
+const CONFLICT: &str = "EphemeralMembershipConflict";
+
+#[derive(Default)]
+pub(crate) struct MembershipConflicts(BTreeMap<MembershipKey, String>);
+
+impl MembershipConflicts {
+    // Keep the real catalog graph for authority checks. Omitting just the
+    // desired edge would schedule a revoke in authoritative mode.
+    pub(crate) fn exclude_changes(&self, changes: &mut Vec<pgroles_core::diff::Change>) {
+        use pgroles_core::diff::Change;
+        if self.0.is_empty() {
+            return;
+        }
+        changes.retain(|change| match change {
+            Change::AddMember { role, member, .. }
+            | Change::RemoveMember { role, member, .. }
+            | Change::UpdateMemberOptions { role, member, .. } => {
+                !self.0.contains_key(&(role.clone(), member.clone()))
+            }
+            _ => true,
+        });
+    }
+
+    pub(crate) fn needs_update(&self, conditions: &[PolicyCondition]) -> bool {
+        conditions
+            .iter()
+            .find(|c| c.condition_type == CONFLICT)
+            .and_then(|c| c.message.as_ref())
+            != self.0.values().next()
+    }
+
+    pub(crate) fn report(&self, conditions: &mut Vec<PolicyCondition>) {
+        if let Some(message) = self.0.values().next() {
+            crate::crd::set_condition_in(
+                conditions,
+                PolicyCondition {
+                    condition_type: CONFLICT.into(),
+                    status: "True".into(),
+                    reason: Some("OptionsMismatch".into()),
+                    message: Some(message.clone()),
+                    last_transition_time: Some(crate::crd::now_rfc3339()),
+                },
+            );
+        } else {
+            conditions.retain(|c| c.condition_type != CONFLICT);
+        }
+    }
+
+    pub(crate) async fn report_requests(&self, ctx: &OperatorContext, overlay: &EphemeralOverlay) {
+        for (request, keys) in &overlay.owners {
+            let Some(status) = request.status.as_ref() else {
+                continue;
+            };
+            let message = keys.iter().find_map(|key| self.0.get(key));
+            let previous = status
+                .conditions
+                .iter()
+                .find(|c| c.condition_type == CONFLICT);
+            if previous.and_then(|c| c.message.as_ref()) == message {
+                continue;
+            }
+            let mut status = status.clone();
+            if let Some(message) = message {
+                set_condition(
+                    &mut status.conditions,
+                    access_condition(CONFLICT, true, "OptionsMismatch", message),
+                );
+            } else {
+                status.conditions.retain(|c| c.condition_type != CONFLICT);
+            }
+            if let Err(error) = patch_request_status(request, ctx, &status).await {
+                tracing::warn!(request = %request.name_any(), %error, "failed to report ephemeral membership conflict");
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct EphemeralOverlay {
+    owners: Vec<(EphemeralAccessRequest, Vec<MembershipKey>)>,
+    pub additional_roles: BTreeSet<String>,
+    pub existing_logins: BTreeSet<pgroles_core::model::MembershipEdge>,
+}
+
 /// Merge currently owned ephemeral edges into an ordinary policy's desired
 /// graph. Callers must hold both the in-process and PostgreSQL advisory locks.
 pub async fn compose_effective_graph(
     ctx: &OperatorContext,
+    pool: &sqlx::PgPool,
     policy: &PostgresPolicy,
     desired: &mut pgroles_core::model::RoleGraph,
-) -> Result<BTreeSet<String>, ReconcileError> {
+) -> Result<EphemeralOverlay, ReconcileError> {
     let namespace = policy.namespace().ok_or(ReconcileError::NoNamespace)?;
     // An absent UID must not degrade to an empty-string lookup key. That key
     // matches nothing, so the overlay would come back empty and authoritative
@@ -1394,6 +2017,7 @@ pub async fn compose_effective_graph(
         .map_err(Box::new)?;
     compose_effective_graph_from_resources(
         ctx,
+        pool,
         policy,
         desired,
         &requests,
@@ -1405,16 +2029,43 @@ pub async fn compose_effective_graph(
 
 async fn compose_effective_graph_from_resources(
     ctx: &OperatorContext,
+    pool: &sqlx::PgPool,
     policy: &PostgresPolicy,
     desired: &mut pgroles_core::model::RoleGraph,
     requests: &[EphemeralAccessRequest],
     scoped_plans: &[PostgresPolicyPlan],
     target_database_fingerprint: &str,
-) -> Result<BTreeSet<String>, ReconcileError> {
+) -> Result<EphemeralOverlay, ReconcileError> {
     let policy_uid = policy.uid().unwrap_or_default();
-    let mut additional_roles = BTreeSet::new();
+    let mut overlay = EphemeralOverlay::default();
     let mut overlays: BTreeMap<MembershipKey, pgroles_core::model::MembershipEdge> =
         BTreeMap::new();
+
+    // The immutable bundle records the name at approval. Only the OID
+    // follows a rename and distinguishes a replacement with the old name.
+    let oids: Vec<_> = requests
+        .iter()
+        .filter_map(|request| request.status.as_ref())
+        .filter(|status| {
+            matches!(
+                status.phase,
+                EphemeralAccessRequestPhase::Applying | EphemeralAccessRequestPhase::Active
+            )
+        })
+        .filter_map(|status| status.resolved_access.as_ref()?.subject_oid)
+        .collect();
+    let names: BTreeMap<i64, String> = if oids.is_empty() {
+        BTreeMap::new()
+    } else {
+        sqlx::query_as::<_, (i64, String)>(
+            "SELECT oid::bigint, rolname::text FROM pg_catalog.pg_roles WHERE oid::bigint = ANY($1)",
+        )
+        .bind(&oids)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect()
+    };
 
     for request in requests {
         let Some(status) = request.status.as_ref() else {
@@ -1449,9 +2100,27 @@ async fn compose_effective_graph_from_resources(
                 request.uid().unwrap_or_default(),
             )));
         }
-        for membership in &resolved.memberships {
+        let mut memberships = resolved.memberships.clone();
+        if let Some(oid) = resolved.subject_oid {
+            let Some(name) = names.get(&oid) else {
+                overlay.owners.push((request.clone(), Vec::new()));
+                continue;
+            };
+            for membership in &mut memberships {
+                membership.member.clone_from(name);
+            }
+        }
+        let mut owned = Vec::new();
+        for membership in &memberships {
             let missing_granted_role = !desired.roles.contains_key(&membership.role);
-            let missing_subject = !desired.roles.contains_key(&membership.member);
+            let declared_subject = desired.roles.contains_key(&membership.member);
+            let retiring_subject = policy
+                .spec
+                .retirements
+                .iter()
+                .any(|retirement| retirement.role == membership.member);
+            let missing_subject = retiring_subject
+                || (!declared_subject && resolved.subject_mode == EphemeralSubjectMode::Declared);
             if missing_granted_role || missing_subject {
                 let relationship = match (missing_granted_role, missing_subject) {
                     (true, true) => "granted role and subject",
@@ -1477,8 +2146,13 @@ async fn compose_effective_graph_from_resources(
                     membership.role
                 )));
             }
-            additional_roles.insert(membership.role.clone());
-            additional_roles.insert(membership.member.clone());
+            overlay.additional_roles.insert(membership.role.clone());
+            // Membership inspection starts from the granted role. Adding an
+            // undeclared login to the role scope would also inspect its ACLs
+            // and lifecycle, which this grant does not manage.
+            if declared_subject {
+                overlay.additional_roles.insert(membership.member.clone());
+            }
             let edge = pgroles_core::model::MembershipEdge {
                 role: membership.role.clone(),
                 member: membership.member.clone(),
@@ -1508,12 +2182,19 @@ async fn compose_effective_graph_from_resources(
                     edge.member, edge.role
                 )));
             }
+            if resolved.subject_mode == EphemeralSubjectMode::ExistingLogin {
+                owned.push(key.clone());
+                overlay.existing_logins.insert(edge.clone());
+            }
             overlays.insert(key, edge);
+        }
+        if resolved.subject_mode == EphemeralSubjectMode::ExistingLogin {
+            overlay.owners.push((request.clone(), owned));
         }
     }
     clear_role_retirement_blocked(&ctx.kube_client, policy).await?;
     desired.memberships.extend(overlays.into_values());
-    Ok(additional_roles)
+    Ok(overlay)
 }
 
 async fn list_scoped_plans(
@@ -1739,16 +2420,54 @@ async fn apply_scoped_memberships_under_lock(
         .map(|request| request.as_ref().clone())
         .collect();
     let scoped_plans = list_scoped_plans(&ctx.kube_client, &namespace, &target.name_any()).await?;
-    let mut additional_roles = compose_effective_graph_from_resources(
-        ctx,
-        target,
-        &mut durable,
-        &requests,
-        &scoped_plans,
-        database.target_fingerprint,
-    )
-    .await?;
-    for membership in &resolved.memberships {
+    // Retirement blocks durable reconciliation and new activations. It must
+    // never prevent cleanup, including cleanup of other requests on this target.
+    let mut additional_roles = if operation == ScopedPlanOperation::Activate {
+        compose_effective_graph_from_resources(
+            ctx,
+            database.pool,
+            target,
+            &mut durable,
+            &requests,
+            &scoped_plans,
+            database.target_fingerprint,
+        )
+        .await?
+        .additional_roles
+    } else {
+        BTreeSet::new()
+    };
+    let mut memberships = resolved.memberships.clone();
+    if let Some(oid) = resolved.subject_oid {
+        let name = sqlx::query_scalar::<_, String>(
+            "SELECT rolname::text FROM pg_catalog.pg_roles WHERE oid::bigint = $1",
+        )
+        .bind(oid)
+        .fetch_optional(database.pool)
+        .await
+        .map_err(ReconcileError::from)?;
+        match operation {
+            ScopedPlanOperation::Activate
+                if name.as_deref() != Some(&request.spec.subject.role) =>
+            {
+                return Err(EphemeralError::Invalid(
+                    "login changed after resolution".into(),
+                ));
+            }
+            ScopedPlanOperation::Revoke => {
+                // DROP ROLE removes its memberships. Never revoke from a
+                // replacement. Follow the original role across a rename.
+                let Some(name) = name else {
+                    return Ok(Vec::new());
+                };
+                for membership in &mut memberships {
+                    membership.member.clone_from(&name);
+                }
+            }
+            _ => {}
+        }
+    }
+    for membership in &memberships {
         additional_roles.insert(membership.role.clone());
         additional_roles.insert(membership.member.clone());
     }
@@ -1758,13 +2477,18 @@ async fn apply_scoped_memberships_under_lock(
         .any(|grant| grant.object.object_type == pgroles_core::manifest::ObjectType::Database);
     let inspect_config =
         pgroles_inspect::InspectConfig::from_expanded(&expanded, has_database_grants)
-            .with_additional_roles(additional_roles);
+            .with_additional_roles(additional_roles)
+            .for_memberships();
     let inspection = pgroles_inspect::inspect_with_diagnostics(database.pool, &inspect_config)
         .await
         .map_err(ReconcileError::from)?;
     let current = inspection.graph;
 
-    let request_keys: BTreeSet<_> = resolved.memberships.iter().map(membership_key).collect();
+    let subject = &memberships
+        .first()
+        .ok_or_else(|| EphemeralError::Invalid("empty access bundle".into()))?
+        .member;
+    let request_keys: BTreeSet<_> = memberships.iter().map(membership_key).collect();
     let current_by_key: BTreeMap<_, _> = current
         .memberships
         .iter()
@@ -1779,6 +2503,7 @@ async fn apply_scoped_memberships_under_lock(
         &requests,
         &scoped_plans,
         Some(request.uid().unwrap_or_default().as_str()),
+        resolved.subject_oid.map(|oid| (oid, subject.as_str())),
     );
     let request_has_activation_plan = scoped_plans
         .iter()
@@ -1788,7 +2513,7 @@ async fn apply_scoped_memberships_under_lock(
     let mut retained = Vec::new();
     match operation {
         ScopedPlanOperation::Activate => {
-            for membership in &resolved.memberships {
+            for membership in &memberships {
                 let key = membership_key(membership);
                 if !current.roles.contains_key(&membership.role)
                     || !current.roles.contains_key(&membership.member)
@@ -1797,6 +2522,28 @@ async fn apply_scoped_memberships_under_lock(
                         "membership roles {} and {} must already exist in PostgreSQL",
                         membership.member, membership.role
                     )));
+                }
+                if resolved.subject_mode == EphemeralSubjectMode::ExistingLogin {
+                    if !current
+                        .roles
+                        .get(&membership.member)
+                        .is_some_and(|role| role.login)
+                    {
+                        return Err(EphemeralError::Invalid(format!(
+                            "ephemeral access subject {} must be an existing PostgreSQL login",
+                            membership.member
+                        )));
+                    }
+                    if manifest
+                        .retirements
+                        .iter()
+                        .any(|retirement| retirement.role == membership.member)
+                    {
+                        return Err(EphemeralError::Invalid(format!(
+                            "ephemeral access subject {} is scheduled for retirement",
+                            membership.member
+                        )));
+                    }
                 }
                 if durable_by_key.contains_key(&key) {
                     return Err(EphemeralError::Invalid(format!(
@@ -1825,7 +2572,7 @@ async fn apply_scoped_memberships_under_lock(
             }
         }
         ScopedPlanOperation::Revoke => {
-            for membership in &resolved.memberships {
+            for membership in &memberships {
                 let key = membership_key(membership);
                 if durable_by_key.contains_key(&key) {
                     retained.push(membership.clone());
@@ -1891,7 +2638,32 @@ async fn apply_scoped_memberships_under_lock(
     {
         return Ok(retained);
     }
-    match crate::plan::execute_changes_in_transaction(database.pool, &changes, &sql_context).await {
+    let result: Result<_, ReconcileError> = async {
+        let mut tx = database.pool.begin().await?;
+        let count = crate::plan::execute_statements(&mut tx, &changes, &sql_context).await?;
+        // Provider DDL does not take the operator's advisory lock. Roll back
+        // a name-based GRANT or REVOKE if it targeted a different login.
+        if let Some(oid) = resolved.subject_oid {
+            let valid = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_catalog.pg_roles
+                 WHERE oid::bigint = $1 AND rolname::text = $2 AND (rolcanlogin OR $3))",
+            )
+            .bind(oid)
+            .bind(subject)
+            .bind(operation == ScopedPlanOperation::Revoke)
+            .fetch_one(tx.as_mut())
+            .await?;
+            if !valid {
+                return Err(ReconcileError::InvalidSpec(
+                    "ephemeral login changed during execution".into(),
+                ));
+            }
+        }
+        tx.commit().await?;
+        Ok(count)
+    }
+    .await;
+    match result {
         Ok(statements) => {
             finish_scoped_plan(ctx, &plan, PlanPhase::Applied, None).await?;
             tracing::info!(
@@ -1915,6 +2687,7 @@ fn active_owner_keys_from_resources(
     requests: &[EphemeralAccessRequest],
     scoped_plans: &[PostgresPolicyPlan],
     exclude_request_uid: Option<&str>,
+    login: Option<(i64, &str)>,
 ) -> BTreeSet<MembershipKey> {
     let target_uid = target.uid().unwrap_or_default();
     let mut keys = BTreeSet::new();
@@ -1940,8 +2713,24 @@ fn active_owner_keys_from_resources(
         {
             continue;
         }
-        if resolved.target_policy_uid == target_uid && resolved.has_valid_bundle_hash() {
-            keys.extend(resolved.memberships.iter().map(membership_key));
+        if resolved.target_policy_uid != target_uid || !resolved.has_valid_bundle_hash() {
+            continue;
+        }
+        if !activation_is_approved(request, status, resolved) {
+            continue;
+        }
+        match (login, resolved.subject_oid) {
+            (Some((oid, name)), Some(owner_oid)) => {
+                if oid == owner_oid {
+                    keys.extend(
+                        resolved
+                            .memberships
+                            .iter()
+                            .map(|edge| (edge.role.clone(), name.to_owned())),
+                    );
+                }
+            }
+            _ => keys.extend(resolved.memberships.iter().map(membership_key)),
         }
     }
     keys
@@ -2301,6 +3090,8 @@ mod tests {
             target_database_fingerprint: "sha256:database".into(),
             granted_duration: "30s".into(),
             bundle_encoding: crate::crd::EPHEMERAL_BUNDLE_ENCODING_V1.into(),
+            subject_mode: EphemeralSubjectMode::Declared,
+            subject_oid: None,
             bundle_hash: String::new(),
             memberships: vec![ResolvedEphemeralMembership {
                 role: "editor".into(),
@@ -2367,6 +3158,7 @@ mod tests {
             last_transition_time: Some("2026-08-11T00:00:00Z".into()),
             bundle_hash: Some("sha256:test".into()),
             granted_duration: Some("1800s".into()),
+            approval_requirement: None,
         }];
         set_condition(
             &mut conditions,
@@ -2402,6 +3194,7 @@ mod tests {
                 },
                 requested_duration: Some("30m".into()),
                 justification: Some("test".into()),
+                entitlement: None,
             },
         );
         request.metadata.namespace = Some("default".into());
@@ -2414,6 +3207,8 @@ mod tests {
             target_database_fingerprint: "sha256:database".into(),
             granted_duration: "1800s".into(),
             bundle_encoding: crate::crd::EPHEMERAL_BUNDLE_ENCODING_V1.into(),
+            subject_mode: EphemeralSubjectMode::Declared,
+            subject_oid: None,
             bundle_hash: "sha256:bundle".into(),
             memberships: Vec::new(),
         };
@@ -2489,5 +3284,662 @@ mod tests {
         assert!(!plan_authorizes_activation(
             &plan, &request, &resolved, true
         ));
+    }
+
+    fn approval_policy(
+        mode: EphemeralApprovalMode,
+        unentitled_requesters: UnentitledRequesterHandling,
+    ) -> EphemeralApprovalPolicy {
+        EphemeralApprovalPolicy {
+            mode,
+            unentitled_requesters,
+        }
+    }
+
+    #[test]
+    fn audit_describes_the_status_the_api_server_stored() {
+        let mut sent = EphemeralAccessRequestStatus::default();
+        mark_entitlement_denied(&mut sent, "2026-08-11T00:00:00Z".into());
+        assert_eq!(
+            sent.decided_by.as_ref().unwrap().username,
+            ENTITLEMENT_DENIAL_ACTOR
+        );
+
+        // Admission replaced the reserved actor with the authenticated writer.
+        let mut stored = request_with(Some(RequesterEntitlement::Unentitled));
+        let mut rewritten = sent.clone();
+        rewritten.decided_by = Some(actor(
+            "system:serviceaccount:pgroles-system:pgroles-operator",
+        ));
+        stored.status = Some(rewritten);
+        let audited = stored_status(stored, &sent);
+        assert_eq!(
+            audited.decided_by.unwrap().username,
+            "system:serviceaccount:pgroles-system:pgroles-operator"
+        );
+
+        // A response without a status falls back to what was sent.
+        let bare = request_with(Some(RequesterEntitlement::Unentitled));
+        assert_eq!(
+            stored_status(bare, &sent).decided_by.unwrap().username,
+            ENTITLEMENT_DENIAL_ACTOR
+        );
+    }
+
+    fn request_with(entitlement: Option<RequesterEntitlement>) -> EphemeralAccessRequest {
+        let mut request = EphemeralAccessRequest::new(
+            "request",
+            crate::crd::EphemeralAccessRequestSpec {
+                access_policy_ref: crate::crd::LocalObjectReference {
+                    name: "access".into(),
+                },
+                subject: crate::crd::EphemeralAccessSubject {
+                    role: "alice".into(),
+                },
+                requested_by: actor("requester@example.com"),
+                requested_duration: Some("30m".into()),
+                justification: Some("incident 42".into()),
+                entitlement,
+            },
+        );
+        request.metadata.namespace = Some("default".into());
+        request.metadata.uid = Some("request-uid".into());
+        request
+    }
+
+    fn canonical_resolved() -> ResolvedEphemeralAccess {
+        let mut resolved = ResolvedEphemeralAccess {
+            access_policy_uid: "access-uid".into(),
+            access_policy_generation: 1,
+            target_policy_uid: "target-uid".into(),
+            target_policy_generation: 1,
+            target_database_fingerprint: "sha256:database".into(),
+            granted_duration: "1800s".into(),
+            bundle_encoding: crate::crd::EPHEMERAL_BUNDLE_ENCODING_V1.into(),
+            subject_mode: EphemeralSubjectMode::Declared,
+            subject_oid: None,
+            bundle_hash: String::new(),
+            memberships: vec![ResolvedEphemeralMembership {
+                role: "readonly".into(),
+                member: "alice".into(),
+                inherit: true,
+            }],
+        };
+        resolved.bundle_hash = resolved.compute_bundle_hash();
+        resolved
+    }
+
+    fn actor(username: &str) -> DecisionActor {
+        DecisionActor {
+            username: username.into(),
+            uid: None,
+            groups: Vec::new(),
+        }
+    }
+
+    /// Status of a resolved request. When `decided_by` is given it carries an
+    /// approval by that identity which attests the bundle, the duration, and
+    /// the recorded requirement.
+    fn resolved_status(
+        phase: EphemeralAccessRequestPhase,
+        requirement: Option<EphemeralApprovalRequirement>,
+        decided_by: Option<&str>,
+    ) -> EphemeralAccessRequestStatus {
+        let resolved = canonical_resolved();
+        let mut status = EphemeralAccessRequestStatus {
+            phase,
+            approval_requirement: requirement,
+            ..Default::default()
+        };
+        if let Some(username) = decided_by {
+            status.conditions.push(EphemeralAccessCondition {
+                condition_type: "Approved".into(),
+                status: "True".into(),
+                reason: Some("ApprovedByTest".into()),
+                message: None,
+                last_transition_time: Some("2026-08-11T00:00:00Z".into()),
+                bundle_hash: Some(resolved.bundle_hash.clone()),
+                granted_duration: Some(resolved.granted_duration.clone()),
+                approval_requirement: requirement,
+            });
+            status.decided_by = Some(actor(username));
+        }
+        status.resolved_access = Some(resolved);
+        status
+    }
+
+    const ALL_MODES: [EphemeralApprovalMode; 2] = [
+        EphemeralApprovalMode::Automatic,
+        EphemeralApprovalMode::Required,
+    ];
+    const ALL_HANDLINGS: [UnentitledRequesterHandling; 2] = [
+        UnentitledRequesterHandling::Reject,
+        UnentitledRequesterHandling::RequireApproval,
+    ];
+    const ESCALATED: EphemeralApprovalRequirement = EphemeralApprovalRequirement::Escalated;
+    const STANDARD: EphemeralApprovalRequirement = EphemeralApprovalRequirement::Standard;
+    const NOT_REQUIRED: EphemeralApprovalRequirement = EphemeralApprovalRequirement::NotRequired;
+    const UNENTITLED: Option<RequesterEntitlement> = Some(RequesterEntitlement::Unentitled);
+    const ENTITLED: Option<RequesterEntitlement> = Some(RequesterEntitlement::Entitled);
+
+    #[test]
+    fn entitled_requests_follow_the_approval_mode_whatever_the_unentitled_handling() {
+        // A request with no recorded entitlement is handled as entitled.
+        for entitlement in [ENTITLED, None] {
+            for handling in ALL_HANDLINGS {
+                assert_eq!(
+                    request_disposition(
+                        entitlement,
+                        &approval_policy(EphemeralApprovalMode::Automatic, handling)
+                    ),
+                    Disposition::Proceed(NOT_REQUIRED),
+                    "{entitlement:?} + Automatic + {handling:?}"
+                );
+                assert_eq!(
+                    request_disposition(
+                        entitlement,
+                        &approval_policy(EphemeralApprovalMode::Required, handling)
+                    ),
+                    Disposition::Proceed(STANDARD),
+                    "{entitlement:?} + Required + {handling:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unentitled_requests_follow_the_unentitled_handling_whatever_the_approval_mode() {
+        for mode in ALL_MODES {
+            assert_eq!(
+                request_disposition(
+                    UNENTITLED,
+                    &approval_policy(mode, UnentitledRequesterHandling::Reject)
+                ),
+                Disposition::Deny,
+                "Unentitled + {mode:?} + Reject"
+            );
+            // In particular an Automatic policy must never yield NotRequired
+            // for an unentitled requester.
+            assert_eq!(
+                request_disposition(
+                    UNENTITLED,
+                    &approval_policy(mode, UnentitledRequesterHandling::RequireApproval)
+                ),
+                Disposition::Proceed(ESCALATED),
+                "Unentitled + {mode:?} + RequireApproval"
+            );
+        }
+    }
+
+    #[test]
+    fn unentitled_handling_defaults_to_reject() {
+        let approval: EphemeralApprovalPolicy =
+            serde_json::from_value(serde_json::json!({"mode": "Automatic"})).unwrap();
+        assert_eq!(
+            approval.unentitled_requesters,
+            UnentitledRequesterHandling::Reject
+        );
+        assert_eq!(
+            request_disposition(UNENTITLED, &approval),
+            Disposition::Deny
+        );
+    }
+
+    #[test]
+    fn a_missing_policy_disposes_of_an_unentitled_request_like_a_declining_one() {
+        assert_eq!(unentitled_disposition(None), Disposition::Deny);
+        for mode in ALL_MODES {
+            assert_eq!(
+                unentitled_disposition(Some(&approval_policy(
+                    mode,
+                    UnentitledRequesterHandling::Reject
+                ))),
+                unentitled_disposition(None)
+            );
+            assert_eq!(
+                unentitled_disposition(Some(&approval_policy(
+                    mode,
+                    UnentitledRequesterHandling::RequireApproval
+                ))),
+                Disposition::Proceed(ESCALATED)
+            );
+        }
+    }
+
+    #[test]
+    fn an_entitlement_denial_is_a_complete_attributed_decision() {
+        let mut status = EphemeralAccessRequestStatus::default();
+        mark_entitlement_denied(&mut status, "2026-08-11T00:00:00Z".into());
+        let previous = enter_phase(&mut status, EphemeralAccessRequestPhase::Denied);
+
+        assert_eq!(previous, EphemeralAccessRequestPhase::Pending);
+        assert_eq!(status.phase, EphemeralAccessRequestPhase::Denied);
+        let denied = decision_condition(&status, "Denied").expect("Denied=True");
+        assert_eq!(denied.reason.as_deref(), Some("RequesterNotEntitled"));
+        assert_eq!(denied.message.as_deref(), Some(ENTITLEMENT_DENIAL_MESSAGE));
+        assert_eq!(
+            status
+                .decided_by
+                .as_ref()
+                .map(|actor| actor.username.as_str()),
+            Some("system:pgroles-operator(requester-entitlement)")
+        );
+        assert_eq!(status.ended_at.as_deref(), Some("2026-08-11T00:00:00Z"));
+        // Nothing about the policy is resolved or disclosed, and the operator
+        // never records an approval.
+        assert!(status.resolved_access.is_none());
+        assert!(status.approval_requirement.is_none());
+        assert!(status.activated_at.is_none());
+        assert!(decision_condition(&status, "Approved").is_none());
+        assert!(
+            !status
+                .conditions
+                .iter()
+                .any(|condition| condition.condition_type == "Resolved")
+        );
+    }
+
+    #[test]
+    fn the_entitlement_denial_message_does_not_reveal_whether_the_policy_exists() {
+        // One constant serves both the missing-policy and declining-policy
+        // paths, so it must commit to neither.
+        assert!(ENTITLEMENT_DENIAL_MESSAGE.contains("does not exist or does not accept"));
+        let mut missing = EphemeralAccessRequestStatus::default();
+        let mut declining = EphemeralAccessRequestStatus::default();
+        mark_entitlement_denied(&mut missing, "2026-08-11T00:00:00Z".into());
+        mark_entitlement_denied(&mut declining, "2026-08-11T00:00:00Z".into());
+        let strip_time = |status: &mut EphemeralAccessRequestStatus| {
+            for condition in &mut status.conditions {
+                condition.last_transition_time = None;
+            }
+        };
+        strip_time(&mut missing);
+        strip_time(&mut declining);
+        assert_eq!(
+            serde_json::to_value(&missing).unwrap(),
+            serde_json::to_value(&declining).unwrap()
+        );
+    }
+
+    #[test]
+    fn only_a_request_needing_no_approval_starts_applying_at_resolution() {
+        assert_eq!(
+            phase_after_resolution(NOT_REQUIRED),
+            EphemeralAccessRequestPhase::Applying
+        );
+        assert_eq!(
+            phase_after_resolution(STANDARD),
+            EphemeralAccessRequestPhase::PendingApproval
+        );
+        assert_eq!(
+            phase_after_resolution(ESCALATED),
+            EphemeralAccessRequestPhase::PendingApproval
+        );
+        assert_eq!(resolution_reason(ESCALATED), "EscalatedApprovalRequired");
+        assert_eq!(resolution_reason(STANDARD), "Resolved");
+        assert_eq!(resolution_reason(NOT_REQUIRED), "Resolved");
+    }
+
+    #[test]
+    fn unentitled_detection_and_justification_are_exact() {
+        assert!(is_unentitled(&request_with(UNENTITLED)));
+        assert!(!is_unentitled(&request_with(ENTITLED)));
+        assert!(!is_unentitled(&request_with(None)));
+
+        let mut request = request_with(None);
+        assert!(has_justification(&request));
+        request.spec.justification = Some("  \n".into());
+        assert!(!has_justification(&request));
+        request.spec.justification = None;
+        assert!(!has_justification(&request));
+    }
+
+    #[test]
+    fn recorded_requirement_is_the_snapshot_and_legacy_requests_infer_it() {
+        let entitled = request_with(ENTITLED);
+        // A recorded requirement wins over what the phase would suggest.
+        assert_eq!(
+            snapshot_requirement(
+                &entitled,
+                &resolved_status(EphemeralAccessRequestPhase::Applying, Some(STANDARD), None)
+            ),
+            STANDARD
+        );
+        assert_eq!(
+            snapshot_requirement(
+                &entitled,
+                &resolved_status(
+                    EphemeralAccessRequestPhase::PendingApproval,
+                    Some(NOT_REQUIRED),
+                    None
+                )
+            ),
+            NOT_REQUIRED
+        );
+        // Resolved by a controller that predates the field.
+        let legacy = request_with(None);
+        assert_eq!(
+            snapshot_requirement(
+                &legacy,
+                &resolved_status(EphemeralAccessRequestPhase::Applying, None, None)
+            ),
+            NOT_REQUIRED
+        );
+        assert_eq!(
+            snapshot_requirement(
+                &legacy,
+                &resolved_status(EphemeralAccessRequestPhase::PendingApproval, None, None)
+            ),
+            STANDARD
+        );
+        assert_eq!(
+            snapshot_requirement(
+                &legacy,
+                &resolved_status(
+                    EphemeralAccessRequestPhase::Applying,
+                    None,
+                    Some("approver@example.com")
+                )
+            ),
+            STANDARD
+        );
+        let mut denied = resolved_status(EphemeralAccessRequestPhase::Applying, None, None);
+        denied
+            .conditions
+            .push(access_condition("Denied", true, "DeniedByTest", "no"));
+        assert_eq!(snapshot_requirement(&legacy, &denied), STANDARD);
+    }
+
+    #[test]
+    fn an_unentitled_request_is_escalated_whatever_status_records() {
+        let unentitled = request_with(UNENTITLED);
+        for recorded in [None, Some(NOT_REQUIRED), Some(STANDARD), Some(ESCALATED)] {
+            assert_eq!(
+                snapshot_requirement(
+                    &unentitled,
+                    &resolved_status(EphemeralAccessRequestPhase::Applying, recorded, None)
+                ),
+                ESCALATED,
+                "recorded {recorded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_policy_change_that_alters_the_disposition_is_detected() {
+        let escalating = approval_policy(
+            EphemeralApprovalMode::Automatic,
+            UnentitledRequesterHandling::RequireApproval,
+        );
+        let automatic = approval_policy(
+            EphemeralApprovalMode::Automatic,
+            UnentitledRequesterHandling::Reject,
+        );
+        let required = approval_policy(
+            EphemeralApprovalMode::Required,
+            UnentitledRequesterHandling::Reject,
+        );
+        assert!(!requirement_changed(UNENTITLED, &escalating, ESCALATED));
+        // The policy stopped accepting unentitled requesters while one waited.
+        assert!(requirement_changed(UNENTITLED, &automatic, ESCALATED));
+
+        assert!(!requirement_changed(ENTITLED, &automatic, NOT_REQUIRED));
+        assert!(requirement_changed(ENTITLED, &required, NOT_REQUIRED));
+        assert!(!requirement_changed(ENTITLED, &required, STANDARD));
+        assert!(requirement_changed(ENTITLED, &automatic, STANDARD));
+        // Changing only how unentitled requesters are handled does not disturb
+        // an entitled request.
+        assert!(!requirement_changed(None, &escalating, NOT_REQUIRED));
+    }
+
+    #[test]
+    fn approval_must_attest_to_the_resolved_bundle_and_duration() {
+        let request = request_with(ENTITLED);
+        let resolved = canonical_resolved();
+
+        let unapproved =
+            resolved_status(EphemeralAccessRequestPhase::Applying, Some(STANDARD), None);
+        assert!(verify_approval(&request, &unapproved, &resolved, STANDARD).is_err());
+
+        let approved = resolved_status(
+            EphemeralAccessRequestPhase::Applying,
+            Some(STANDARD),
+            Some("approver@example.com"),
+        );
+        assert!(verify_approval(&request, &approved, &resolved, STANDARD).is_ok());
+
+        let mut other_hash = approved.clone();
+        other_hash.conditions[0].bundle_hash = Some("sha256:other".into());
+        assert!(verify_approval(&request, &other_hash, &resolved, STANDARD).is_err());
+
+        let mut other_duration = approved.clone();
+        other_duration.conditions[0].granted_duration = Some("3600s".into());
+        assert!(verify_approval(&request, &other_duration, &resolved, STANDARD).is_err());
+
+        let mut not_true = approved.clone();
+        not_true.conditions[0].status = "False".into();
+        assert!(verify_approval(&request, &not_true, &resolved, STANDARD).is_err());
+
+        // An ordinary approval need not attest a requirement.
+        let mut unattested = approved.clone();
+        unattested.conditions[0].approval_requirement = None;
+        assert!(verify_approval(&request, &unattested, &resolved, STANDARD).is_ok());
+    }
+
+    #[test]
+    fn an_escalated_approval_must_attest_the_escalation() {
+        let request = request_with(UNENTITLED);
+        let resolved = canonical_resolved();
+        let approved = resolved_status(
+            EphemeralAccessRequestPhase::PendingApproval,
+            Some(ESCALATED),
+            Some("approver@example.com"),
+        );
+        assert!(verify_approval(&request, &approved, &resolved, ESCALATED).is_ok());
+
+        // What a tool unaware of escalation would write.
+        for attested in [None, Some(STANDARD), Some(NOT_REQUIRED)] {
+            let mut unaware = approved.clone();
+            unaware.conditions[0].approval_requirement = attested;
+            assert!(
+                verify_approval(&request, &unaware, &resolved, ESCALATED).is_err(),
+                "attested {attested:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_escalated_request_cannot_be_approved_by_its_requester() {
+        let request = request_with(UNENTITLED);
+        let resolved = canonical_resolved();
+
+        let by_self = resolved_status(
+            EphemeralAccessRequestPhase::PendingApproval,
+            Some(ESCALATED),
+            Some("requester@example.com"),
+        );
+        let error = verify_approval(&request, &by_self, &resolved, ESCALATED)
+            .expect_err("self-approval must be refused");
+        assert!(matches!(error, EphemeralError::Invalid(_)), "{error}");
+
+        // An approval with no recorded decision maker proves nothing.
+        let mut anonymous = resolved_status(
+            EphemeralAccessRequestPhase::PendingApproval,
+            Some(ESCALATED),
+            Some("approver@example.com"),
+        );
+        anonymous.decided_by = None;
+        assert!(verify_approval(&request, &anonymous, &resolved, ESCALATED).is_err());
+
+        // Self-approval stays permitted for an ordinary approval.
+        let own_standard = resolved_status(
+            EphemeralAccessRequestPhase::PendingApproval,
+            Some(STANDARD),
+            Some("requester@example.com"),
+        );
+        assert!(
+            verify_approval(&request_with(ENTITLED), &own_standard, &resolved, STANDARD).is_ok()
+        );
+    }
+
+    fn activation_plan_for(
+        request: &EphemeralAccessRequest,
+        bundle_hash: &str,
+    ) -> PostgresPolicyPlan {
+        let mut plan = PostgresPolicyPlan::new(
+            "activation",
+            PostgresPolicyPlanSpec {
+                policy_ref: PolicyPlanRef {
+                    name: "target".into(),
+                },
+                policy_generation: 1,
+                reconciliation_mode: crate::crd::CrdReconciliationMode::Authoritative,
+                owned_roles: Vec::new(),
+                owned_schemas: Vec::new(),
+                managed_database_identity: "default/database".into(),
+                origin: Some(PlanOrigin {
+                    kind: "EphemeralAccessRequest".into(),
+                    name: request.name_any(),
+                    uid: request.uid().unwrap_or_default(),
+                    content_digest: None,
+                    content_digest_encoding: None,
+                    policy_uid: None,
+                    base_content_digest: None,
+                }),
+                scope: Some(PlanScope {
+                    kind: "MembershipBundle".into(),
+                    operation: ScopedPlanOperation::Activate,
+                    bundle_hash: bundle_hash.into(),
+                }),
+            },
+        );
+        plan.metadata.owner_references = request.controller_owner_ref(&()).map(|owner| vec![owner]);
+        plan.status = Some(PostgresPolicyPlanStatus {
+            phase: PlanPhase::Applied,
+            ..Default::default()
+        });
+        plan
+    }
+
+    /// Membership keys the overlay takes from one request that is `Applying`
+    /// with a valid, request-owned activation plan.
+    fn overlay_keys(
+        entitlement: Option<RequesterEntitlement>,
+        status: EphemeralAccessRequestStatus,
+    ) -> BTreeSet<MembershipKey> {
+        let mut target = PostgresPolicy::new(
+            "target",
+            serde_json::from_value(serde_json::json!({
+                "connection": {"secretRef": {"name": "database"}},
+            }))
+            .expect("minimal PostgresPolicy spec"),
+        );
+        target.metadata.uid = Some("target-uid".into());
+        let mut request = request_with(entitlement);
+        let bundle_hash = status
+            .resolved_access
+            .as_ref()
+            .expect("resolved")
+            .bundle_hash
+            .clone();
+        request.status = Some(status);
+        let plan = activation_plan_for(&request, &bundle_hash);
+        active_owner_keys_from_resources(&target, &[request], &[plan], None, None)
+    }
+
+    fn granted() -> BTreeSet<MembershipKey> {
+        BTreeSet::from([("readonly".to_string(), "alice".to_string())])
+    }
+
+    #[test]
+    fn overlay_admits_requests_that_need_no_approval() {
+        for entitlement in [None, ENTITLED] {
+            // Resolved by a controller that predates the requirement.
+            assert_eq!(
+                overlay_keys(
+                    entitlement,
+                    resolved_status(EphemeralAccessRequestPhase::Applying, None, None)
+                ),
+                granted()
+            );
+            assert_eq!(
+                overlay_keys(
+                    entitlement,
+                    resolved_status(
+                        EphemeralAccessRequestPhase::Applying,
+                        Some(NOT_REQUIRED),
+                        None
+                    )
+                ),
+                granted()
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_refuses_unapproved_requests_that_need_approval() {
+        // An unentitled request reaching Applying without an approval is the
+        // state a faulty controller would produce. It grants nothing, whatever
+        // requirement status claims.
+        for recorded in [None, Some(NOT_REQUIRED), Some(STANDARD), Some(ESCALATED)] {
+            assert!(
+                overlay_keys(
+                    UNENTITLED,
+                    resolved_status(EphemeralAccessRequestPhase::Applying, recorded, None)
+                )
+                .is_empty(),
+                "recorded {recorded:?}"
+            );
+        }
+
+        let approved = resolved_status(
+            EphemeralAccessRequestPhase::Applying,
+            Some(ESCALATED),
+            Some("approver@example.com"),
+        );
+        assert_eq!(overlay_keys(UNENTITLED, approved.clone()), granted());
+
+        // An approval for a different bundle does not count.
+        let mut other_hash = approved.clone();
+        other_hash.conditions[0].bundle_hash = Some("sha256:other".into());
+        assert!(overlay_keys(UNENTITLED, other_hash).is_empty());
+
+        // Nor one that does not attest the escalation.
+        let mut unattested = approved;
+        unattested.conditions[0].approval_requirement = None;
+        assert!(overlay_keys(UNENTITLED, unattested).is_empty());
+
+        // Nor the requester's own approval.
+        assert!(
+            overlay_keys(
+                UNENTITLED,
+                resolved_status(
+                    EphemeralAccessRequestPhase::Applying,
+                    Some(ESCALATED),
+                    Some("requester@example.com")
+                )
+            )
+            .is_empty()
+        );
+
+        // The same gate holds for an entitled request on a Required policy.
+        assert!(
+            overlay_keys(
+                ENTITLED,
+                resolved_status(EphemeralAccessRequestPhase::Applying, Some(STANDARD), None)
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            overlay_keys(
+                ENTITLED,
+                resolved_status(
+                    EphemeralAccessRequestPhase::Applying,
+                    Some(STANDARD),
+                    Some("approver@example.com")
+                )
+            ),
+            granted()
+        );
     }
 }

@@ -47,9 +47,11 @@ impl Drop for Cleanup {
                     "fgr_delegate2",
                     "fgr_owner",
                 ] {
-                    let _ = pool.execute(format!("DROP OWNED BY {role}").as_str()).await;
                     let _ = pool
-                        .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                        .execute(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role}")))
+                        .await;
+                    let _ = pool
+                        .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                         .await;
                 }
             }
@@ -238,7 +240,7 @@ impl Drop for MembershipCleanup {
             if let Ok(pool) = PgPool::connect(&database_url()).await {
                 for role in ["fgrm_exec", "fgrm_alice", "fgrm_grantor", "fgrm_reader"] {
                     let _ = pool
-                        .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                        .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                         .await;
                 }
             }
@@ -261,7 +263,7 @@ fn preflight_names_membership_grantors_the_executor_lacks() {
             .expect("failed to connect");
         for role in ["fgrm_exec", "fgrm_alice", "fgrm_grantor", "fgrm_reader"] {
             let _ = pool
-                .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                 .await;
         }
         pool.execute(
@@ -352,7 +354,7 @@ impl Drop for GapCleanup {
             if let Ok(pool) = PgPool::connect(&database_url()).await {
                 for role in ["gap_exec", "gap_alice", "gap_grantor", "gap_reader"] {
                     let _ = pool
-                        .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                        .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                         .await;
                 }
             }
@@ -385,7 +387,7 @@ fn preflight_flags_grantor_paths_the_plan_itself_removes() {
         }
         for role in ["gap_exec", "gap_alice", "gap_grantor", "gap_reader"] {
             let _ = pool
-                .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                 .await;
         }
         pool.execute(

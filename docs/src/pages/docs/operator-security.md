@@ -34,7 +34,10 @@ goes through a plan; `configmaps` stores plan SQL above the inline size limit.
 The `manage` verb is a logical permission with no built-in meaning: admission
 policy uses it to authorize operator-owned request lifecycle changes without
 hard-coding a service account identity, which is why the operator holds it
-while holding neither `use` nor `approve`. See
+while holding none of `use`, `approve`, or `approve-unentitled`. Through
+`manage` it can record a denial on a request whose requester lacks `use`; it
+can never approve one. `delete` on requests is also how it prunes its own
+oldest entitlement denials. See
 [securing ephemeral access](/docs/ephemeral-access-security).
 
 The Helm chart creates the role, its binding, and the ServiceAccount

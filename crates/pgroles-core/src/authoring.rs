@@ -233,12 +233,22 @@ fn diagnostic_from_manifest_error(yaml: &str, error: ManifestError) -> PolicyDia
         ManifestError::DatabaseGrantMissingName => {
             ("database_grant_missing_name", Some("grants"), None)
         }
+        ManifestError::InvalidGrantTarget { .. } => ("invalid_grant_target", Some("grants"), None),
+        ManifestError::IncompleteGrantTarget { .. } => {
+            ("incomplete_grant_target", Some("grants"), None)
+        }
         ManifestError::PredefinedRoleNotExternal { .. } => {
             ("predefined_role_not_external", Some("roles"), None)
         }
         ManifestError::ExclusiveMembershipOnManagedRole { .. } => (
             "exclusive_membership_on_managed_role",
             Some("memberships"),
+            None,
+        ),
+        ManifestError::UndeclaredGrantee { .. } => ("undeclared_grantee", Some("grants"), None),
+        ManifestError::UndeclaredDefaultPrivilegeGrantee { .. } => (
+            "undeclared_default_privilege_grantee",
+            Some("default_privileges"),
             None,
         ),
     };
@@ -252,9 +262,40 @@ fn diagnostic_from_manifest_error(yaml: &str, error: ManifestError) -> PolicyDia
 }
 
 fn precise_manifest_error_path(yaml: &str, error: &ManifestError) -> Option<String> {
-    let ManifestError::ExclusiveMembershipOnManagedRole { role } = error else {
-        return None;
-    };
+    match error {
+        ManifestError::ExclusiveMembershipOnManagedRole { role } => {
+            exclusive_membership_path(yaml, role)
+        }
+        ManifestError::UndeclaredGrantee { role, .. } => {
+            let manifest = parse_manifest(yaml).ok()?;
+            let index = manifest
+                .grants
+                .iter()
+                .position(|grant| grant.role == *role)?;
+            Some(manifest_path(yaml, &format!("grants[{index}].role")))
+        }
+        ManifestError::UndeclaredDefaultPrivilegeGrantee { role, .. } => {
+            let manifest = parse_manifest(yaml).ok()?;
+            manifest
+                .default_privileges
+                .iter()
+                .enumerate()
+                .find_map(|(index, default_priv)| {
+                    let grant_index = default_priv
+                        .grant
+                        .iter()
+                        .position(|grant| grant.role.as_deref() == Some(role.as_str()))?;
+                    Some(manifest_path(
+                        yaml,
+                        &format!("default_privileges[{index}].grant[{grant_index}].role"),
+                    ))
+                })
+        }
+        _ => None,
+    }
+}
+
+fn exclusive_membership_path(yaml: &str, role: &str) -> Option<String> {
     let manifest = parse_manifest(yaml).ok()?;
     let indexes = manifest
         .memberships
@@ -712,6 +753,16 @@ mod tests {
                 "roles:\n  - name: team\nmemberships:\n  - role: team\n    exclusive: true\n    members: []\n",
                 "exclusive_membership_on_managed_role",
                 "memberships[0].exclusive",
+            ),
+            (
+                "roles:\n  - name: app\ngrants:\n  - role: app\n    privileges: [CONNECT]\n    object: {type: database, name: db}\n  - role: reader\n    privileges: [CONNECT]\n    object: {type: database, name: db}\n",
+                "undeclared_grantee",
+                "grants[1].role",
+            ),
+            (
+                "roles:\n  - name: app\ndefault_privileges:\n  - owner: app\n    schema: s\n    grant:\n      - role: app\n        privileges: [SELECT]\n        on_type: table\n      - role: reader\n        privileges: [SELECT]\n        on_type: table\n",
+                "undeclared_default_privilege_grantee",
+                "default_privileges[0].grant[1].role",
             ),
         ];
 

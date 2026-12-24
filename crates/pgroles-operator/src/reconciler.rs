@@ -11,6 +11,7 @@
 //! 2. **PostgreSQL advisory lock** — [`crate::advisory::try_acquire`] prevents
 //!    concurrent operations across multiple operator replicas.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,6 +50,7 @@ const TRANSIENT_BACKOFF_MAX_SECS: u64 = 300;
 /// SQLSTATE returned by PostgreSQL for insufficient privileges.
 const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
 const SQLSTATE_INVALID_SCHEMA_NAME: &str = "3F000";
+const SQLSTATE_WRONG_OBJECT_TYPE: &str = "42809";
 const SQLSTATE_UNDEFINED_TABLE: &str = "42P01";
 const SQLSTATE_UNDEFINED_FUNCTION: &str = "42883";
 const SQLSTATE_UNDEFINED_OBJECT: &str = "42704";
@@ -170,13 +172,6 @@ pub enum ReconcileError {
 
     #[error("approval digest error: {0}")]
     ApprovalDigest(#[from] pgroles_core::approval::ApprovalDigestError),
-
-    #[error(
-        "policy references objects that do not exist in target database: {0}. Either create \
-         the missing objects, remove them from the policy, or verify the policy is pointing at \
-         the intended database."
-    )]
-    MissingDatabaseObjects(String),
 
     #[error("{0}")]
     UnsatisfiableWildcardGrant(String),
@@ -368,6 +363,7 @@ where
 #[derive(Debug, Default)]
 struct ParentHandoff {
     overlay_edges: Vec<pgroles_core::model::MembershipEdge>,
+    existing_login_edges: BTreeSet<pgroles_core::model::MembershipEdge>,
     target_identity: Option<pgroles_core::approval::TargetIdentity>,
 }
 
@@ -380,6 +376,10 @@ pub(crate) struct ResolvedPassword {
     /// materialized only once the plan is about to execute, so a plan that is
     /// never approved leaves no credential behind (#181).
     pub(crate) pending_materialization: Option<PendingGeneratedSecret>,
+    /// Set when the password came from an existing generated Secret that the
+    /// policy trusts but has not pinned by UID yet. Like materialization, the
+    /// pin is written only by the active policy's apply or in-sync paths.
+    pub(crate) pending_pin: Option<PendingSecretPin>,
 }
 
 // Manual so `{:?}` can never print the password: the derived form would.
@@ -389,6 +389,7 @@ impl std::fmt::Debug for ResolvedPassword {
             .field("cleartext", &"[redacted]")
             .field("source_version", &self.source_version)
             .field("pending_materialization", &self.pending_materialization)
+            .field("pending_pin", &self.pending_pin)
             .finish()
     }
 }
@@ -399,8 +400,21 @@ impl ResolvedPassword {
             cleartext,
             source_version,
             pending_materialization: None,
+            pending_pin: None,
         }
     }
+}
+
+/// A trusted generated Secret whose UID the policy should record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingSecretPin {
+    pub(crate) role: String,
+    pub(crate) secret_name: String,
+    pub(crate) uid: String,
+    /// Trusted only through `adoptExistingSecret`. Such a pin is written
+    /// only when the plan applying the adopted password executes, so manual
+    /// approval still gates which Secret a role ends up bound to.
+    pub(crate) adopted: bool,
 }
 
 /// Everything needed to create a generated-password Secret at execution time.
@@ -661,7 +675,6 @@ fn retry_class_for_reconcile_error(error: &ReconcileError) -> RetryClass {
         | ReconcileError::ManifestExpansion(_)
         | ReconcileError::InvalidInterval(_, _)
         | ReconcileError::InvalidSpec(_)
-        | ReconcileError::MissingDatabaseObjects(_)
         | ReconcileError::UnsatisfiableWildcardGrant(_)
         | ReconcileError::ExecutorAuthority(_)
         | ReconcileError::ConflictingPolicy(_)
@@ -745,7 +758,8 @@ fn inspect_error_is_non_transient(error: &pgroles_inspect::InspectError) -> bool
             routine_target_is_invalid(source) || sqlx_error_is_non_transient(source)
         }
         pgroles_inspect::InspectError::ConflictingRoutineRules { .. }
-        | pgroles_inspect::InspectError::UnresolvedRoutine { .. } => true,
+        | pgroles_inspect::InspectError::UnresolvedRoutine { .. }
+        | pgroles_inspect::InspectError::UnresolvedTargets(_) => true,
         // A scope the shared snapshot never read: a programming error in the
         // caller, not something a retry can fix.
         pgroles_inspect::InspectError::ScopeNotCovered(_)
@@ -764,6 +778,9 @@ enum SqlErrorKind {
     /// (SQLSTATE 3F000, 42P01, 42883, 42704). Typically a policy/environment
     /// mismatch that needs operator action.
     MissingDatabaseObject,
+    /// A statement names an object of another kind (SQLSTATE 42809). Planning
+    /// rejects these, so reaching apply means the object was replaced since.
+    WrongObjectType,
     /// Everything else — retry with exponential backoff.
     Transient,
 }
@@ -779,6 +796,7 @@ fn classify_sqlx_error(error: &sqlx::Error) -> SqlErrorKind {
         | Some(SQLSTATE_UNDEFINED_TABLE)
         | Some(SQLSTATE_UNDEFINED_FUNCTION)
         | Some(SQLSTATE_UNDEFINED_OBJECT) => SqlErrorKind::MissingDatabaseObject,
+        Some(SQLSTATE_WRONG_OBJECT_TYPE) => SqlErrorKind::WrongObjectType,
         _ => SqlErrorKind::Transient,
     }
 }
@@ -799,102 +817,6 @@ fn next_transient_failure_count(resource: &PostgresPolicy) -> u32 {
 fn slow_retry_delay(resource: &PostgresPolicy) -> Duration {
     parse_interval(&resource.spec.interval)
         .unwrap_or_else(|_| Duration::from_secs(DEFAULT_REQUEUE_SECS))
-}
-
-/// Collect every schema name referenced by an expanded manifest.
-///
-/// Covers schema-type grants (where the schema is in `object.name`), grants on
-/// objects within a schema (where the schema is in `object.schema`), and
-/// default privileges (which always carry a schema).
-fn referenced_schema_names(
-    expanded: &pgroles_core::manifest::ExpandedManifest,
-) -> std::collections::BTreeSet<String> {
-    let mut names: std::collections::BTreeSet<String> = expanded
-        .schemas
-        .iter()
-        .map(|schema| schema.name.clone())
-        .collect();
-    for grant in &expanded.grants {
-        if grant.object.object_type == pgroles_core::manifest::ObjectType::Schema
-            && let Some(name) = &grant.object.name
-        {
-            names.insert(name.clone());
-        }
-        if let Some(schema) = &grant.object.schema {
-            names.insert(schema.clone());
-        }
-    }
-    for dp in &expanded.default_privileges {
-        if let Some(schema) = &dp.schema {
-            names.insert(schema.clone());
-        }
-        if let Some(spec) = &dp.scope
-            && let Some(schema) = &spec.schema
-        {
-            names.insert(schema.clone());
-        }
-    }
-    names
-}
-
-fn declared_schema_names(
-    expanded: &pgroles_core::manifest::ExpandedManifest,
-) -> std::collections::BTreeSet<String> {
-    expanded
-        .schemas
-        .iter()
-        .map(|schema| schema.name.clone())
-        .collect()
-}
-
-/// Pre-flight check: ensure every schema referenced by the policy exists in
-/// the target database. Returns [`ReconcileError::MissingDatabaseObjects`]
-/// listing the missing schemas if any are absent.
-/// Returns true for PostgreSQL system schemas that always exist but are
-/// excluded from [`pgroles_inspect::fetch_existing_schemas`].
-fn is_system_schema(name: &str) -> bool {
-    name.starts_with("pg_") || name == "information_schema"
-}
-
-/// Pre-flight check: ensure every schema referenced by the policy exists in
-/// the target database. Returns [`ReconcileError::MissingDatabaseObjects`]
-/// listing the missing schemas if any are absent.
-///
-/// System schemas (`pg_*`, `information_schema`) are excluded from the check
-/// since they always exist but are filtered out of the inspect query.
-pub(crate) async fn validate_referenced_schemas_exist(
-    pool: &sqlx::PgPool,
-    expanded: &pgroles_core::manifest::ExpandedManifest,
-) -> Result<(), ReconcileError> {
-    let referenced = externally_required_schema_names(expanded);
-    if referenced.is_empty() {
-        return Ok(());
-    }
-    let existing = pgroles_inspect::fetch_existing_schemas(pool).await?;
-    let missing: Vec<String> = referenced
-        .into_iter()
-        .filter(|name| !existing.contains(name))
-        .collect();
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        let formatted = missing
-            .iter()
-            .map(|name| format!("schema \"{name}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        Err(ReconcileError::MissingDatabaseObjects(formatted))
-    }
-}
-
-fn externally_required_schema_names(
-    expanded: &pgroles_core::manifest::ExpandedManifest,
-) -> std::collections::BTreeSet<String> {
-    let declared = declared_schema_names(expanded);
-    referenced_schema_names(expanded)
-        .into_iter()
-        .filter(|name| !is_system_schema(name) && !declared.contains(name))
-        .collect()
 }
 
 /// Apply reconciliation — the main "ensure desired state" logic.
@@ -968,6 +890,7 @@ async fn reconcile_apply(
                 "ConflictingPolicy" => ctx.observability.record_policy_conflict(),
                 "ApplyFailed"
                 | "MissingDatabaseObject"
+                | "InvalidObjectTarget"
                 | "UnsatisfiableWildcardGrant"
                 | "ExecutorAuthority" => ctx.observability.record_apply_result("error"),
                 _ => {}
@@ -1219,18 +1142,51 @@ async fn reconcile_apply_inner(
         .map_err(|err| ReconcileError::InvalidSpec(err.to_string()))?;
 
     let ownership = spec.ownership_claims()?;
+
+    // Get a database pool.
+    //
+    // This is the connection probe: a bad URL, refused TCP connection, or
+    // failed authentication surfaces here as `ContextError::DatabaseConnect`,
+    // which the outer error handler in `reconcile_apply` translates into a
+    // `Ready=False/DatabaseConnectionFailed` status update. We do this BEFORE
+    // taking the in-process lock so multiple policies sharing the same
+    // `database_identity` can all observe a connection failure in parallel,
+    // instead of serializing on the lock and starving each other under
+    // sustained bad-credentials conditions.
+    //
+    // It also precedes conflict detection, which needs the server to say
+    // which database the connection actually reached.
+    let pool = ctx
+        .get_or_create_pool(&namespace, &spec.connection)
+        .await
+        .map_err(Box::new)?;
+
+    tracing::debug!(name, namespace, "database pool ready");
+
+    let resolved_target = resolve_database_target(&pool, identity).await?;
+
+    // Recorded before peers are listed: when two policies on one database
+    // start together, each writes its target before reading the other's, so
+    // at least one of them sees the overlap.
     update_status(ctx, resource, |status| {
         status.managed_database_identity = Some(identity.as_str().to_string());
-        status.owned_roles = ownership.roles.iter().cloned().collect();
+        status.resolved_database_target = resolved_target.clone();
+        status.owned_roles = ownership.lifecycle_roles.iter().cloned().collect();
         status.owned_schemas = ownership.schemas.iter().cloned().collect();
     })
     .await?;
 
     tracing::debug!(name, namespace, "ownership claims recorded");
 
-    if let Some(conflict_message) =
-        detect_policy_conflict(ctx, resource, identity, &ownership).await?
-    {
+    let peers = list_policies(ctx).await?;
+    let peer_roles = roles_named_by_peers(resource, identity, resolved_target.as_ref(), &peers);
+    if let Some(conflict_message) = detect_policy_conflict_in_list(
+        resource,
+        identity,
+        resolved_target.as_ref(),
+        &ownership,
+        peers,
+    ) {
         update_status(ctx, resource, |status| {
             status.set_condition(ready_condition(
                 false,
@@ -1277,23 +1233,6 @@ async fn reconcile_apply_inner(
         );
     }
     let desired = pgroles_core::model::RoleGraph::from_expanded(&expanded, default_owner)?;
-
-    // 4. Get a database pool.
-    //
-    // This is the connection probe: a bad URL, refused TCP connection, or
-    // failed authentication surfaces here as `ContextError::DatabaseConnect`,
-    // which the outer error handler in `reconcile_apply` translates into a
-    // `Ready=False/DatabaseConnectionFailed` status update. We do this BEFORE
-    // taking the in-process lock so multiple policies sharing the same
-    // `database_identity` can all observe a connection failure in parallel,
-    // instead of serializing on the lock and starving each other under
-    // sustained bad-credentials conditions.
-    let pool = ctx
-        .get_or_create_pool(&namespace, &spec.connection)
-        .await
-        .map_err(Box::new)?;
-
-    tracing::debug!(name, namespace, "database pool ready");
 
     // 5. Acquire the in-process per-database lock for the DDL phase.
     //
@@ -1344,6 +1283,7 @@ async fn reconcile_apply_inner(
         &name,
         &namespace,
         identity,
+        peer_roles,
         &mut handoff,
     )
     .await;
@@ -1368,6 +1308,7 @@ async fn reconcile_apply_inner(
                     identity,
                     target_identity,
                     overlay_edges: &handoff.overlay_edges,
+                    existing_login_edges: &handoff.existing_login_edges,
                     gate: crate::candidate::parent_gate(parent_outcome, actionable.is_some()),
                 };
                 // Candidates written earlier in the pass hold current results,
@@ -1461,6 +1402,7 @@ async fn apply_under_lock(
     name: &str,
     namespace: &str,
     identity: &DatabaseIdentity,
+    peer_roles: BTreeSet<String>,
     handoff: &mut ParentHandoff,
 ) -> Result<(Action, ReconcileOutcome), ReconcileError> {
     // 5a. Resolve the identity of the database actually on the other end of
@@ -1545,7 +1487,8 @@ async fn apply_under_lock(
     // ordinary reconcile waits for the lock.
     let mut effective_desired = desired.clone();
     let ephemeral_roles =
-        crate::ephemeral::compose_effective_graph(ctx, resource, &mut effective_desired).await?;
+        crate::ephemeral::compose_effective_graph(ctx, pool, resource, &mut effective_desired)
+            .await?;
     // The overlay itself, as edges: everything the composition added that the
     // policy does not declare. This is the input to the candidate
     // overlay-overlap rule (ADR-001 Decision 6).
@@ -1564,7 +1507,8 @@ async fn apply_under_lock(
                     .iter()
                     .map(|retirement| retirement.role.clone()),
             )
-            .with_additional_roles(ephemeral_roles);
+            .with_additional_roles(ephemeral_roles.additional_roles.iter().cloned())
+            .reporting_undeclared_access(peer_roles);
     let inspection = pgroles_inspect::inspect_with_diagnostics(pool, &inspect_config).await?;
     ctx.observability.record_inspection(&inspection.stats);
     // Unsatisfiable wildcard grants mean the desired state cannot be reliably
@@ -1583,13 +1527,26 @@ async fn apply_under_lock(
             "detected column-level grant pgroles does not manage"
         );
     }
+    report_undeclared_access(ctx, resource, &inspection.diagnostics.undeclared_grantees).await?;
     let current = inspection.graph;
-
-    // 6b. Pre-flight: validate that every schema referenced by the policy
-    // exists in the target database. This turns a mid-transaction
-    // `schema "X" does not exist` failure into a clear spec/environment
-    // mismatch error before we issue any DDL.
-    validate_referenced_schemas_exist(pool, expanded).await?;
+    let conflicts = crate::ephemeral::retain_live_unmanaged_memberships(
+        &mut effective_desired,
+        &current,
+        &ephemeral_roles.existing_logins,
+    );
+    conflicts.report_requests(ctx, &ephemeral_roles).await;
+    handoff.existing_login_edges = ephemeral_roles.existing_logins;
+    if conflicts.needs_update(
+        resource
+            .status
+            .as_ref()
+            .map_or(&[], |s| s.conditions.as_slice()),
+    ) {
+        update_status(ctx, resource, |status| {
+            conflicts.report(&mut status.conditions)
+        })
+        .await?;
+    }
 
     // 7. Compute diff, filter by reconciliation mode, then inject password
     // changes resolved from Kubernetes Secrets.
@@ -1615,6 +1572,7 @@ async fn apply_under_lock(
         reconciliation_mode,
     );
 
+    conflicts.exclude_changes(&mut changes);
     let plan_warnings = plan_advisory_warnings(
         manifest,
         expanded,
@@ -1631,6 +1589,7 @@ async fn apply_under_lock(
         .record_processing_phase("diff", diff_started.elapsed());
 
     let resolved_passwords = resolve_passwords_from_secrets(ctx, resource, namespace).await?;
+    pin_trusted_generated_secrets(ctx, resource, namespace, &resolved_passwords, false).await?;
     let (password_changes, mut applied_password_source_versions) =
         select_password_changes(&changes, &resolved_passwords, resource.status.as_ref());
     if !password_changes.is_empty() {
@@ -1694,7 +1653,11 @@ async fn apply_under_lock(
     let summary = summarize_changes(&changes);
     ctx.observability
         .record_processing_phase("summary", summary_started.elapsed());
-    let sql_ctx = detect_sql_context(pool, &inspect_config).await?;
+    let sql_ctx = detect_sql_context(pool, &inspect_config)
+        .await?
+        .with_implicit_membership_grantor(
+            pgroles_inspect::implicit_membership_grantor(pool, &changes).await?,
+        );
 
     let effective_approval = resource.spec.effective_approval();
 
@@ -2927,7 +2890,7 @@ pub(crate) async fn resolve_passwords_for_roles(
                 let existing = crate::password::get_generated_secret(
                     ctx.kube_client.clone(),
                     namespace,
-                    &resource.name_any(),
+                    resource,
                     &role_spec.name,
                     gen_spec,
                 )
@@ -2936,7 +2899,41 @@ pub(crate) async fn resolve_passwords_for_roles(
 
                 let entry = match existing {
                     Some(existing) => {
-                        ResolvedPassword::existing(existing.password, existing.source_version)
+                        let pending_pin = (existing.trust != crate::password::SecretTrust::Pinned)
+                            .then(|| PendingSecretPin {
+                                role: role_spec.name.clone(),
+                                secret_name: crate::password::generated_secret_name(
+                                    &resource.name_any(),
+                                    &role_spec.name,
+                                    gen_spec,
+                                ),
+                                uid: existing.uid.clone(),
+                                adopted: existing.trust == crate::password::SecretTrust::Adopted,
+                            });
+                        // Adoption trusts whatever Secret sits at the name, so
+                        // say which one, by UID, where a reviewer will see it
+                        // before approving the plan that applies its password.
+                        if warn_on_missing
+                            && let Some(pin) = pending_pin.as_ref().filter(|pin| pin.adopted)
+                        {
+                            emit_policy_warning(
+                                ctx,
+                                resource,
+                                "AdoptingGeneratedSecret",
+                                "PasswordGeneration",
+                                format!(
+                                    "role \"{}\" will use the password in existing Secret \
+                                     \"{}\" (uid {}) because adoptExistingSecret is set; \
+                                     remove the flag once the plan applies",
+                                    pin.role, pin.secret_name, pin.uid
+                                ),
+                            )
+                            .await;
+                        }
+                        ResolvedPassword {
+                            pending_pin,
+                            ..ResolvedPassword::existing(existing.password, existing.source_version)
+                        }
                     }
                     None => {
                         let secret_name = crate::password::generated_secret_name(
@@ -2986,6 +2983,7 @@ pub(crate) async fn resolve_passwords_for_roles(
                                 role: role_spec.name.clone(),
                                 spec: gen_spec.clone(),
                             }),
+                            pending_pin: None,
                         }
                     }
                 };
@@ -3073,6 +3071,44 @@ fn recorded_source_version_was_real(resource: &PostgresPolicy, role: &str, senti
         .is_some_and(|recorded| recorded != sentinel)
 }
 
+/// Record the UID of trusted but unpinned generated Secrets the active policy
+/// resolved, so each stays trusted after the reason it was first trusted (a
+/// status record from before pinning, a creation commitment, or an
+/// `adoptExistingSecret` opt-in) goes away.
+///
+/// Secrets the policy's own records vouch for are pinned on every reconcile
+/// of the active policy, whatever its approval mode or whether anything
+/// changed: pinning them changes no password. Adopted Secrets are pinned only
+/// when `include_adopted` is set, by the execution of an approved plan.
+///
+/// Never called while previewing a candidate: a candidate's spec must not be
+/// able to pin a Secret for its parent.
+async fn pin_trusted_generated_secrets(
+    ctx: &OperatorContext,
+    resource: &PostgresPolicy,
+    namespace: &str,
+    resolved_passwords: &std::collections::BTreeMap<String, ResolvedPassword>,
+    include_adopted: bool,
+) -> Result<(), ReconcileError> {
+    for pin in resolved_passwords
+        .values()
+        .filter_map(|resolved| resolved.pending_pin.as_ref())
+        .filter(|pin| include_adopted || !pin.adopted)
+    {
+        crate::password::pin_generated_secret_uid(
+            &ctx.kube_client,
+            namespace,
+            &resource.name_any(),
+            &pin.role,
+            &pin.secret_name,
+            &pin.uid,
+        )
+        .await
+        .map_err(Box::new)?;
+    }
+    Ok(())
+}
+
 /// Create the Kubernetes Secrets for generated passwords that planning left
 /// unmaterialized, immediately before the approved plan executes.
 ///
@@ -3081,10 +3117,12 @@ fn recorded_source_version_was_real(resource: &PostgresPolicy, role: &str, senti
 /// adopts and applies; the reverse order could commit a password to the
 /// database that exists nowhere else.
 ///
-/// `ensure_generated_secret` is create-or-read, so a Secret written concurrently
-/// by another replica wins. When it does, the plan's `SetPassword` verifier is
-/// rebuilt from the Secret's cleartext so the database matches what the Secret
-/// hands to applications.
+/// A new Secret holds the password the plan was computed from, and its UID is
+/// pinned on the policy before any SQL runs. `ensure_generated_secret` fails
+/// the current apply on a create collision, so no race winner's contents reach
+/// SQL; the retry uses that Secret only if the policy trusts it. When a trusted
+/// Secret already existed, the plan's `SetPassword` verifier is rebuilt from
+/// its cleartext so the database matches what the Secret hands to applications.
 ///
 /// The returned source versions replace the planning-time `:missing` sentinels
 /// in `applied_password_source_versions`, so the status records the version the
@@ -3098,6 +3136,8 @@ async fn materialize_pending_generated_secrets(
     changes: &mut [pgroles_core::diff::Change],
     applied_password_source_versions: &mut std::collections::BTreeMap<String, String>,
 ) -> Result<(), ReconcileError> {
+    pin_trusted_generated_secrets(ctx, resource, namespace, resolved_passwords, true).await?;
+
     for resolved in resolved_passwords.values() {
         let Some(pending) = &resolved.pending_materialization else {
             continue;
@@ -3109,6 +3149,7 @@ async fn materialize_pending_generated_secrets(
             resource,
             &pending.role,
             &pending.spec,
+            &resolved.cleartext,
         )
         .await
         .map_err(Box::new)?;
@@ -3129,12 +3170,13 @@ async fn materialize_pending_generated_secrets(
             .insert(pending.role.clone(), materialized.source_version.clone());
 
         if materialized.password != resolved.cleartext {
-            // Another writer created the Secret first. The plan's verifier was
-            // computed from the password we generated, which nothing will ever
-            // read — set the database from the Secret's password instead.
+            // A trusted Secret appeared between planning and execution, for
+            // example one left by an earlier apply that stopped before SQL.
+            // Nothing will ever read the password this plan generated, so set
+            // the database from the Secret's password instead.
             tracing::info!(
                 role = %pending.role,
-                "generated Secret already existed at execution time; \
+                "trusted generated Secret already existed at execution time; \
                  rebuilding password change from its contents"
             );
             let verifier = pgroles_core::scram::compute_verifier(
@@ -3645,6 +3687,43 @@ fn apply_mode_deprecation_condition(resource: &PostgresPolicy, status: &mut Post
     status.set_condition(crate::crd::mode_value_deprecated_condition());
 }
 
+/// Publish the roles found holding undeclared access, writing status only when
+/// the finding changed.
+async fn report_undeclared_access(
+    ctx: &OperatorContext,
+    resource: &PostgresPolicy,
+    grantees: &[pgroles_inspect::UndeclaredGrantee],
+) -> Result<(), ReconcileError> {
+    for grantee in grantees {
+        tracing::warn!(policy = %resource.name_any(), "undeclared role {grantee}");
+    }
+    let found = (!grantees.is_empty()).then(|| crate::crd::undeclared_access_condition(grantees));
+    let recorded = resource
+        .status
+        .as_ref()
+        .and_then(|status| {
+            status
+                .conditions
+                .iter()
+                .find(|c| c.condition_type == crate::crd::CONDITION_UNDECLARED_ACCESS)
+        })
+        .and_then(|condition| condition.message.as_ref());
+    if recorded
+        == found
+            .as_ref()
+            .and_then(|condition| condition.message.as_ref())
+    {
+        return Ok(());
+    }
+    update_status(ctx, resource, |status| match found {
+        Some(condition) => status.set_condition(condition),
+        None => status
+            .conditions
+            .retain(|c| c.condition_type != crate::crd::CONDITION_UNDECLARED_ACCESS),
+    })
+    .await
+}
+
 /// Keep additive mode's ignored security assertions visible on every status
 /// written for the policy, and clear the condition as soon as the combination
 /// no longer applies.
@@ -3678,29 +3757,71 @@ fn clear_stale_approval_ignored_condition(
     }
 }
 
-async fn detect_policy_conflict(
-    ctx: &OperatorContext,
-    resource: &PostgresPolicy,
+/// Ask the server which database this connection reached.
+///
+/// Read-only and lock-free. `None` when the server reports nothing that
+/// identifies it beyond a database name; conflict detection then falls back to
+/// comparing connection identities alone.
+async fn resolve_database_target(
+    pool: &sqlx::PgPool,
     identity: &DatabaseIdentity,
-    ownership: &crate::crd::OwnershipClaims,
-) -> Result<Option<String>, ReconcileError> {
+) -> Result<Option<crate::crd::ResolvedDatabaseTarget>, ReconcileError> {
+    let system_identifier = pgroles_inspect::detect_system_identifier(pool).await?;
+    let endpoint = pgroles_inspect::detect_server_endpoint(pool).await?;
+    Ok(crate::crd::ResolvedDatabaseTarget::from_server(
+        identity,
+        system_identifier.as_deref(),
+        &endpoint,
+    ))
+}
+
+async fn list_policies(ctx: &OperatorContext) -> Result<Vec<PostgresPolicy>, ReconcileError> {
     let api: Api<PostgresPolicy> = match &ctx.watch_namespace {
         Some(namespace) => Api::namespaced(ctx.kube_client.clone(), namespace),
         None => Api::all(ctx.kube_client.clone()),
     };
-    let policies = bounded_k8s_call("list PostgresPolicy", api.list(&Default::default())).await?;
+    Ok(
+        bounded_k8s_call("list PostgresPolicy", api.list(&Default::default()))
+            .await?
+            .items,
+    )
+}
 
-    Ok(detect_policy_conflict_in_list(
-        resource,
-        identity,
-        ownership,
-        policies.into_iter(),
-    ))
+/// Roles that other policies on the same database name. Their access is
+/// somebody's decision, so this policy does not report it as undeclared. A
+/// suspended or observing policy still declares its roles.
+fn roles_named_by_peers(
+    resource: &PostgresPolicy,
+    identity: &DatabaseIdentity,
+    resolved_target: Option<&crate::crd::ResolvedDatabaseTarget>,
+    policies: &[PostgresPolicy],
+) -> BTreeSet<String> {
+    let this = (resource.namespace(), resource.name_any());
+    policies
+        .iter()
+        .filter(|other| (other.namespace(), other.name_any()) != this)
+        .filter(|other| {
+            other.namespace().is_some_and(|namespace| {
+                crate::crd::targets_same_database(
+                    identity,
+                    resolved_target,
+                    &DatabaseIdentity::from_connection(&namespace, &other.spec.connection),
+                    other
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.resolved_database_target.as_ref()),
+                )
+            })
+        })
+        .filter_map(|other| other.spec.ownership_claims().ok())
+        .flat_map(|claims| claims.referenced_roles)
+        .collect()
 }
 
 fn detect_policy_conflict_in_list(
     resource: &PostgresPolicy,
     identity: &DatabaseIdentity,
+    resolved_target: Option<&crate::crd::ResolvedDatabaseTarget>,
     ownership: &crate::crd::OwnershipClaims,
     policies: impl IntoIterator<Item = PostgresPolicy>,
 ) -> Option<String> {
@@ -3718,10 +3839,34 @@ fn detect_policy_conflict_in_list(
             continue;
         }
 
-        let other_identity = DatabaseIdentity::from_connection(&other_ns, &other.spec.connection);
-        if &other_identity != identity {
+        // A peer that never executes SQL, or is suspended, cannot undo
+        // anything. It runs this check itself before it next applies.
+        if other.spec.suspend || other.spec.mode.never_executes() {
             continue;
         }
+
+        let other_identity = DatabaseIdentity::from_connection(&other_ns, &other.spec.connection);
+        let other_resolved = other
+            .status
+            .as_ref()
+            .and_then(|status| status.resolved_database_target.as_ref());
+        let shared = if crate::crd::targets_same_database(
+            identity,
+            resolved_target,
+            &other_identity,
+            other_resolved,
+        ) {
+            crate::crd::SharedTarget::Database
+        } else if crate::crd::targets_same_server(
+            identity,
+            resolved_target,
+            &other_identity,
+            other_resolved,
+        ) {
+            crate::crd::SharedTarget::Server
+        } else {
+            continue;
+        };
 
         if let Err(error) = other.spec.validate_password_specs(&other_name) {
             tracing::warn!(
@@ -3745,9 +3890,25 @@ fn detect_policy_conflict_in_list(
                 continue;
             }
         };
-        if ownership.overlaps(&other_ownership) {
-            let overlap = ownership.overlap_summary(&other_ownership);
-            conflicts.push(format!("{other_ns}/{other_name} ({overlap})"));
+        let reasons = ownership.conflicts_on(&other_ownership, shared);
+        if !reasons.is_empty() {
+            let overlap = reasons.join("; ");
+            if &other_identity == identity {
+                conflicts.push(format!("{other_ns}/{other_name} ({overlap})"));
+            } else if shared == crate::crd::SharedTarget::Database {
+                // Reached through a different Secret or namespace; name it, or
+                // the reader cannot see why the two count as one database.
+                conflicts.push(format!(
+                    "{other_ns}/{other_name} via {} ({overlap})",
+                    other_identity.as_str()
+                ));
+            } else {
+                conflicts.push(format!(
+                    "{other_ns}/{other_name} via {}, on another database of the same server \
+                     ({overlap})",
+                    other_identity.as_str()
+                ));
+            }
         }
     }
 
@@ -3755,7 +3916,7 @@ fn detect_policy_conflict_in_list(
         None
     } else {
         Some(format!(
-            "policy ownership overlaps with {} on database target {}",
+            "policy conflicts with {} on database target {}",
             conflicts.join(", "),
             identity.as_str()
         ))
@@ -3806,6 +3967,18 @@ impl ReconcileError {
             ReconcileError::Inspect(error) => match error {
                 pgroles_inspect::InspectError::ConflictingRoutineRules { .. } => "ValidationFailed",
                 pgroles_inspect::InspectError::UnresolvedRoutine { .. } => "InvalidRoutineTarget",
+                pgroles_inspect::InspectError::UnresolvedTargets(targets) => {
+                    if targets.iter().any(|target| {
+                        matches!(
+                            target.reason,
+                            pgroles_inspect::UnresolvedTargetReason::WrongKind { .. }
+                        )
+                    }) {
+                        "InvalidObjectTarget"
+                    } else {
+                        "MissingDatabaseObject"
+                    }
+                }
                 pgroles_inspect::InspectError::RoutineTarget { source, .. }
                     if routine_target_is_invalid(source) =>
                 {
@@ -3817,6 +3990,7 @@ impl ReconcileError {
                 } => match classify_sqlx_error(sql_err) {
                     SqlErrorKind::InsufficientPrivileges => "InsufficientPrivileges",
                     SqlErrorKind::MissingDatabaseObject => "MissingDatabaseObject",
+                    SqlErrorKind::WrongObjectType => "InvalidObjectTarget",
                     SqlErrorKind::Transient => "DatabaseInspectionFailed",
                 },
                 pgroles_inspect::InspectError::ScopeNotCovered(_)
@@ -3828,13 +4002,18 @@ impl ReconcileError {
             ReconcileError::SqlExec(error) => match classify_sqlx_error(error) {
                 SqlErrorKind::InsufficientPrivileges => "InsufficientPrivileges",
                 SqlErrorKind::MissingDatabaseObject => "MissingDatabaseObject",
+                SqlErrorKind::WrongObjectType => "InvalidObjectTarget",
                 SqlErrorKind::Transient => "ApplyFailed",
             },
             ReconcileError::UnsafeRoleDrops(_) => "UnsafeRoleDrops",
             ReconcileError::OwnerTransferBlocked(_) => "OwnerTransferBlocked",
             ReconcileError::EmptyPasswordSecret { .. } => "InvalidSpec",
-            ReconcileError::MissingDatabaseObjects(_) => "MissingDatabaseObject",
-            ReconcileError::PasswordGeneration(_) => "SecretFetchFailed",
+            ReconcileError::PasswordGeneration(err) => match err.as_ref() {
+                crate::password::PasswordError::UntrustedGeneratedSecret { .. } => {
+                    "UntrustedGeneratedSecret"
+                }
+                _ => "SecretFetchFailed",
+            },
             ReconcileError::PlanSqlStorage(_) => "PlanSqlStorageFailed",
             ReconcileError::PlanNameCollision(_) => "PlanNameCollision",
             ReconcileError::Kube(_) => "KubernetesApiError",
@@ -4087,6 +4266,13 @@ mod tests {
         sqlx::Error::Database(Box::new(TestDatabaseError {
             message: "role \"nope\" does not exist".to_string(),
             code: Some(SQLSTATE_UNDEFINED_OBJECT),
+        }))
+    }
+
+    fn wrong_object_type_sqlx_error() -> sqlx::Error {
+        sqlx::Error::Database(Box::new(TestDatabaseError {
+            message: "\"active_orders\" is not a sequence".to_string(),
+            code: Some(SQLSTATE_WRONG_OBJECT_TYPE),
         }))
     }
 
@@ -4826,10 +5012,41 @@ mod tests {
         assert_eq!(err.reason(), "InvalidSpec");
     }
 
+    fn unresolved_targets(reasons: Vec<pgroles_inspect::UnresolvedTargetReason>) -> ReconcileError {
+        ReconcileError::Inspect(pgroles_inspect::InspectError::UnresolvedTargets(
+            reasons
+                .into_iter()
+                .map(|reason| pgroles_inspect::UnresolvedTarget {
+                    target: "table \"app\".\"orders\"".into(),
+                    grantees: std::collections::BTreeSet::from(["reader".to_string()]),
+                    reason,
+                })
+                .collect(),
+        ))
+    }
+
     #[test]
-    fn error_reason_missing_database_objects() {
-        let err = ReconcileError::MissingDatabaseObjects("schema \"etl\"".into());
-        assert_eq!(err.reason(), "MissingDatabaseObject");
+    fn unresolved_targets_report_a_wrong_kind_over_a_missing_object() {
+        use pgroles_inspect::UnresolvedTargetReason::{ObjectMissing, SchemaMissing, WrongKind};
+        let wrong_kind = || WrongKind {
+            actual: "view".into(),
+            declare: Some(pgroles_core::manifest::ObjectType::View),
+        };
+        let missing_schema = || SchemaMissing {
+            schema: "etl".into(),
+        };
+
+        let missing = unresolved_targets(vec![ObjectMissing, missing_schema()]);
+        assert_eq!(missing.reason(), "MissingDatabaseObject");
+        let wrong = unresolved_targets(vec![ObjectMissing, wrong_kind()]);
+        assert_eq!(wrong.reason(), "InvalidObjectTarget");
+
+        for error in [missing, wrong] {
+            assert_eq!(
+                retry_class(&finalizer::Error::ApplyFailed(error)),
+                RetryClass::Slow
+            );
+        }
     }
 
     #[test]
@@ -4937,266 +5154,6 @@ mod tests {
             Some("SQL execution error: connection closed")
         );
         assert_eq!(status.transient_failure_count, 3);
-    }
-
-    #[test]
-    fn error_display_missing_database_objects_lists_schemas() {
-        let err = ReconcileError::MissingDatabaseObjects("schema \"etl\", schema \"jobs\"".into());
-        let msg = err.to_string();
-        assert!(msg.contains("schema \"etl\""));
-        assert!(msg.contains("schema \"jobs\""));
-        assert!(
-            msg.contains("pointing at the intended database"),
-            "message should include remediation hint"
-        );
-    }
-
-    #[test]
-    fn referenced_schema_names_from_schema_grants() {
-        use pgroles_core::manifest::{
-            ExpandedManifest, Grant, ObjectTarget, ObjectType, Privilege,
-        };
-        let expanded = ExpandedManifest {
-            schemas: Vec::new(),
-            roles: Vec::new(),
-            grants: vec![Grant {
-                ensure: pgroles_core::manifest::Ensure::Present,
-                role: "app".into(),
-                privileges: vec![Privilege::Usage],
-                object: ObjectTarget {
-                    object_type: ObjectType::Schema,
-                    schema: None,
-                    name: Some("etl".into()),
-                },
-            }],
-            default_privileges: Vec::new(),
-            memberships: Vec::new(),
-        };
-        let names = referenced_schema_names(&expanded);
-        assert!(names.contains("etl"));
-    }
-
-    #[test]
-    fn referenced_schema_names_from_table_grants() {
-        use pgroles_core::manifest::{
-            ExpandedManifest, Grant, ObjectTarget, ObjectType, Privilege,
-        };
-        let expanded = ExpandedManifest {
-            schemas: Vec::new(),
-            roles: Vec::new(),
-            grants: vec![Grant {
-                ensure: pgroles_core::manifest::Ensure::Present,
-                role: "app".into(),
-                privileges: vec![Privilege::Select],
-                object: ObjectTarget {
-                    object_type: ObjectType::Table,
-                    schema: Some("analytics".into()),
-                    name: Some("*".into()),
-                },
-            }],
-            default_privileges: Vec::new(),
-            memberships: Vec::new(),
-        };
-        let names = referenced_schema_names(&expanded);
-        assert!(names.contains("analytics"));
-    }
-
-    #[test]
-    fn referenced_schema_names_from_default_privileges() {
-        use pgroles_core::manifest::{
-            DefaultPrivilege, DefaultPrivilegeGrant, ExpandedManifest, ObjectType, Privilege,
-        };
-        let expanded = ExpandedManifest {
-            schemas: Vec::new(),
-            roles: Vec::new(),
-            grants: Vec::new(),
-            default_privileges: vec![DefaultPrivilege {
-                scope: None,
-                owner: Some("app_owner".into()),
-                schema: Some("reporting".to_string()),
-                grant: vec![DefaultPrivilegeGrant {
-                    ensure: pgroles_core::manifest::Ensure::Present,
-                    role: Some("app".into()),
-                    privileges: vec![Privilege::Select],
-                    on_type: ObjectType::Table,
-                }],
-            }],
-            memberships: Vec::new(),
-        };
-        let names = referenced_schema_names(&expanded);
-        assert!(names.contains("reporting"));
-    }
-
-    #[test]
-    fn referenced_schema_names_deduplicates_across_sources() {
-        use pgroles_core::manifest::{
-            DefaultPrivilege, DefaultPrivilegeGrant, ExpandedManifest, Grant, ObjectTarget,
-            ObjectType, Privilege,
-        };
-        let expanded = ExpandedManifest {
-            schemas: Vec::new(),
-            roles: Vec::new(),
-            grants: vec![
-                Grant {
-                    ensure: pgroles_core::manifest::Ensure::Present,
-                    role: "app".into(),
-                    privileges: vec![Privilege::Usage],
-                    object: ObjectTarget {
-                        object_type: ObjectType::Schema,
-                        schema: None,
-                        name: Some("shared".into()),
-                    },
-                },
-                Grant {
-                    ensure: pgroles_core::manifest::Ensure::Present,
-                    role: "app".into(),
-                    privileges: vec![Privilege::Select],
-                    object: ObjectTarget {
-                        object_type: ObjectType::Table,
-                        schema: Some("shared".into()),
-                        name: Some("*".into()),
-                    },
-                },
-            ],
-            default_privileges: vec![DefaultPrivilege {
-                scope: None,
-                owner: Some("app_owner".into()),
-                schema: Some("shared".to_string()),
-                grant: vec![DefaultPrivilegeGrant {
-                    ensure: pgroles_core::manifest::Ensure::Present,
-                    role: Some("app".into()),
-                    privileges: vec![Privilege::Select],
-                    on_type: ObjectType::Table,
-                }],
-            }],
-            memberships: Vec::new(),
-        };
-        let names = referenced_schema_names(&expanded);
-        // BTreeSet deduplicates so a schema referenced three ways appears once.
-        assert_eq!(names.len(), 1);
-        assert!(names.contains("shared"));
-    }
-
-    #[test]
-    fn referenced_schema_names_skips_database_and_roleless_grants() {
-        use pgroles_core::manifest::{
-            ExpandedManifest, Grant, ObjectTarget, ObjectType, Privilege,
-        };
-        let expanded = ExpandedManifest {
-            schemas: Vec::new(),
-            roles: Vec::new(),
-            grants: vec![Grant {
-                ensure: pgroles_core::manifest::Ensure::Present,
-                role: "app".into(),
-                privileges: vec![Privilege::Connect],
-                object: ObjectTarget {
-                    object_type: ObjectType::Database,
-                    schema: None,
-                    name: Some("mydb".into()),
-                },
-            }],
-            default_privileges: Vec::new(),
-            memberships: Vec::new(),
-        };
-        let names = referenced_schema_names(&expanded);
-        assert!(
-            names.is_empty(),
-            "database-level grants should not contribute schema names"
-        );
-    }
-
-    #[test]
-    fn is_system_schema_identifies_pg_and_information_schema() {
-        assert!(is_system_schema("pg_catalog"));
-        assert!(is_system_schema("pg_toast"));
-        assert!(is_system_schema("pg_temp_1"));
-        assert!(is_system_schema("information_schema"));
-        assert!(!is_system_schema("public"));
-        assert!(!is_system_schema("etl"));
-        assert!(!is_system_schema("analytics"));
-    }
-
-    #[test]
-    fn referenced_schema_names_include_declared_schemas() {
-        use pgroles_core::manifest::{ExpandedManifest, ExpandedSchema};
-
-        let expanded = ExpandedManifest {
-            schemas: vec![ExpandedSchema {
-                name: "cdc".into(),
-                owner: Some("cdc_owner".into()),
-            }],
-            roles: Vec::new(),
-            grants: Vec::new(),
-            default_privileges: Vec::new(),
-            memberships: Vec::new(),
-        };
-
-        let names = referenced_schema_names(&expanded);
-        assert!(names.contains("cdc"));
-    }
-
-    #[test]
-    fn declared_schema_names_returns_declared_only() {
-        use pgroles_core::manifest::{ExpandedManifest, ExpandedSchema};
-
-        let expanded = ExpandedManifest {
-            schemas: vec![ExpandedSchema {
-                name: "cdc".into(),
-                owner: Some("cdc_owner".into()),
-            }],
-            roles: Vec::new(),
-            grants: Vec::new(),
-            default_privileges: Vec::new(),
-            memberships: Vec::new(),
-        };
-
-        let names = declared_schema_names(&expanded);
-        assert_eq!(names.len(), 1);
-        assert!(names.contains("cdc"));
-    }
-
-    #[test]
-    fn externally_required_schema_names_excludes_declared_schemas() {
-        use pgroles_core::manifest::{
-            ExpandedManifest, ExpandedSchema, Grant, ObjectTarget, ObjectType, Privilege,
-        };
-
-        let expanded = ExpandedManifest {
-            schemas: vec![ExpandedSchema {
-                name: "managed".into(),
-                owner: Some("managed_owner".into()),
-            }],
-            roles: Vec::new(),
-            grants: vec![
-                Grant {
-                    ensure: pgroles_core::manifest::Ensure::Present,
-                    role: "app".into(),
-                    privileges: vec![Privilege::Usage],
-                    object: ObjectTarget {
-                        object_type: ObjectType::Schema,
-                        schema: None,
-                        name: Some("managed".into()),
-                    },
-                },
-                Grant {
-                    ensure: pgroles_core::manifest::Ensure::Present,
-                    role: "app".into(),
-                    privileges: vec![Privilege::Select],
-                    object: ObjectTarget {
-                        object_type: ObjectType::Table,
-                        schema: Some("external".into()),
-                        name: Some("*".into()),
-                    },
-                },
-            ],
-            default_privileges: Vec::new(),
-            memberships: Vec::new(),
-        };
-
-        let names = externally_required_schema_names(&expanded);
-        assert_eq!(names.len(), 1);
-        assert!(names.contains("external"));
-        assert!(!names.contains("managed"));
     }
 
     #[test]
@@ -5452,14 +5409,6 @@ mod tests {
     }
 
     #[test]
-    fn retry_classifies_missing_database_objects_as_slow() {
-        let error = finalizer::Error::ApplyFailed(ReconcileError::MissingDatabaseObjects(
-            "schema \"etl\"".into(),
-        ));
-        assert_eq!(retry_class(&error), RetryClass::Slow);
-    }
-
-    #[test]
     fn retry_classifies_unsatisfiable_wildcard_grant_as_slow() {
         let error = finalizer::Error::ApplyFailed(ReconcileError::UnsatisfiableWildcardGrant(
             "UnsatisfiableWildcardGrant: function f2() is not grantable".into(),
@@ -5648,6 +5597,10 @@ mod tests {
             SqlErrorKind::MissingDatabaseObject
         );
         assert_eq!(
+            classify_sqlx_error(&wrong_object_type_sqlx_error()),
+            SqlErrorKind::WrongObjectType
+        );
+        assert_eq!(
             classify_sqlx_error(&transient_sqlx_error()),
             SqlErrorKind::Transient
         );
@@ -5742,6 +5695,7 @@ mod tests {
 
     #[tokio::test]
     async fn retry_classifies_gcp_auth_http_error_as_transient() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let source = reqwest::Client::new()
             .get("http://")
             .send()
@@ -5907,14 +5861,103 @@ mod tests {
     }
 
     #[test]
+    fn peers_on_the_same_database_account_for_their_roles() {
+        let resource = valid_role_policy("this", "app", "shared-db-secret");
+        let identity = DatabaseIdentity::from_connection("default", &resource.spec.connection);
+        let mut observing = valid_role_policy("observer", "reporter", "shared-db-secret");
+        observing.spec.mode = PolicyMode::Observe;
+        let mut suspended = valid_role_policy("suspended", "batch", "shared-db-secret");
+        suspended.spec.suspend = true;
+        let peers = [
+            resource.clone(),
+            observing,
+            suspended,
+            valid_role_policy("elsewhere", "stranger", "other-db-secret"),
+            invalid_profile_policy("invalid", "shared-db-secret"),
+        ];
+
+        assert_eq!(
+            roles_named_by_peers(&resource, &identity, None, &peers),
+            BTreeSet::from(["batch".to_string(), "reporter".to_string()])
+        );
+    }
+
+    #[test]
+    fn undeclared_access_condition_is_bounded_and_ignores_object_counts() {
+        let grantee = |index: usize, objects: usize| pgroles_inspect::UndeclaredGrantee {
+            role: format!("role{index:02}"),
+            can_login: true,
+            access: vec![
+                pgroles_inspect::UndeclaredAccess {
+                    schema: Some("app".to_string()),
+                    kind: pgroles_inspect::UndeclaredAccessKind::Table,
+                    privileges: BTreeSet::from(["SELECT".to_string()]),
+                    objects,
+                    example: "orders".to_string(),
+                },
+                pgroles_inspect::UndeclaredAccess {
+                    schema: None,
+                    kind: pgroles_inspect::UndeclaredAccessKind::Database,
+                    privileges: BTreeSet::from(["CONNECT".to_string()]),
+                    objects: 1,
+                    example: "db".to_string(),
+                },
+            ],
+        };
+        let message = |objects| {
+            let grantees: Vec<_> = (0..23).map(|index| grantee(index, objects)).collect();
+            crate::crd::undeclared_access_condition(&grantees)
+                .message
+                .unwrap()
+        };
+        let text = message(1);
+        assert!(text.contains("role00 (app, the database)"), "{text}");
+        assert!(
+            text.contains("role19") && !text.contains("role20"),
+            "{text}"
+        );
+        assert!(text.contains("and 3 more"), "{text}");
+        assert_eq!(text, message(2), "a new table must not rewrite the status");
+    }
+
+    #[test]
+    fn undeclared_access_condition_stays_small_across_many_schemas() {
+        let grantees: Vec<_> = (0..20)
+            .map(|role| pgroles_inspect::UndeclaredGrantee {
+                role: format!("{role:0>63}"),
+                can_login: true,
+                access: (0..2500)
+                    .map(|schema| pgroles_inspect::UndeclaredAccess {
+                        schema: Some(format!("{schema:0>63}")),
+                        kind: pgroles_inspect::UndeclaredAccessKind::Table,
+                        privileges: BTreeSet::from(["SELECT".to_string()]),
+                        objects: 1,
+                        example: "orders".to_string(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let message = crate::crd::undeclared_access_condition(&grantees)
+            .message
+            .unwrap();
+        assert!(message.contains("and 2495 more"), "{message}");
+        assert!(message.len() < 10_000, "{} bytes", message.len());
+    }
+
+    #[test]
     fn conflict_detection_ignores_invalid_peer_policies() {
         let resource = valid_role_policy("valid-policy", "analytics", "shared-db-secret");
         let identity = DatabaseIdentity::from_connection("default", &resource.spec.connection);
         let ownership = resource.spec.ownership_claims().unwrap();
         let invalid_peer = invalid_profile_policy("invalid-peer", "shared-db-secret");
 
-        let conflict =
-            detect_policy_conflict_in_list(&resource, &identity, &ownership, vec![invalid_peer]);
+        let conflict = detect_policy_conflict_in_list(
+            &resource,
+            &identity,
+            None,
+            &ownership,
+            vec![invalid_peer],
+        );
 
         assert_eq!(conflict, None);
     }
@@ -6177,8 +6220,10 @@ mod tests {
                     length: None,
                     secret_name: Some(secret.to_string()),
                     secret_key: None,
+                    adopt_existing_secret: None,
                 },
             }),
+            pending_pin: None,
         }
     }
 
@@ -6289,6 +6334,7 @@ mod tests {
         let conflict = detect_policy_conflict_in_list(
             &resource,
             &identity,
+            None,
             &ownership,
             vec![invalid_peer, overlapping_peer],
         );
@@ -6296,6 +6342,350 @@ mod tests {
         let conflict = conflict.expect("expected overlapping peer to be reported");
         assert!(conflict.contains("overlapping-peer"));
         assert!(conflict.contains("roles: analytics"));
+    }
+
+    fn server_target(
+        identity: &DatabaseIdentity,
+        address: &str,
+    ) -> crate::crd::ResolvedDatabaseTarget {
+        server_target_on(identity, address, "app")
+    }
+
+    fn server_target_on(
+        identity: &DatabaseIdentity,
+        address: &str,
+        database: &str,
+    ) -> crate::crd::ResolvedDatabaseTarget {
+        crate::crd::ResolvedDatabaseTarget::from_server(
+            identity,
+            Some("7400000000000000001"),
+            &pgroles_inspect::ServerEndpoint {
+                database: database.to_string(),
+                address: Some(address.to_string()),
+                port: Some(5432),
+            },
+        )
+        .expect("an identified server resolves to a target")
+    }
+
+    /// A peer in another namespace, through its own Secret, whose last
+    /// reconcile reached `address`.
+    fn peer_in_namespace(namespace: &str, address: &str) -> PostgresPolicy {
+        let mut peer = valid_role_policy("team-policy", "analytics", "team-db-secret");
+        peer.metadata.namespace = Some(namespace.to_string());
+        let peer_identity = DatabaseIdentity::from_connection(namespace, &peer.spec.connection);
+        peer.status = Some(PostgresPolicyStatus {
+            resolved_database_target: Some(server_target(&peer_identity, address)),
+            ..Default::default()
+        });
+        peer
+    }
+
+    #[test]
+    fn conflict_detection_spans_namespaces_and_secrets_on_one_database() {
+        let resource = valid_role_policy("platform-policy", "analytics", "platform-db-secret");
+        let identity = DatabaseIdentity::from_connection("default", &resource.spec.connection);
+        let ownership = resource.spec.ownership_claims().unwrap();
+        let ours = server_target(&identity, "10.0.0.5");
+
+        let conflict = detect_policy_conflict_in_list(
+            &resource,
+            &identity,
+            Some(&ours),
+            &ownership,
+            vec![peer_in_namespace("payments", "10.0.0.5")],
+        )
+        .expect("the same database through another Secret and namespace still conflicts");
+        assert!(conflict.contains("payments/team-policy via payments/team-db-secret"));
+        assert!(conflict.contains("roles: analytics"));
+    }
+
+    /// A policy in `namespace` reaching the shared test database through its
+    /// own Secret, with the given content.
+    fn team_policy(namespace: &str, secret: &str, content: serde_json::Value) -> PostgresPolicy {
+        team_policy_on(namespace, secret, "app", content)
+    }
+
+    /// As [`team_policy`], on `database` of the shared test server.
+    fn team_policy_on(
+        namespace: &str,
+        secret: &str,
+        database: &str,
+        content: serde_json::Value,
+    ) -> PostgresPolicy {
+        let mut spec = content;
+        spec["connection"] = serde_json::json!({"secretRef": {"name": secret}});
+        let mut policy = test_policy_with_spec(
+            "team",
+            serde_json::from_value(spec).expect("test spec deserializes"),
+        );
+        policy.metadata.namespace = Some(namespace.to_string());
+        let identity = DatabaseIdentity::from_connection(namespace, &policy.spec.connection);
+        policy.status = Some(PostgresPolicyStatus {
+            resolved_database_target: Some(server_target_on(&identity, "10.0.0.5", database)),
+            ..Default::default()
+        });
+        policy
+    }
+
+    /// Run conflict detection for `policy` against `peers`, as its reconcile
+    /// would after recording its own target.
+    fn conflicts_for(policy: &PostgresPolicy, peers: Vec<PostgresPolicy>) -> Option<String> {
+        let namespace = policy.namespace().expect("test policies are namespaced");
+        let identity = DatabaseIdentity::from_connection(&namespace, &policy.spec.connection);
+        let ours = policy
+            .status
+            .as_ref()
+            .and_then(|status| status.resolved_database_target.clone());
+        let ownership = policy.spec.ownership_claims().unwrap();
+        detect_policy_conflict_in_list(policy, &identity, ours.as_ref(), &ownership, peers)
+    }
+
+    #[test]
+    fn the_documented_shared_role_setup_does_not_conflict() {
+        // The creator runs in the default (authoritative) mode; the other
+        // team declares the role external and grants on its own schema.
+        let platform = team_policy(
+            "platform",
+            "platform-executor",
+            serde_json::json!({
+                "roles": [{"name": "app_runtime"}],
+                "grants": [table_grant("SELECT", "platform", "present")],
+            }),
+        );
+        let billing = team_policy(
+            "billing",
+            "billing-executor",
+            serde_json::json!({
+                "reconciliation_mode": "additive",
+                "roles": [{"name": "app_runtime", "external": true}],
+                "grants": [table_grant("SELECT", "billing", "present")],
+            }),
+        );
+        assert_eq!(conflicts_for(&platform, vec![billing.clone()]), None);
+        assert_eq!(conflicts_for(&billing, vec![platform]), None);
+    }
+
+    #[test]
+    fn policies_on_two_databases_of_one_server_conflict_on_roles() {
+        let platform = team_policy_on(
+            "platform",
+            "platform-executor",
+            "app",
+            serde_json::json!({
+                "roles": [{"name": "team_readers"}],
+            }),
+        );
+        let billing = team_policy_on(
+            "billing",
+            "billing-executor",
+            "billing",
+            serde_json::json!({
+                "reconciliation_mode": "additive",
+                "memberships": [{"role": "team_readers", "members": [{"name": "billing_api"}]}],
+            }),
+        );
+        let conflict = conflicts_for(&billing, vec![platform])
+            .expect("memberships are server-wide, so the other database's policy removes them");
+        assert!(
+            conflict.contains("on another database of the same server"),
+            "{conflict}"
+        );
+        assert!(
+            conflict.contains("can remove members this one adds to roles: team_readers"),
+            "{conflict}"
+        );
+    }
+
+    #[test]
+    fn policies_on_two_databases_of_one_server_ignore_each_others_grants() {
+        let platform = team_policy_on(
+            "platform",
+            "platform-executor",
+            "app",
+            serde_json::json!({
+                "roles": [{"name": "app_runtime", "external": true}],
+                "schemas": [{"name": "shared", "profiles": []}],
+                "grants": [table_grant("SELECT", "shared", "present")],
+            }),
+        );
+        let billing = team_policy_on(
+            "billing",
+            "billing-executor",
+            "billing",
+            serde_json::json!({
+                "roles": [{"name": "app_runtime", "external": true}],
+                "schemas": [{"name": "shared", "profiles": []}],
+                "grants": [table_grant("SELECT", "shared", "absent")],
+            }),
+        );
+        assert_eq!(conflicts_for(&platform, vec![billing]), None);
+    }
+
+    #[test]
+    fn peers_that_cannot_execute_do_not_block() {
+        let apply = team_policy(
+            "platform",
+            "platform-executor",
+            serde_json::json!({"roles": [{"name": "app_runtime"}]}),
+        );
+        let mut observer = team_policy(
+            "audit",
+            "audit-reader",
+            serde_json::json!({"roles": [{"name": "app_runtime"}]}),
+        );
+        observer.spec.mode = crate::crd::PolicyMode::Observe;
+        assert_eq!(conflicts_for(&apply, vec![observer.clone()]), None);
+        // The observer still learns it would conflict if it applied.
+        assert!(conflicts_for(&observer, vec![apply.clone()]).is_some());
+
+        let mut suspended = team_policy(
+            "billing",
+            "billing-executor",
+            serde_json::json!({"roles": [{"name": "app_runtime"}]}),
+        );
+        suspended.spec.suspend = true;
+        assert_eq!(conflicts_for(&apply, vec![suspended]), None);
+    }
+
+    fn table_grant(privilege: &str, schema: &str, ensure: &str) -> serde_json::Value {
+        serde_json::json!({
+            "role": "app_runtime",
+            "privileges": [privilege],
+            "object": {"type": "table", "schema": schema, "name": "*"},
+            "ensure": ensure,
+        })
+    }
+
+    #[test]
+    fn additive_team_policies_sharing_a_grantee_across_secrets_do_not_conflict() {
+        let platform = team_policy(
+            "platform",
+            "platform-executor",
+            serde_json::json!({
+                "reconciliation_mode": "additive",
+                "roles": [{"name": "app_runtime"}],
+                "grants": [table_grant("SELECT", "platform", "present")],
+            }),
+        );
+        let identity = DatabaseIdentity::from_connection("platform", &platform.spec.connection);
+        let ours = server_target(&identity, "10.0.0.5");
+        let ownership = platform.spec.ownership_claims().unwrap();
+        let billing = team_policy(
+            "billing",
+            "billing-executor",
+            serde_json::json!({
+                "reconciliation_mode": "additive",
+                "roles": [{"name": "app_runtime", "external": true}],
+                "grants": [table_grant("SELECT", "billing", "present")],
+            }),
+        );
+
+        let conflict = detect_policy_conflict_in_list(
+            &platform,
+            &identity,
+            Some(&ours),
+            &ownership,
+            vec![billing],
+        );
+        assert_eq!(conflict, None);
+    }
+
+    #[test]
+    fn a_team_policy_declaring_absent_what_another_grants_conflicts_across_secrets() {
+        let platform = team_policy(
+            "platform",
+            "platform-executor",
+            serde_json::json!({
+                "reconciliation_mode": "additive",
+                "roles": [{"name": "app_runtime"}],
+                "grants": [table_grant("SELECT", "billing", "absent")],
+            }),
+        );
+        let identity = DatabaseIdentity::from_connection("platform", &platform.spec.connection);
+        let ours = server_target(&identity, "10.0.0.5");
+        let ownership = platform.spec.ownership_claims().unwrap();
+        let billing = team_policy(
+            "billing",
+            "billing-executor",
+            serde_json::json!({
+                "reconciliation_mode": "additive",
+                "roles": [{"name": "app_runtime", "external": true}],
+                "grants": [table_grant("SELECT", "billing", "present")],
+            }),
+        );
+
+        let conflict = detect_policy_conflict_in_list(
+            &platform,
+            &identity,
+            Some(&ours),
+            &ownership,
+            vec![billing],
+        )
+        .expect("a present-versus-absent pair must conflict");
+        assert!(
+            conflict.contains("billing/team via billing/billing-executor"),
+            "{conflict}"
+        );
+        assert!(conflict.contains("contradicting assertions"), "{conflict}");
+    }
+
+    #[test]
+    fn conflict_detection_keeps_distinct_servers_apart() {
+        let resource = valid_role_policy("platform-policy", "analytics", "platform-db-secret");
+        let identity = DatabaseIdentity::from_connection("default", &resource.spec.connection);
+        let ownership = resource.spec.ownership_claims().unwrap();
+        let ours = server_target(&identity, "10.0.0.5");
+
+        // Same lineage and database name, different server: a clone.
+        let conflict = detect_policy_conflict_in_list(
+            &resource,
+            &identity,
+            Some(&ours),
+            &ownership,
+            vec![peer_in_namespace("staging", "10.9.0.5")],
+        );
+        assert_eq!(conflict, None);
+    }
+
+    #[test]
+    fn conflict_detection_ignores_a_peer_target_resolved_through_an_old_connection() {
+        let resource = valid_role_policy("platform-policy", "analytics", "platform-db-secret");
+        let identity = DatabaseIdentity::from_connection("default", &resource.spec.connection);
+        let ownership = resource.spec.ownership_claims().unwrap();
+        let ours = server_target(&identity, "10.0.0.5");
+
+        // The peer has since been repointed at another Secret; its recorded
+        // target describes where the old one led, not where it goes now.
+        let mut peer = peer_in_namespace("payments", "10.0.0.5");
+        peer.spec.connection.secret_ref = Some(SecretReference {
+            name: "other-db-secret".to_string(),
+        });
+
+        let conflict = detect_policy_conflict_in_list(
+            &resource,
+            &identity,
+            Some(&ours),
+            &ownership,
+            vec![peer],
+        );
+        assert_eq!(conflict, None);
+    }
+
+    #[test]
+    fn conflict_detection_without_a_resolved_target_matches_connection_identity_only() {
+        let resource = valid_role_policy("platform-policy", "analytics", "platform-db-secret");
+        let identity = DatabaseIdentity::from_connection("default", &resource.spec.connection);
+        let ownership = resource.spec.ownership_claims().unwrap();
+
+        let conflict = detect_policy_conflict_in_list(
+            &resource,
+            &identity,
+            None,
+            &ownership,
+            vec![peer_in_namespace("payments", "10.0.0.5")],
+        );
+        assert_eq!(conflict, None);
     }
 
     #[test]
@@ -6453,15 +6843,21 @@ mod tests {
         // Keep cleanup outside the assertion future so panic unwinding also
         // releases sessions and removes only this fixture's unique objects.
         let result = AssertUnwindSafe(async {
-            pool.execute(format!("CREATE ROLE {role} LOGIN PASSWORD 'fixture-password'").as_str())
-                .await
-                .unwrap();
-            pool.execute(format!("CREATE SCHEMA {space} AUTHORIZATION {role}").as_str())
-                .await
-                .unwrap();
-            pool.execute(format!("CREATE DATABASE {other_database}").as_str())
-                .await
-                .unwrap();
+            pool.execute(sqlx::AssertSqlSafe(format!(
+                "CREATE ROLE {role} LOGIN PASSWORD 'fixture-password'"
+            )))
+            .await
+            .unwrap();
+            pool.execute(sqlx::AssertSqlSafe(format!(
+                "CREATE SCHEMA {space} AUTHORIZATION {role}"
+            )))
+            .await
+            .unwrap();
+            pool.execute(sqlx::AssertSqlSafe(format!(
+                "CREATE DATABASE {other_database}"
+            )))
+            .await
+            .unwrap();
             let other_pool = PgPoolOptions::new()
                 .max_connections(1)
                 .connect_with(options.clone().database(&other_database))
@@ -6473,7 +6869,9 @@ mod tests {
             .await
             .unwrap();
             session
-                .execute(format!("CREATE TABLE {space}.records (id int)").as_str())
+                .execute(sqlx::AssertSqlSafe(format!(
+                    "CREATE TABLE {space}.records (id int)"
+                )))
                 .await
                 .unwrap();
             let changes = vec![Change::DropRole { name: role.clone() }];
@@ -6562,7 +6960,7 @@ mod tests {
             format!("DROP SCHEMA IF EXISTS {space} CASCADE"),
             format!("DROP ROLE IF EXISTS {role}"),
         ] {
-            if let Err(error) = pool.execute(statement.as_str()).await {
+            if let Err(error) = pool.execute(sqlx::AssertSqlSafe(statement)).await {
                 cleanup_errors.push(error.to_string());
             }
         }

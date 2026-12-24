@@ -56,6 +56,7 @@ struct Metrics {
     apply_statements_total: Counter<u64>,
     ephemeral_transition_total: Counter<u64>,
     ephemeral_failure_total: Counter<u64>,
+    ephemeral_retention_deletion_total: Counter<u64>,
     ephemeral_retained_memberships_total: Counter<u64>,
     ephemeral_expiry_lag_ms: Histogram<u64>,
     ephemeral_role_retirement_blocked_total: Counter<u64>,
@@ -357,6 +358,12 @@ impl OperatorObservability {
                     .ephemeral_failure_total
                     .add(1, &[KeyValue::new("reason", reason.to_string())]);
             }
+        }
+    }
+
+    pub fn record_ephemeral_retention_deletion(&self) {
+        if let Some(metrics) = &self.metrics {
+            metrics.ephemeral_retention_deletion_total.add(1, &[]);
         }
     }
 
@@ -695,6 +702,10 @@ impl Metrics {
                 .u64_counter("pgroles.ephemeral_access.failures")
                 .with_description("Terminal ephemeral access failures by reason")
                 .build(),
+            ephemeral_retention_deletion_total: meter
+                .u64_counter("pgroles.ephemeral_access.retention_deletions")
+                .with_description("Entitlement-denied requests deleted beyond the retention bounds")
+                .build(),
             ephemeral_retained_memberships_total: meter
                 .u64_counter("pgroles.ephemeral_access.retained_memberships")
                 .with_description("Ephemeral memberships retained because they became durable")
@@ -962,7 +973,12 @@ mod tests {
         observability.record_apply_statements(4);
         observability.record_ephemeral_transition("Active", "MembershipsGranted");
         observability.record_ephemeral_transition("Failed", "InvalidRequestState");
+        // An operator-recorded entitlement denial is a terminal failure too,
+        // told apart from a reviewer's denial by its reason.
+        observability.record_ephemeral_transition("Denied", "RequesterNotEntitled");
+        observability.record_ephemeral_transition("PendingApproval", "EscalatedApprovalRequired");
         observability.record_ephemeral_retained_memberships(2);
+        observability.record_ephemeral_retention_deletion();
         observability.record_ephemeral_expiry_lag(Duration::from_millis(250));
         observability.record_ephemeral_role_retirement_blocked();
         observability.record_ephemeral_relevant_requests("effective_graph", 3);
@@ -989,15 +1005,19 @@ mod tests {
         assert_eq!(u64_sum_value(&metrics, "pgroles.inspect.items"), Some(144));
         assert_eq!(
             u64_sum_value(&metrics, "pgroles.ephemeral_access.transitions"),
-            Some(2)
+            Some(4)
         );
         assert_eq!(
             u64_sum_value(&metrics, "pgroles.ephemeral_access.failures"),
-            Some(1)
+            Some(2)
         );
         assert_eq!(
             u64_sum_value(&metrics, "pgroles.ephemeral_access.retained_memberships"),
             Some(2)
+        );
+        assert_eq!(
+            u64_sum_value(&metrics, "pgroles.ephemeral_access.retention_deletions"),
+            Some(1)
         );
         assert!(metric_exists(
             &metrics,

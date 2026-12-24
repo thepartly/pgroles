@@ -34,7 +34,7 @@ impl Drop for RoleCleanup {
             if let Ok(pool) = PgPool::connect(&database_url()).await {
                 for role in ["predef_auditor", "predef_forgotten"] {
                     let _ = pool
-                        .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                        .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                         .await;
                 }
             }
@@ -59,7 +59,7 @@ async fn plan(pool: &PgPool, manifest_yaml: &str) -> (Vec<Change>, RoleGraph) {
 async fn apply(pool: &PgPool, changes: &[Change]) {
     for change in changes {
         for statement in render_statements(change).unwrap() {
-            pool.execute(statement.as_str())
+            pool.execute(sqlx::AssertSqlSafe(statement.clone()))
                 .await
                 .unwrap_or_else(|error| panic!("failed `{statement}`: {error}"));
         }
@@ -112,7 +112,7 @@ fn predefined_membership_lifecycle_end_to_end() {
             .expect("failed to connect");
         for role in ["predef_auditor", "predef_forgotten"] {
             let _ = pool
-                .execute(format!("DROP ROLE IF EXISTS {role}").as_str())
+                .execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                 .await;
         }
         pool.execute(

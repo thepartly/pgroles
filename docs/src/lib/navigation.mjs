@@ -61,6 +61,8 @@ const docsNavigation = [
           { title: 'Plan approval', href: '/docs/operator-plan-approval' },
           { title: 'Candidates and promotion', href: '/docs/operator-candidates' },
           { title: 'Ephemeral access', href: '/docs/ephemeral-access' },
+          { title: 'Review in a browser', href: '/docs/ui' },
+          { title: 'Review in a terminal', href: '/docs/kubectl-plugin' },
         ],
       },
       {
@@ -90,6 +92,7 @@ const docsNavigation = [
       { title: 'CLI commands', href: '/docs/cli' },
       { title: 'Manifest fields', href: '/docs/manifest-reference' },
       { title: 'CRD API', href: '/docs/operator-api-reference' },
+      { title: 'Effective access checks', href: '/docs/effective-access' },
       { title: 'Limitations', href: '/docs/limitations' },
       { title: 'Architecture', href: '/docs/architecture' },
       { title: 'Related tools', href: '/docs/alternatives' },
@@ -175,6 +178,10 @@ const generatedCrdPages = [
   destination: 'docs',
   section: 'Reference',
   navigationParent: '/docs/operator-api-reference',
+  // A generated field table repeats API vocabulary (phase names, condition
+  // types) far more densely than prose does, so without this it outranks the
+  // guide that explains the same words.
+  searchWeight: 0.5,
 }))
 
 function buildPageRegistry(pages) {

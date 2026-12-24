@@ -1,0 +1,884 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>pgroles</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cg fill='%23115e59'%3E%3Cpath d='M4 7v10c0 1.7 3.6 3 8 3s8-1.3 8-3V7'/%3E%3Cellipse cx='12' cy='7' rx='8' ry='3'/%3E%3C/g%3E%3Cpath d='M12 9l4 2v3a4 4 0 0 1-8 0v-3z' fill='%23f6c453'/%3E%3C/svg%3E">
+<style nonce="{nonce}">
+/* Stone for structure, amber for change and caution, teal for the system and for access given. */
+:root{color-scheme:light dark;
+--bg:light-dark(#f5f5f4,#0c0a09);--panel:light-dark(#fff,#1c1917);--well:light-dark(#fafaf9,#12100e);
+--ink:light-dark(#1c1917,#f5f5f4);--soft:light-dark(#57534e,#a8a29e);--line:light-dark(#d6d3d1,#44403c);
+--amber:light-dark(#b45309,#fbbf24);--amber-bg:light-dark(#fffbeb,#2b1d07);--amber-line:light-dark(#fcd34d,#78480c);
+--teal:light-dark(#0f766e,#5eead4);--teal-bg:light-dark(#f0fdfa,#0b2623);--teal-line:light-dark(#5eead4,#1b5f57);
+--go:light-dark(#1c1917,#f5f5f4);--on-go:light-dark(#fff,#1c1917);
+--sans:"IBM Plex Sans",ui-sans-serif,system-ui,sans-serif;--display:"Space Grotesk",var(--sans);
+--mono:"IBM Plex Mono",ui-monospace,Menlo,Consolas,monospace}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 var(--sans);font-variant-numeric:tabular-nums}
+h1,h2,h3,p,ul{margin:0;padding:0}
+ul{list-style:none}
+h1{font:600 18px/1 var(--display)}
+h2{font:600 22px/1.25 var(--display);overflow-wrap:anywhere}
+h3{font:600 15px/1.3 var(--display)}
+header{background:var(--panel);border-bottom:1px solid var(--line)}
+.bar{max-width:1360px;margin:auto;padding:0 clamp(14px,2.5vw,32px);display:flex;flex-wrap:wrap;align-items:center;gap:0 24px}
+.brand{display:flex;align-items:center;gap:8px;padding:14px 0}
+.brand svg{width:26px;height:26px}
+nav{display:flex;gap:4px;align-self:stretch}
+nav button{border:0;border-bottom:3px solid transparent;border-radius:0;background:none;padding:0 12px;min-height:54px;color:var(--soft);font-weight:500}
+nav button:hover:not(:disabled){border-color:var(--line);color:var(--ink)}
+nav button[aria-selected=true],nav button[aria-selected=true]:hover:not(:disabled){color:var(--ink);border-color:var(--amber)}
+.count{display:inline-block;min-width:22px;padding:0 6px;margin-left:6px;border-radius:11px;background:var(--amber-bg);border:1px solid var(--amber-line);color:var(--amber);font-size:13px;line-height:20px;text-align:center}
+.who{margin-left:auto;display:flex;flex-wrap:wrap;gap:4px 16px;align-items:center;padding:8px 0;color:var(--soft);font-size:14px;overflow-wrap:anywhere}
+.who label{display:flex;gap:8px;align-items:center}
+main{max-width:1360px;margin:auto;padding:20px clamp(14px,2.5vw,32px) 56px}
+.split{display:grid;grid-template-columns:minmax(270px,350px) minmax(0,1fr);gap:20px;align-items:start}
+.split.form{grid-template-columns:minmax(0,1fr) minmax(300px,410px)}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:6px}
+.group{display:grid;gap:8px;margin-bottom:22px}
+.group>h3{color:var(--soft);font-weight:600}
+button,input,select{font:inherit;color:inherit;border-radius:5px;min-height:40px}
+input,select{width:100%;background:var(--well);border:1px solid var(--line);padding:0 10px}
+input[type=checkbox]{width:18px;height:18px;min-height:0;flex:none;margin:2px 0 0;accent-color:var(--amber)}
+.who select{width:auto;min-height:34px}
+button{border:1px solid var(--line);background:var(--panel);padding:0 16px;cursor:pointer;font-weight:500}
+button:hover:not(:disabled){border-color:var(--ink)}
+button:disabled{opacity:.5;cursor:default}
+button.go{background:var(--go);border-color:var(--go);color:var(--on-go)}
+:focus-visible{outline:3px solid var(--amber);outline-offset:2px}
+.soft{color:var(--soft)}
+.small{font-size:14px}
+.mono{font-family:var(--mono);font-size:13px;overflow-wrap:anywhere}
+.item{display:grid;gap:3px;width:100%;text-align:left;padding:10px 14px;font-weight:400;height:auto}
+.item[aria-current=true]{border-color:var(--amber);box-shadow:inset 4px 0 var(--amber)}
+.item .row{display:flex;justify-content:space-between;gap:10px}
+.item b{font-weight:600;overflow-wrap:anywhere}
+.tally{display:flex;gap:10px;font-size:14px}
+.takes{color:var(--amber)}.gives{color:var(--teal)}
+.detail{padding:clamp(16px,2vw,24px);display:grid;gap:16px}
+.say{font-size:16px;max-width:75ch}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{border:1px solid var(--line);border-radius:4px;padding:2px 9px;font-size:14px;background:var(--well)}
+.chip.takes{background:var(--amber-bg);border-color:var(--amber-line)}
+.chip.gives{background:var(--teal-bg);border-color:var(--teal-line)}
+.note{border-left:4px solid var(--line);background:var(--well);padding:9px 13px;overflow-wrap:anywhere}
+.note.warn{border-color:var(--amber);background:var(--amber-bg)}
+.note.good{border-color:var(--teal);background:var(--teal-bg)}
+.sql{margin:0;max-height:min(56vh,640px);overflow:auto;border:1px solid var(--line);border-radius:5px;background:var(--well);font:13px/1.65 var(--mono);padding:8px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.sql span{display:block;padding:0 14px 0 50px;text-indent:-20px;position:relative}
+.sql span:empty::after{content:" "}
+.sql .takes{background:var(--amber-bg);color:inherit}
+.sql .takes::before{content:"−";position:absolute;left:12px;text-indent:0;color:var(--amber);font-weight:700}
+.sql.plain{padding-inline:14px}
+.actions{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.facts{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 18px;margin:0;font-size:14px}
+.facts dt{color:var(--soft)}.facts dd{margin:0;overflow-wrap:anywhere}
+.request{padding:14px 16px;display:grid;gap:8px}
+.request .row,.detail .row,.declares .row{display:flex;gap:14px;justify-content:space-between;align-items:baseline}
+.request p{overflow-wrap:anywhere}
+.name{white-space:break-spaces}
+.edges{display:grid;gap:4px;padding:9px 13px;background:var(--well);border-left:4px solid var(--teal)}
+.left{font:600 20px/1.2 var(--display);white-space:nowrap}
+.meter{height:4px;background:var(--line);overflow:hidden;border-radius:2px}
+.meter i{display:block;height:100%;background:var(--teal)}
+.past{border-top:1px solid var(--line);padding:9px 2px;display:grid;gap:2px}
+form{display:grid;gap:16px}
+.field{display:grid;gap:5px}
+.field>label,.field>.label{font-weight:600;font-size:14px}
+#ask{position:sticky;top:16px;padding:20px}
+.presets{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.presets button{padding:0 6px}
+.presets button[aria-pressed=true]{background:var(--go);color:var(--on-go);border-color:var(--go)}
+.state{font-size:14px;font-weight:500;text-align:right}
+.state.good{color:var(--teal)}.state.warn,.state.bad{color:var(--amber)}.state.quiet{color:var(--soft)}
+.empty{padding:28px 24px;display:grid;gap:6px}
+dialog{border:1px solid var(--line);border-radius:8px;background:var(--panel);color:inherit;padding:22px;width:min(540px,calc(100% - 28px))}
+dialog::backdrop{background:#0009}
+.check{display:flex;gap:10px;align-items:flex-start}
+#told{position:fixed;inset:auto 14px 18px;margin:auto;width:fit-content;max-width:min(680px,calc(100% - 28px));background:var(--ink);color:var(--bg);padding:11px 16px;border-radius:6px;overflow-wrap:anywhere;z-index:2}
+footer{max-width:1360px;margin:auto;padding:0 clamp(14px,2.5vw,32px) 28px;color:var(--soft);font-size:13px}
+#map-body{display:grid;gap:14px}
+.read-at{margin-left:auto;display:flex;gap:10px;align-items:center}
+.item .state{text-align:left}
+.actions button{display:inline-flex;gap:8px;align-items:center}
+.tools{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:end}
+.tools .field{width:min(100%,166px)}
+.key{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px;color:var(--soft)}
+.key>span{display:inline-flex;gap:6px;align-items:center}
+.key i{width:15px;height:15px;border-radius:3px;border:2px solid transparent}
+.wide{display:grid;grid-template-columns:minmax(0,1fr) minmax(310px,380px);gap:20px;align-items:start}
+.crumbs{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--line);min-height:50px}
+.crumbs button{min-height:34px;padding:0 12px}
+#map{display:grid;gap:14px}
+#grid{position:relative;overflow:auto;height:min(68vh,720px);cursor:pointer}
+#grid canvas{position:sticky;top:0;left:0;display:block}
+#grid:focus-visible{outline-offset:-3px}
+#says{padding:9px 14px;border-top:1px solid var(--line);font-size:14px;min-height:40px}
+#why{position:sticky;top:16px;max-height:calc(100vh - 32px);overflow:auto}
+.reach{display:grid;margin:0 -8px}
+.reach button{border:0;background:none;display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 10px;align-items:center;text-align:left;padding:6px 8px;min-height:44px;font-weight:400;overflow-wrap:anywhere}
+.reach button:hover:not(:disabled){background:var(--well)}
+.reach small{display:block;color:var(--soft);font-size:13px;line-height:1.35}
+.rights{display:inline-flex;gap:3px}
+.right{width:22px;height:22px;border-radius:4px;display:grid;place-items:center;font:600 12px/1 var(--sans);border:1.5px solid transparent}
+.right.none{color:var(--line)}.right.has{background:var(--teal);color:var(--panel)}
+.right.some{background:var(--teal-bg);border-color:var(--teal-line);color:var(--teal)}
+.right.set{border:1.5px dashed var(--teal);color:var(--teal)}
+.c .right.has{background:var(--c3)}.c .right.some{background:var(--amber-bg);border-color:var(--amber-line);color:var(--amber)}.c .right.set{border-color:var(--amber);color:var(--amber)}
+.routes{display:grid;gap:12px}
+.web{display:block;width:100%;height:auto}
+.web rect{fill:var(--well);stroke:var(--line)}.web text{fill:var(--ink);font:500 13px var(--sans)}
+.web path{fill:none;stroke:var(--line);stroke-width:1.5}.web .off{stroke-dasharray:5 4}.web .admin,.web path.admin.on{stroke:var(--amber);stroke-width:2;stroke-dasharray:1 5;stroke-linecap:round}
+.web .on rect{fill:var(--teal-bg);stroke:var(--teal)}.web path.on{stroke:var(--teal);stroke-width:2.5}
+.reach.still>div{display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 10px;align-items:center;padding:5px 8px}
+.reach .takes{color:var(--amber)}
+.key .k1{background:var(--l1)}.key .k2{background:var(--l2)}.key .k3{background:var(--l3)}
+.key.c .k1{background:var(--c1)}.key.c .k2{background:var(--c2)}.key.c .k3{background:var(--c3)}
+.key .edge{border:3px solid var(--l3);background:var(--l1)}.key.c .edge{border-color:var(--c3);background:var(--c1)}
+.key .corner{border:0;border-radius:0;background:linear-gradient(45deg,transparent 50%,var(--amber) 50%)}
+.declares{display:grid;gap:18px}
+.declares>section{display:grid;gap:6px;border-top:1px solid var(--line);padding-top:14px}
+.given{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 12px;padding:6px 0;overflow-wrap:anywhere}
+.given .rights{grid-row:span 2}
+.tag{font-size:13px;color:var(--soft);border:1px solid var(--line);border-radius:4px;padding:0 6px;margin-left:6px;white-space:nowrap}
+:root{--c1:light-dark(#fcd34d,#5c3a0b);--c2:light-dark(#d97706,#d18a1b);--c3:light-dark(#78350f,#fde68a)}
+:root{--l1:light-dark(#86d5ca,#1a5a54);--l2:light-dark(#1f9d92,#2ba99c);--l3:light-dark(#0b4a45,#a7f3e6)}
+@media(max-width:860px){.split,.split.form{grid-template-columns:minmax(0,1fr)}#ask{position:static}.who{margin:0;width:100%;border-top:1px solid var(--line)}nav button{padding:0 8px}}
+@media(max-width:860px){nav button{white-space:nowrap;flex:none}.tools{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}#tabs{overflow-x:auto}}
+@media(max-width:1080px){.wide{grid-template-columns:minmax(0,1fr)}#why{position:static;max-height:none}#grid{height:min(60vh,560px)}}
+</style>
+</head>
+<body>
+<header><div class="bar">
+  <div class="brand">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><g fill="#115e59"><path d="M4 7v10c0 1.66 3.58 3 8 3s8-1.34 8-3V7"/><ellipse cx="12" cy="7" rx="8" ry="3"/></g><path d="M12 9l4 2v3c0 2.2-1.8 4-4 4s-4-1.8-4-4v-3z" fill="#f6c453"/><circle cx="12" cy="14" r="1" fill="#292524"/></svg>
+    <h1>pgroles</h1>
+  </div>
+  <nav role="tablist" aria-label="Screens" id="tabs"></nav>
+  <div class="who"><label>Namespace <select id="namespace"></select></label><span id="who"></span></div>
+</div></header>
+<main>
+  <p class="note warn" id="trouble" role="alert" hidden></p>
+  <p class="note small" id="stale" hidden></p>
+  <section id="plans" role="tabpanel" aria-labelledby="tab-plans" class="split"><div id="plan-list"></div><div id="plan" class="panel"></div></section>
+  <section id="access" role="tabpanel" aria-labelledby="tab-access" class="split form" hidden>
+    <div id="requests"></div>
+    <form id="ask" class="panel" autocomplete="off">
+      <h2>Ask for access</h2>
+      <div class="field"><label for="ask-policy">Access</label><select id="ask-policy"></select><p class="small soft" id="ask-about"></p></div>
+      <div class="field"><label for="ask-subject">PostgreSQL role that gets it</label><input id="ask-subject" list="ask-subjects" required maxlength="63" spellcheck="false"><datalist id="ask-subjects"></datalist></div>
+      <div class="field"><label for="ask-duration">For how long</label><div class="presets" id="ask-presets"></div><input id="ask-duration" maxlength="64" spellcheck="false" placeholder="Or type one, such as 45m"></div>
+      <div class="field"><label for="ask-why">Why</label><input id="ask-why" maxlength="2048"></div>
+      <p class="note warn" id="ask-name" role="status" hidden></p>
+      <p class="note" id="ask-outcome"></p>
+      <p class="note warn" id="ask-refused" role="alert" hidden></p>
+      <button class="go" id="ask-go">Ask for access</button>
+    </form>
+  </section>
+  <section id="map" role="tabpanel" aria-labelledby="tab-map" hidden>
+    <div class="tools">
+      <div class="field"><label for="source">Database</label><select id="source"></select></div>
+      <div class="field"><label for="lens">Show who can</label><select id="lens"></select></div>
+      <div class="field"><label for="only">Narrow to those who</label><select id="only"></select></div>
+      <div class="field"><label for="find-role">Find a login</label><input id="find-role" type="search" spellcheck="false" autocomplete="off"></div>
+      <div class="field"><label for="find-place">Find a schema or table</label><input id="find-place" type="search" spellcheck="false" autocomplete="off"></div>
+      <div class="field"><label for="order">Order</label><select id="order"><option value="alike">Similar access together</option><option value="name">By name</option></select></div>
+      <div class="actions"><button type="button" id="open-file">Open a review file…</button><input type="file" id="file" accept=".json" hidden></div>
+    </div>
+    <div class="note warn" id="map-recorded" role="note" hidden></div>
+    <div id="map-missing" hidden></div>
+    <div id="map-body" hidden>
+      <div class="wide">
+        <div class="panel"><div class="crumbs" id="crumbs"></div>
+          <div id="grid" tabindex="0" role="application" aria-label="Map of access. Arrow keys move, Enter opens, Escape goes back." aria-describedby="says"><div id="size"><canvas id="ink"></canvas></div></div>
+          <p id="says" role="status"></p></div>
+        <div class="panel" id="why"></div>
+      </div>
+      <div class="key" id="key"></div>
+    </div>
+  </section>
+  <section id="policies" role="tabpanel" aria-labelledby="tab-policies" class="split" hidden><div id="policy-list"></div><div id="policy" class="panel"></div></section>
+</main>
+<footer>Names are the ones recorded on each object. They are only verified where the pgroles admission policies are installed.</footer>
+<dialog id="confirm" aria-labelledby="confirm-title"><form>
+  <h2 id="confirm-title"></h2>
+  <div id="confirm-body" class="field"></div>
+  <label class="check" id="confirm-check"><input type="checkbox" id="confirm-checked"><span id="confirm-check-text"></span></label>
+  <div class="field" id="confirm-message-field"><label for="confirm-message" id="confirm-message-label"></label><input id="confirm-message" maxlength="1000"></div>
+  <p class="small soft" id="confirm-as"></p>
+  <div class="actions"><button type="button" class="go" id="confirm-go"></button><button type="button" id="confirm-cancel">Cancel</button></div>
+</form></dialog>
+<p id="told" role="status" hidden></p>
+<script nonce="{nonce}">
+{
+const $ = id => document.getElementById(id);
+/** Makes an element. Text only ever goes in as text, as others choose it. */
+const h = (tag, props, ...children) => {
+  const [name, ...classes] = tag.split('.');
+  const el = document.createElement(name);
+  if (classes.length) el.className = classes.join(' ');
+  for (const [key, value] of Object.entries(props ?? {})) {
+    if (value == null) continue;
+    if (key.startsWith('on')) el.addEventListener(key.slice(2), value);
+    else if (key === 'data') Object.assign(el.dataset, value);
+    else if (key === 'role' || key.startsWith('aria-')) el.setAttribute(key, value);
+    else el[key] = value;
+  }
+  el.append(...children.flat(3).filter(child => child != null && child !== false && child !== ''));
+  return el;
+};
+const store = {
+  get(key) { try { return sessionStorage.getItem('pgroles-' + key); } catch { return null; } },
+  set(key, value) { try { sessionStorage.setItem('pgroles-' + key, value); } catch { /* It is then not remembered. */ } },
+};
+
+// ---- The server ----
+
+// The address carries the token once. It must not stay in the history.
+if (location.hash.length > 1) {
+  store.set('token', location.hash.slice(1));
+  history.replaceState(null, '', location.pathname);
+}
+const call = async (method, path, body) => {
+  const headers = { 'x-pgroles-token': store.get('token') ?? '' };
+  if (body) headers['content-type'] = 'application/json';
+  // A read that never ends would also end the refreshing. A write may have
+  // happened, so it is left to finish.
+  const signal = method === 'GET' ? AbortSignal.timeout(60000) : undefined;
+  const answer = await fetch('/api/' + path, { method, headers, signal, body: body && JSON.stringify(body) })
+    .catch(error => { throw new Error(error.name === 'TimeoutError' ? 'The Kubernetes API has not answered for a minute.'
+      : 'pgroles ui has stopped. Start it again and open the address it prints.'); });
+  if (!answer.ok) throw new Error(await answer.text() || `The answer was ${answer.status}.`);
+  return answer.json();
+};
+const at = (...parts) => parts.map(encodeURIComponent).join('/');
+
+// ---- Words and times ----
+
+const seconds = text => /^([0-9]+[smh])+$/.test(text ?? '')
+  ? [...text.matchAll(/([0-9]+)([smh])/g)].reduce((sum, [, n, unit]) => sum + n * { s: 1, m: 60, h: 3600 }[unit], 0) : NaN;
+const units = s => {
+  s = Math.max(0, Math.floor(s));
+  return [[Math.floor(s / 86400), 'd'], [Math.floor(s % 86400 / 3600), 'h'], [Math.floor(s % 3600 / 60), 'm'], [s % 60, 's']];
+};
+const inUnits = parts => parts.filter(([n]) => n).map(([n, unit]) => n + unit).join(' ') || '0s';
+/** All of a duration, as `1h 59s`. For what someone asks for or approves. */
+const exact = s => inUnits(units(s));
+/** Two units at most, as `1h 5m`. Only for time that is passing. */
+const span = s => {
+  const parts = units(s), first = parts.findIndex(([n]) => n);
+  return inUnits(parts.slice(first, first + 2));
+};
+/** A PostgreSQL name in quotes, with characters that can't be seen written out. */
+const quoted = name => '"' + name.replaceAll('"', '""').replace(/[^\P{C}]|[^\P{Z} ]/gu, char => `\\u{${char.codePointAt(0).toString(16)}}`) + '"';
+/** Quoted only where it could be mistaken for another name. */
+const named = name => h('span.name', {}, /^[\w$.@-]+$/.test(name) ? name : quoted(name));
+const ago = time => h('span', { data: { ago: Date.parse(time) }, title: new Date(time).toLocaleString() });
+const clock = time => new Date(time).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+/** Lists text or elements, as `a, b and c`. */
+const listed = words => words.flatMap((word, i) => [i && (i === words.length - 1 ? ' and ' : ', '), word]).filter(Boolean);
+const and = words => listed(words).join('');
+const tick = () => {
+  const now = Date.now();
+  for (const el of document.querySelectorAll('[data-ago]')) {
+    const s = (now - el.dataset.ago) / 1000;
+    el.textContent = s < 60 ? 'just now' : span(s).split(' ')[0] + ' ago';
+  }
+  $('stale').hidden = !all || now - refreshed < 15000;
+  if (!$('stale').hidden) $('stale').textContent = `This is how things were ${span((now - refreshed) / 1000)} ago. The page is waiting for a newer answer.`;
+  for (const el of document.querySelectorAll('[data-until]')) el.textContent = span((el.dataset.until - now) / 1000);
+  for (const el of document.querySelectorAll('[data-end]')) {
+    const { start, end } = el.dataset;
+    el.style.width = Math.max(0, Math.min(100, (end - now) / (end - start) * 100)) + '%';
+  }
+};
+
+// ---- What is there ----
+
+const TABS = { plans: 'Plans', access: 'Temporary access', map: 'Who has access', policies: 'Policies' };
+let me, space, all, drawn = '', tab = TABS[store.get('tab')] ? store.get('tab') : 'plans', chosen = store.get('plan'), chosenPolicy = store.get('policy');
+
+let telling;
+const tell = text => {
+  $('told').textContent = text;
+  $('told').hidden = false;
+  clearTimeout(telling);
+  telling = setTimeout(() => { $('told').hidden = true; }, 8000);
+};
+const trouble = error => {
+  $('trouble').hidden = !error;
+  $('trouble').textContent = error?.message ?? '';
+};
+
+const EVERY = 3000;
+let latest = 0, next, isLoading = false, refreshed = 0;
+/** Reads everything again. An answer still on its way is then not used. */
+const load = async () => {
+  const asked = ++latest;
+  clearTimeout(next);
+  isLoading = true;
+  await read(asked);
+  if (asked !== latest) return;
+  isLoading = false;
+  // Counted from the answer, so a slow one is not replaced before it comes.
+  next = setTimeout(refresh, EVERY);
+};
+const refresh = () => { if (!document.hidden && !isLoading) load(); };
+const read = async asked => {
+  const sent = Date.now();
+  try {
+    const found = await call('GET', at(space));
+    // An answer about another namespace, or from before a change, comes too late.
+    if (asked !== latest) return;
+    all = found;
+    refreshed = sent;
+    trouble();
+  } catch (error) {
+    if (asked === latest) trouble(error);
+    return;
+  }
+  draw();
+};
+const act = async (work, done) => {
+  try { tell(done(await work())); } catch (error) { tell(error.message); }
+  await load();
+};
+const missing = part => part.missing && h('p.note.small', {}, part.missing);
+const newest = (key, ...more) => (a, b) => {
+  const time = item => Date.parse([key, ...more].map(name => item[name]).find(Boolean) ?? 0);
+  return time(b) - time(a);
+};
+
+// ---- Asking to be sure ----
+
+/** Shows what is about to happen. `go` gets the message that was typed. */
+const confirm = ({ title, body, check, message, button, go }) => {
+  $('confirm-title').replaceChildren(...[title].flat());
+  $('confirm-body').replaceChildren(...body.filter(Boolean));
+  $('confirm-check').hidden = !check;
+  $('confirm-check-text').textContent = check ?? '';
+  $('confirm-checked').checked = false;
+  $('confirm-message-field').hidden = !message;
+  $('confirm-message-label').textContent = message ?? '';
+  $('confirm-message').value = '';
+  $('confirm-as').textContent = `You act as ${me.user} on ${me.context}.`;
+  $('confirm-go').textContent = button;
+  $('confirm-go').disabled = !!check;
+  $('confirm-checked').onchange = event => { $('confirm-go').disabled = !event.target.checked; };
+  $('confirm-go').onclick = () => { $('confirm').close(); go($('confirm-message').value); };
+  $('confirm').showModal();
+  if (message) $('confirm-message').focus();
+};
+$('confirm-cancel').onclick = () => $('confirm').close();
+// Enter in the message must not decide anything.
+$('confirm').querySelector('form').addEventListener('submit', event => event.preventDefault());
+
+// ---- Plans ----
+
+const total = (plan, kind) => plan.changes.filter(change => change.kind === kind).reduce((sum, { count }) => sum + count, 0);
+const tally = plan => h('span.tally', {},
+  [['takes', '−', 'take access away'], ['gives', '+', 'give access'], ['changes', '~', 'change something else']]
+    .filter(([kind]) => total(plan, kind))
+    .map(([kind, sign, what]) => h('span.' + kind, { title: `${total(plan, kind)} ${what}` }, sign + total(plan, kind))));
+
+/** On a narrow screen the plan is below the list. */
+const showPlan = () => {
+  if ($('plan').getBoundingClientRect().top > innerHeight / 2) $('plan').scrollIntoView();
+};
+
+const STATES = { waiting: 'Waiting for approval', operator: 'With the operator', preview: 'Previews, never run', past: 'Earlier' };
+const drawPlanList = () => {
+  const plans = all.plans.items;
+  const shown = Object.entries(STATES).map(([state, title]) => {
+    const some = plans.filter(plan => plan.state === state).sort(newest('created'));
+    if (!some.length) return null;
+    const max = 20;
+    return h('section.group', {}, h('h3', {}, title), some.slice(0, max).map(plan =>
+      h('button.item', { id: 'plan-' + plan.name, 'aria-current': plan.name === chosen, onclick: () => { chosen = plan.name; store.set('plan', chosen); drawn = ''; draw(); showPlan(); } },
+        h('span.row', {}, h('b', {}, plan.policy), h('span.soft.small', {}, ago(plan.created))),
+        plan.candidate && h('span.small', {}, 'Proposal ' + plan.candidate),
+        h('span.row', {}, tally(plan), state === 'past' && h('span.soft.small', {}, plan.phase)))),
+    some.length > max && h('p.small.soft', {}, `${some.length - max} older ones are not shown.`));
+  });
+  $('plan-list').replaceChildren(...[missing(all.plans), ...shown].filter(Boolean));
+};
+
+/** SQL by plan and the hash recorded for it. Others may be able to change either. */
+const sqls = new Map();
+const sqlKey = plan => [plan.uid, plan.changeDigest, plan.sqlHash].join();
+const readSql = async plan => {
+  const key = sqlKey(plan);
+  if (sqls.has(key)) return;
+  sqls.set(key, { loading: true });
+  try {
+    const found = await call('GET', at(space, 'plans', plan.name, 'sql'));
+    if (found.uid !== plan.uid || found.recordedHash !== plan.sqlHash) {
+      // The plan on the page is no longer the one in the cluster.
+      sqls.delete(key);
+      drawn = '';
+      return load();
+    }
+    sqls.set(key, found);
+  } catch (error) {
+    sqls.set(key, { error: error.message });
+  }
+  drawn = '';
+  draw();
+};
+const TAKES = /^\s*(REVOKE|DROP|REASSIGN)\b|^\s*ALTER DEFAULT PRIVILEGES\b.*\bREVOKE\b|\bOWNER TO\b|\bpg_terminate_backend\b/;
+const drawSql = sql => {
+  const lines = sql.replace(/\n$/, '').split('\n');
+  // Thousands of elements would make the page slow. The text is the same.
+  if (lines.length > 5000) return h('pre.sql.plain', { id: 'sql', tabIndex: 0 }, sql);
+  return h('pre.sql', { id: 'sql', tabIndex: 0 }, lines.map(line => h(TAKES.test(line) ? 'span.takes' : 'span', {}, line)));
+};
+
+const decidePlan = (plan, approved) => {
+  const { sql, complete, verified, hash, error } = sqls.get(sqlKey(plan)) ?? {};
+  const doubt = !approved ? null
+    : sql == null ? 'I approve without having seen the SQL here.'
+    : !complete ? 'I approve having seen only the start of the SQL here.'
+    : !verified ? 'I approve although this SQL could not be checked.' : null;
+  const takes = total(plan, 'takes');
+  confirm({
+    title: `${approved ? 'Approve' : 'Deny'} the changes to ${plan.policy}?`,
+    body: approved
+      ? [h('p', {}, plan.effect), takes > 0 && h('p.note.warn', {}, `${takes} of its changes ${takes === 1 ? 'takes' : 'take'} access away.`)]
+      : [h('p', {}, plan.candidate ? 'The proposal ends. A new version needs a new proposal.'
+        : 'This plan never runs. The operator makes a new one while the policy still asks for changes.')],
+    check: doubt,
+    message: approved ? 'Note for the record (optional)' : 'Why, for whoever proposed it (optional)',
+    button: approved ? 'Approve' : 'Deny',
+    go: message => act(
+      () => call('POST', at(space, 'plans', plan.name, 'decision'), { approved, message, uid: plan.uid, changeDigest: plan.changeDigest, sqlHash: hash, withoutSql: !!doubt })
+        // What was on the page may be why it was refused.
+        .catch(failed => { sqls.delete(sqlKey(plan)); drawn = ''; throw failed; }),
+      ({ decidedBy }) => `${approved ? 'Approved' : 'Denied'}, recorded as ${decidedBy}`),
+  });
+};
+
+const PHASES = { Approved: 'Approved, not run yet', Applying: 'The operator is running it', Applied: 'It ran', Failed: 'It failed', Superseded: 'Replaced or no longer needed', Rejected: 'Denied, it never runs' };
+const drawDecision = ({ verb, by, message }) => h('p.note', {},
+  `${verb[0].toUpperCase() + verb.slice(1)} by ${by ?? 'someone who is not recorded'}`, message && `: ${message}`);
+
+const drawPlan = () => {
+  const plans = all.plans.items;
+  const order = Object.keys(STATES);
+  const plan = plans.find(({ name }) => name === chosen)
+    ?? [...plans].sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state) || newest('created')(a, b))[0];
+  if (!plan) {
+    $('plan').replaceChildren(h('div.empty', {}, h('h2', {}, `No plans in ${space}`),
+      h('p.soft', {}, 'The operator makes a plan when a policy asks for changes to its database.')));
+    return;
+  }
+  chosen = plan.name;
+  const isOpen = plan.state === 'waiting' || plan.state === 'operator';
+  const key = sqlKey(plan), read = sqls.get(key) ?? {};
+  if (!sqls.has(key)) readSql(plan);
+  const scroll = $('sql')?.dataset.uid === plan.uid ? [$('sql').scrollTop, $('sql').scrollLeft] : null;
+  const isPast = plan.state === 'past';
+  $('plan').replaceChildren(h('div.detail', {},
+    h('div', {}, h('h2', {}, plan.policy), plan.candidate && h('p.soft', {}, 'Proposal ' + plan.candidate)),
+    h('p.say', {}, isPast ? `${plan.phase === 'Pending' && plan.decision ? 'The operator has yet to act on the decision' : PHASES[plan.phase] ?? plan.phase}${plan.appliedAt ? ', ' + clock(plan.appliedAt) : ''}.` : plan.effect),
+    plan.decision && drawDecision(plan.decision),
+    plan.superseded && h('p.note', {}, plan.superseded),
+    plan.error && h('p.note.warn', {}, plan.error),
+    plan.blockers.length > 0 && h('div.note.warn', {}, h('b', {}, 'It could not run as things are now'), plan.blockers.map(text => h('p', {}, text))),
+    plan.changes.length > 0 && h('div.chips', {}, plan.changes.map(({ count, what, kind }) =>
+      h('span.chip.' + kind, {}, `${{ takes: '−', gives: '+', changes: '~' }[kind]} ${count.toLocaleString()} ${what}`))),
+    read.altered && h('p.note.warn', {}, 'This SQL is not what the operator recorded for the plan. Someone may have changed it. It can’t be approved here.'),
+    read.complete && !read.altered && !read.verified && h('p.note.warn', {}, 'The operator recorded no hash for this SQL, so this page can’t tell whether someone has changed it.'),
+    read.complete === false && h('p.note.warn', {}, 'This is only the start of the SQL. The rest was too large for the operator to store.'),
+    read.error ? h('p.note.warn', {}, 'The SQL can’t be shown: ' + read.error)
+      : read.sql != null ? drawSql(read.sql) : h('p.soft', {}, 'Reading the SQL…'),
+    isOpen && h('div.actions', {},
+      plan.state === 'waiting' && h('button.go', { id: 'approve', disabled: !!plan.refused || read.altered || read.loading || !sqls.has(key), onclick: () => decidePlan(plan, true) }, 'Approve…'),
+      h('button', { id: 'deny', disabled: !!plan.refused, onclick: () => decidePlan(plan, false) }, 'Deny…'),
+      plan.refused && h('p.small.soft', {}, plan.refused)),
+    h('dl.facts', {},
+      h('dt', {}, 'Plan'), h('dd.mono', {}, plan.name),
+      plan.reconciliation && [h('dt', {}, 'Reconciliation'), h('dd', {}, plan.reconciliation)],
+      plan.statements != null && [h('dt', {}, 'SQL statements'), h('dd', {}, plan.statements.toLocaleString())],
+      plan.computedAt && [h('dt', {}, 'Made'), h('dd', {}, ago(plan.computedAt))],
+      isOpen && plan.revalidatedAt && [h('dt', {}, 'Still the same'), h('dd', {}, 'checked ', ago(plan.revalidatedAt))],
+      plan.changeDigest && [h('dt', {}, 'Digest'), h('dd.mono', {}, plan.changeDigest)])));
+  if ($('sql')) {
+    $('sql').dataset.uid = plan.uid;
+    if (scroll) [$('sql').scrollTop, $('sql').scrollLeft] = scroll;
+  }
+};
+
+// ---- Temporary access ----
+
+const roles = request => {
+  const edges = request.bundle ? request.bundle.memberships
+    : all.accessPolicies.items.find(({ name }) => name === request.policy)?.memberships ?? [];
+  return edges.length ? listed(edges.map(({ role }) => named(role))) : [request.policy];
+};
+const length = request => Number.isNaN(seconds(request.duration)) ? request.duration : exact(seconds(request.duration));
+const HOW = {
+  true: 'and has its privileges in every session',
+  false: 'and has its privileges only after SET ROLE',
+};
+/** What the operator froze for this request, which is what an approval covers. */
+const drawBundle = ({ database, databaseUid, fingerprint, existingLogin, subjectOid, memberships, hash }) => [
+  h('ul.edges', {}, memberships.map(({ role, member, inherit }) =>
+    h('li', {}, h('b.name', {}, quoted(member)), ' becomes a member of ', h('b.name', {}, quoted(role)), ` ${HOW[!!inherit]}.`))),
+  h('dl.facts', {},
+    h('dt', {}, 'Database'), h('dd', {}, database ? `Managed by the policy ${database}` : `Managed by ${unnamed()}, with UID ${databaseUid ?? 'not recorded'}`),
+    fingerprint && [h('dt', {}, 'Database identity'), h('dd.mono', {}, fingerprint)],
+    existingLogin && [h('dt', {}, 'Login'), h('dd', {}, `Must be the existing login with OID ${subjectOid ?? 'not recorded'}`)],
+    hash && [h('dt', {}, 'Bundle'), h('dd.mono', {}, hash)])];
+/** The policy of a database, when its name isn't known. */
+const unnamed = () => all.policies.missing ? 'a policy that you may not read' : 'a policy that is no longer here';
+/** Which memberships give nothing until SET ROLE, for one line. */
+const onlySwitched = ({ memberships }) => {
+  const switched = memberships.filter(({ inherit }) => !inherit);
+  if (!switched.length) return null;
+  return switched.length === memberships.length ? ', only after SET ROLE' : [', ', ...listed(switched.map(({ role }) => named(role))), ' only after SET ROLE'];
+};
+const drawKept = ({ retained }) => retained.length > 0 && h('p.note.warn', {},
+  'Still in place, as the policy gives it too: ', listed(retained.map(({ role, member }) => h('span', {}, named(role), ' for ', named(member)))), '.');
+const decideRequest = (request, approved) => confirm({
+  title: approved ? ['Approve ', ...roles(request), ' for ', named(request.subject), '?'] : `Deny the request by ${request.requestedBy}?`,
+  body: [approved && h('p', {}, `It lasts ${length(request)}, starting when the operator grants it. The operator then takes it back.`),
+    ...(approved && request.bundle ? drawBundle(request.bundle) : []),
+    approved && request.escalated && h('p.note.warn', {}, 'Check that the PostgreSQL role ', named(request.subject), ` belongs to ${request.requestedBy}. Nothing else checks it.`)],
+  message: approved ? 'Note for the record (optional)' : 'Why, for whoever asked (optional)',
+  button: approved ? 'Approve' : 'Deny',
+  go: message => act(
+    () => call('POST', at(space, 'requests', request.name, 'decision'), { approved, message, uid: request.uid, bundleHash: request.bundle?.hash, duration: request.duration, escalated: request.escalated }),
+    ({ decidedBy }) => `${approved ? 'Approved' : 'Denied'}, recorded as ${decidedBy}`),
+});
+const endRequest = request => {
+  const isActive = request.state === 'active';
+  confirm({
+    title: isActive ? ['End ', ...roles(request), ' for ', named(request.subject), ' now?'] : ['Withdraw the request for ', ...roles(request), '?'],
+    body: [h('p', {}, isActive ? 'The operator takes back what only this request gives. What the policy or another active request also gives stays. A session that already switched to the role keeps it until it disconnects.' : request.mayBeInEffect ? 'The access may already be in effect. The operator takes back what only this request gave.' : 'Nobody can approve it any more.'),
+      isActive && request.alsoGivenBy.length > 0 && h('p.note.warn', {}, `At least part of it stays, as ${request.alsoGivenBy.join(', ')} gives it too.`),
+      drawKept(request),
+      h('p.soft', {}, 'The request is deleted, so it won’t be listed under Earlier.')],
+    button: isActive ? 'End access' : 'Withdraw',
+    go: () => act(() => call('DELETE', at(space, 'requests', request.name) + '?uid=' + encodeURIComponent(request.uid)), () => isActive ? 'The operator is ending this request' : 'Withdrawn'),
+  });
+};
+
+const drawRequest = request => {
+  const { name, state } = request;
+  const isWaiting = state === 'waiting', isActive = state === 'active';
+  const until = isActive ? request.expiresAt : isWaiting ? request.approvalExpiresAt : null;
+  return h('article.panel.request', {},
+    h('div.row', {},
+      h('p', {}, h('b', {}, roles(request)), ' for ', h('b', {}, named(request.subject)), request.duration && !isActive && `, ${length(request)}`),
+      isActive && until && h('span.left', { data: { until: Date.parse(until) }, title: 'Ends ' + clock(until) })),
+    isActive && until && h('div.meter', { 'aria-hidden': true }, h('i', { data: { start: Date.parse(request.activatedAt), end: Date.parse(until) } })),
+    request.bundle && h('p.small.soft', {}, `On the database of ${request.bundle.database ?? unnamed()}`,
+      onlySwitched(request.bundle)),
+    request.justification && h('p', {}, request.justification),
+    h('p.small.soft', {}, 'Asked by ', request.requestedBy, ' ', ago(request.created), isWaiting && until && [', lapses in ', h('span', { data: { until: Date.parse(until) } })]),
+    request.escalated && isWaiting && h('p.note.warn', {}, `${request.requestedBy} doesn’t hold the use verb for ${request.policy}. Approving makes an exception.`),
+    request.decision && !isWaiting && request.decision.by && h('p.small.soft', {}, `${request.decision.verb === 'approved' ? 'Approved' : 'Denied'} by ${request.decision.by}`),
+    request.error && h('p.note.warn', {}, request.error),
+    drawKept(request),
+    request.deleting ? h('p.soft', {}, 'The operator is taking it back')
+      : state === 'denied' ? h('p.soft', {}, request.mayBeInEffect ? 'The access may be in effect until the operator takes it back' : 'It was not granted. The operator has yet to close the request')
+      : state === 'starting' ? h('p.soft', {}, request.mayBeInEffect ? `${request.error ? 'The operator has not finished granting it' : 'The operator is granting it'}. The access may already be in effect` : request.phase === 'Pending' ? 'Not granted yet. The operator is working out the access' : 'Approved, but not granted yet')
+      : state === 'ending' ? h('p.soft', {}, 'The time is over. The operator is taking it back') : null,
+    !request.deleting && h('div.actions', {},
+      isWaiting && !request.refused && h('button.go', { id: 'approve-' + name, onclick: () => decideRequest(request, true) }, 'Approve…'),
+      isWaiting && !request.mine && !request.refused && h('button', { id: 'deny-' + name, onclick: () => decideRequest(request, false) }, 'Deny…'),
+      request.mayDelete && (request.mine || isActive) && !['ending', 'denied'].includes(state) && h('button', { id: 'end-' + name, onclick: () => endRequest(request) }, isActive ? 'End now…' : 'Withdraw…'),
+      isWaiting && request.refused && h('p.small.soft', {}, request.refused)));
+};
+const ENDS = { Ended: 'Ended', Denied: 'Denied', Cancelled: 'Cancelled', ApprovalExpired: 'Nobody decided in time', Revoked: 'Revoked', Failed: 'Failed' };
+const drawPast = request => h('div.past', {},
+  h('p', {}, h('b', {}, roles(request)), ' for ', named(request.subject), h('span.soft', {}, ` · ${ENDS[request.phase] ?? request.phase} `, request.endedAt && ago(request.endedAt))),
+  h('p.small.soft', {}, [request.requestedBy, request.justification].filter(Boolean).join(': ')),
+  request.decision?.verb === 'denied' && h('p.small.soft', {}, `Denied by ${request.decision.by ?? 'someone who is not recorded'}${request.decision.message ? ': ' + request.decision.message : ''}`),
+  drawKept(request),
+  request.error && h('p.small.soft', {}, request.error));
+
+const drawRequests = () => {
+  const list = all.requests.items;
+  const of = (...states) => list.filter(({ state }) => states.includes(state)).sort(newest('created'));
+  const waiting = of('waiting'), coming = of('starting'), denied = of('denied'), going = of('active', 'ending'), past = of('past').sort(newest('endedAt', 'created'));
+  const isOpen = list.some(({ state }) => state !== 'past');
+  const group = (title, some, one) => some.length > 0 && h('section.group', {}, h('h3', {}, title), some.map(one));
+  $('requests').replaceChildren(...[missing(all.requests),
+    group('Waiting for approval', waiting, drawRequest),
+    group('Activation pending', coming, drawRequest),
+    group('Being denied', denied, drawRequest),
+    group('Access right now', going, drawRequest),
+    !all.requests.missing && !isOpen && h('div.panel.empty', {}, h('h2', {}, 'Nobody has temporary access'), h('p.soft', {}, `Nothing is waiting for approval in ${space} either.`)),
+    group('Earlier', past.slice(0, 20), drawPast)].filter(Boolean));
+  if (!isOpen && past.length) $('requests').firstElementChild.style.marginBottom = '22px';
+};
+
+/** `uid` and `generation` are of the policy as it was when it was chosen. */
+const ask = { policy: '', uid: null, generation: null, duration: '' };
+/** The chosen policy, unless it has been changed or replaced since. */
+const askPolicy = () => all.accessPolicies.items.find(({ name, uid, generation }) => name === ask.policy && uid === ask.uid && generation === ask.generation);
+const chooseAccess = policy => {
+  Object.assign(ask, { policy: policy?.name ?? '', uid: policy?.uid, generation: policy?.generation, duration: '' });
+  $('ask-duration').value = '';
+};
+const PRESETS = ['15m', '30m', '1h', '4h'];
+let sending = false;
+const syncAsk = () => {
+  const policy = askPolicy();
+  const subject = $('ask-subject').value;
+  $('ask').hidden = !all.mayRequest || !all.accessPolicies.items.length;
+  $('access').classList.toggle('form', !$('ask').hidden);
+  $('ask-name').hidden = !subject || named(subject).textContent === subject;
+  $('ask-name').replaceChildren('This asks for the role ', h('b.name', {}, quoted(subject)), subject !== subject.trim() ? ', including the space around it.' : ', exactly as written here.');
+  if (!policy) {
+    $('ask-about').textContent = ask.policy ? `${ask.policy} was changed or removed. Choose what to ask for again.` : '';
+    $('ask-outcome').textContent = 'Choose what to ask for.';
+    for (const button of $('ask-presets').children) button.disabled = true;
+    $('ask-go').disabled = true;
+    return;
+  }
+  $('ask-about').replaceChildren(policy.description ? policy.description + ' ' : '', 'Gives ', ...listed(policy.memberships.map(({ role, inherit }) => h('span', {}, named(role), !inherit && ' (with SET ROLE)'))), ` on ${policy.database}.`);
+  const max = seconds(policy.maximumDuration), typed = ask.duration || policy.defaultDuration || '', lasts = seconds(typed);
+  for (const button of $('ask-presets').children) {
+    button.disabled = seconds(button.textContent) > max;
+    button.setAttribute('aria-pressed', button.textContent === typed);
+  }
+  $('ask-why').required = policy.needsJustification || policy.mayUse === false;
+  const wrong = policy.unavailable ? `This can’t be asked for now. ${policy.unavailable}`
+    : Number.isNaN(lasts) ? 'Say for how long, such as 45m or 1h30m.'
+    : lasts > max ? `This policy gives at most ${exact(max)}.` : '';
+  const outcome = policy.mayUse === false
+    ? (policy.escalates ? 'You don’t hold the use verb for this, so someone must approve it as an exception.' : 'You don’t hold the use verb for this, so pgroles will probably deny it.')
+    : policy.needsApproval ? `Someone has to approve it. The ${exact(lasts)} starts then.`
+    : `You get it right away, for ${exact(lasts)}.`;
+  $('ask-outcome').textContent = wrong || outcome;
+  $('ask-go').disabled = !!wrong || sending;
+};
+const drawAsk = () => {
+  const policies = all.accessPolicies.items;
+  // Only a first choice is made here. If the chosen one is gone, another must
+  // not take its place under what was already typed.
+  if (!ask.policy) chooseAccess(policies.find(({ unavailable }) => !unavailable) ?? policies[0]);
+  $('ask-policy').replaceChildren(...(askPolicy() ? [] : [h('option', { value: '', selected: true, disabled: true }, 'Choose…')]), ...policies.map(({ name, displayName }) => h('option', { value: name, selected: name === askPolicy()?.name }, displayName ? `${displayName} (${name})` : name)));
+  $('ask-subjects').replaceChildren(...(askPolicy()?.subjects ?? []).map(value => h('option', { value })));
+  syncAsk();
+};
+$('ask-presets').append(...PRESETS.map(text => h('button', { type: 'button', onclick: () => { ask.duration = text; $('ask-duration').value = ''; syncAsk(); } }, text)));
+$('ask-policy').onchange = event => { chooseAccess(all.accessPolicies.items.find(({ name }) => name === event.target.value)); drawAsk(); };
+$('ask-subject').oninput = () => syncAsk();
+$('ask-duration').oninput = event => { ask.duration = event.target.value.replaceAll(' ', ''); syncAsk(); };
+$('ask').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (sending || !askPolicy()) return;
+  sending = true;
+  $('ask-refused').hidden = true;
+  syncAsk();
+  try {
+    await call('POST', at(space, 'requests'), { policy: ask.policy, policyUid: ask.uid, policyGeneration: ask.generation, subject: $('ask-subject').value, duration: ask.duration, justification: $('ask-why').value });
+    $('ask-why').value = '';
+    tell('Asked');
+  } catch (error) {
+    $('ask-refused').hidden = false;
+    $('ask-refused').textContent = error.message;
+  }
+  sending = false;
+  syncAsk();
+  await load();
+});
+
+/* {map} */
+// ---- Policies ----
+
+/** What policies declare, by UID and generation. */
+const declarations = new Map();
+/** The lists that are shown in full. */
+const unfolded = new Set();
+const versionOf = ({ uid, generation }) => `${uid} ${generation}`;
+const readPolicy = async policy => {
+  const version = versionOf(policy);
+  if (declarations.has(version)) return;
+  declarations.set(version, {});
+  try {
+    const found = await call('GET', at(space, 'policies', policy.name));
+    if (versionOf(found) === version) declarations.set(version, found); else declarations.delete(version);
+  } catch (error) { declarations.set(version, { error: error.message }); }
+  drawn = '';
+  draw();
+};
+/** A condition's type in words: `ApprovalUnset` is "Approval unset". */
+const spaced = type => type.replace(/([a-z])([A-Z])(?=[a-z])/g, (_, before, first) => `${before} ${first.toLowerCase()}`);
+const drawPolicyList = () => {
+  const { items } = all.policies, rank = { bad: 0, warn: 1, quiet: 2, good: 3 };
+  const urgent = policy => policy.notices.length ? 0 : rank[policy.tone];
+  $('policy-list').replaceChildren(...[missing(all.policies),
+    h('section.group', {}, [...items].sort((a, b) => urgent(a) - urgent(b) || a.name.localeCompare(b.name)).map(policy =>
+      h('button.item', { id: 'policy-' + policy.name, 'aria-current': policy.name === chosenPolicy, onclick: () => { showPolicy(policy.name); if ($('policy').getBoundingClientRect().top > innerHeight / 2) $('policy').scrollIntoView(); } },
+        h('b', {}, policy.name), h('span.state.' + (policy.notices.length ? 'warn' : policy.tone), {}, policy.notices.length ? spaced(policy.notices[0].type) : policy.state))))].filter(Boolean));
+};
+const showPolicy = name => { chosenPolicy = name; store.set('policy', name); drawn = ''; draw(); };
+
+const KINDS = { table: 'table', view: 'view', materialized_view: 'materialized view', sequence: 'sequence', function: 'function', procedure: 'procedure', routine: 'routine', type: 'type', schema: 'schema', database: 'database' };
+const lower = privileges => and(privileges.map(name => name.toLowerCase()));
+/** Squares for what a policy gives on the tables of a schema. */
+const declaredRights = grants => h('span.rights', { 'aria-hidden': true }, USES.map(([letter, , bit]) => {
+  const giving = grants.filter(({ object, privileges }) => object.type === 'table' && privileges.some(name => BITS[name] === bit));
+  const kind = giving.some(({ object }) => (object.name ?? '*') === '*') ? 'has' : giving.length ? 'some' : 'none';
+  return h('span.right.' + kind, {}, kind === 'none' ? '·' : letter);
+}));
+const onWhat = ({ type, name }) => type === 'schema' ? 'the schema' : (name ?? '*') === '*' ? `every ${KINDS[type] ?? type}` : `${KINDS[type] ?? type} ${name}`;
+const isGiven = ({ ensure }) => ensure !== 'absent';
+const some = (key, items, one, max = 12) => {
+  const isOpen = unfolded.has(key) || items.length <= max;
+  return [(isOpen ? items : items.slice(0, max)).map(one), !isOpen && h('p', {}, h('button', { type: 'button', id: 'all-' + key, onclick: () => { unfolded.add(key); drawn = ''; draw(); } }, `Show all ${items.length.toLocaleString()}`))];
+};
+
+const drawDeclaredSchema = ({ schemas, grants, defaults }, name) => {
+  const owner = schemas.find(schema => schema.name === name)?.owner;
+  const here = grants.filter(({ object }) => isGiven(object) && (object.type === 'schema' ? object.name : object.schema) === name);
+  const byRole = [...Map.groupBy(here.filter(isGiven), ({ role }) => role)].sort(([a], [b]) => a.localeCompare(b));
+  const next = Map.groupBy(defaults.filter(({ schema }) => schema === name), ({ owner }) => owner);
+  const onMap = model?.schemas.some(schema => schema.name === name);
+  return h('section', {},
+    h('div.row', {}, h('h3', {}, name, owner && h('span.soft.small', {}, ` owned by ${owner}`)), onMap && h('button', { type: 'button', onclick: () => showSchema(name) }, `Who has access in ${sources[view.source].title}`)),
+    some('schema-' + name, byRole, ([role, grants]) => h('div.given', {}, declaredRights(grants), h('b', {}, role),
+      h('p.small.soft', {}, capital(grants.map(({ object, privileges }) => `${lower(privileges)} on ${onWhat(object)}`).join('; '))))),
+    [...next].map(([creator, rules]) => {
+      const gives = rules.flatMap(({ grant }) => grant).filter(isGiven);
+      return gives.length > 0 && h('p.small', {}, h('b', {}, `When ${creator ?? 'the default owner'} creates something here: `),
+        [...Map.groupBy(gives, ({ role }) => role)].map(([role, rules]) => `${role} gets ${rules.map(({ privileges, on_type }) => `${lower(privileges)} on a ${KINDS[on_type] ?? on_type}`).join(', ')}`).join('; ') + '.');
+    }),
+    !byRole.length && h('p.small.soft', {}, 'The policy gives nobody access here.'));
+};
+const FLAGS = [['login', 'login'], ['superuser', 'superuser'], ['createrole', 'creates roles'], ['createdb', 'creates databases'], ['replication', 'replication'], ['bypassrls', 'bypasses row security']];
+const drawDeclaredRole = ({ memberships }) => role => {
+  const of = memberships.flatMap(({ role: name, members }) => members.filter(member => member.name === role.name).map(member => ({ ...member, role: name })));
+  const uses = of.filter(({ inherit, admin }) => inherit !== false || !admin), hands = of.filter(({ admin }) => admin);
+  return h('div', {}, h('p', {}, h('b', {}, role.name), FLAGS.filter(([key]) => role[key]).map(([, text]) => h('span.tag', {}, text)), role.external && h('span.tag', {}, 'managed elsewhere'), role.isMember && h('span.tag', {}, 'only a member')),
+    h('p.small.soft', {}, [role.comment, uses.length && `In ${and(uses.map(({ role, inherit }) => role + (inherit === false ? ' (with SET ROLE)' : '')))}`, hands.length && `Can hand out ${and(hands.map(({ role }) => role))}`,
+      role.connection_limit != null && role.connection_limit >= 0 && `At most ${plural(role.connection_limit, 'connection')}`, role.config && Object.keys(role.config).length > 0 && `Sets ${and(Object.keys(role.config))}`].filter(Boolean).map(text => text.replace(/\.$/, '')).join('. ')));
+};
+const drawDeclared = policy => {
+  const found = declarations.get(versionOf(policy));
+  if (!found) readPolicy(policy);
+  if (found?.error) return h('p.note.warn', {}, `What it declares can’t be shown: ${found.error}`);
+  if (!found?.roles) return h('p.soft', {}, 'Reading what it declares…');
+  const { schemas, roles, grants, defaults, memberships, retirements } = found, known = new Set(roles.map(({ name }) => name));
+  const names = [...new Set([...schemas.map(({ name }) => name), ...grants.map(({ object }) => object.type === 'schema' ? object.name : object.schema), ...defaults.map(({ schema }) => schema)].filter(Boolean))].sort();
+  const members = [...new Set(memberships.flatMap(({ members }) => members.map(({ name }) => name)))].filter(name => !known.has(name)).map(name => ({ name, isMember: true }));
+  const people = [...roles, ...members].sort((a, b) => !!b.login - !!a.login || a.name.localeCompare(b.name));
+  const isAdditive = policy.reconciliation === 'additive';
+  const absent = [...grants.filter(rule => !isGiven(rule)).map(({ role, privileges, object }) => `${isAdditive ? 'Not revoked, as the policy is additive: ' : 'Revokes '}${lower(privileges)} on ${onWhat(object)}${object.schema ? ` in ${object.schema}` : ''} from ${role}`),
+    ...defaults.flatMap(({ owner, schema, grant }) => grant.filter(rule => !isGiven(rule)).map(({ role, privileges, on_type }) => `${isAdditive ? 'Not revoked, as the policy is additive: ' : 'Revokes '}the default that gives ${role} ${lower(privileges)} on a ${KINDS[on_type] ?? on_type} that ${owner ?? 'the default owner'} creates${schema ? ` in ${schema}` : ''}`)),
+    ...retirements.map(({ role, terminate_sessions, reassign_owned_to, drop_owned }) => policy.reconciliation === 'authoritative'
+      ? `Drops the role ${role}` + [terminate_sessions && 'ends its sessions', reassign_owned_to && `gives what it owns to ${reassign_owned_to}`, drop_owned && 'drops what it still owns and takes away its grants'].filter(Boolean).map((step, i) => (i ? ', then ' : '. First ') + step).join('')
+      : `Keeps the role ${role}, although the policy retires it, as reconciliation is ${policy.reconciliation}`)];
+  const everywhere = [...grants.filter(rule => isGiven(rule) && rule.object.type === 'database').map(({ role, privileges, object }) => `${role} can ${lower(privileges)} on database ${object.name}`),
+    ...defaults.filter(({ schema }) => !schema).flatMap(({ owner, grant }) => grant.filter(isGiven).map(({ role, privileges, on_type }) => `${role} gets ${lower(privileges)} on every ${KINDS[on_type] ?? on_type} that ${owner} creates, in any schema`))];
+  const lines = (title, key, texts) => texts.length > 0 && h('section', {}, h('h3', {}, title), some(key, texts, text => h('p', {}, text)));
+  return h('div.declares', {},
+    some('schemas', names, name => drawDeclaredSchema(found, name), 8),
+    lines('In the whole database', 'everywhere', everywhere),
+    people.length > 0 && h('section', {}, h('h3', {}, plural(people.length, 'role')), some('roles', people, drawDeclaredRole(found), 20)),
+    lines('Revoked and retired', 'absent', absent),
+    absent.length > 0 && h('p.small.soft', {}, policy.mode === 'observe' && 'The policy only observes, so none of this runs. ', 'Only what a role was granted directly is revoked. It can still have the same access as an owner, or through PUBLIC or another role.'));
+};
+const howOften = policy => { const { interval } = declarations.get(versionOf(policy)) ?? {}; return interval ? ` every ${interval}` : ''; };
+const KEEPS = { authoritative: 'It takes away access that it manages and doesn’t declare.', additive: 'It only ever adds access.', adopt: 'It takes away access that it manages and doesn’t declare, but never drops a role.' };
+const drawPolicy = () => {
+  const { items } = all.policies;
+  const policy = items.find(({ name }) => name === chosenPolicy) ?? items[0];
+  if (!policy) {
+    $('policy').replaceChildren(h('div.empty', {}, h('h2', {}, all.policies.missing ? 'Policies can’t be shown' : `No policies in ${space}`), h('p.soft', {}, 'A PostgresPolicy says who has access to a database.')));
+    return;
+  }
+  chosenPolicy = policy.name;
+  const declared = declarations.get(versionOf(policy)) ?? {}, order = Object.keys(STATES);
+  const plans = all.plans.items.filter(plan => plan.policy === policy.name).sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state) || newest('created')(a, b));
+  const open = plans.filter(({ state }) => state !== 'past'), lent = all.accessPolicies.items.filter(({ database }) => database === policy.name);
+  $('policy').replaceChildren(h('div.detail', {},
+    h('div.row', {}, h('h2', {}, policy.name), h('span.state.' + policy.tone, {}, policy.state)),
+    h('p.say', {}, policy.mode === 'observe' ? `The operator compares the database with this policy${howOften(policy)}, and never changes it.`
+      : `The operator compares the database with this policy${howOften(policy)}. ${policy.approval === 'manual' ? 'Changes wait until someone approves the plan.' : 'It makes the changes by itself.'} ${KEEPS[policy.reconciliation] ?? ''}`),
+    policy.message && h('p.note.warn', {}, policy.message),
+    policy.notices.map(({ type, message }) => h('div.note.warn', {}, h('b', {}, spaced(type)), message && h('p', {}, message))),
+    policy.warnings.map(text => h('p.note', {}, text)),
+    (open.length > 0 || lent.length > 0) && h('div.actions', {},
+      open.slice(0, 3).map(plan => h('button', { type: 'button', onclick: () => { chosen = plan.name; store.set('plan', chosen); openTab('plans'); } }, plan.candidate ? `Proposal ${plan.candidate}` : STATES[plan.state] === STATES.waiting ? 'Plan waiting for approval' : 'Latest plan', ' ', tally(plan))),
+      lent.map(policy => h('button', { type: 'button', onclick: () => { chooseAccess(policy); openTab('access'); } }, `Ask for: ${policy.displayName ?? policy.name}`))),
+    drawDeclared(policy),
+    h('dl.facts', {},
+      policy.reconciledAt && [h('dt', {}, 'Last succeeded'), h('dd', {}, ago(policy.reconciledAt))],
+      declared.secrets?.length > 0 && [h('dt', {}, 'Connects with'), h('dd', {}, `Secret ${and(declared.secrets)}`)],
+      h('dt', {}, 'Reconciliation'), h('dd', {}, policy.reconciliation),
+      declared.transfersOwners && [h('dt', {}, 'Schema owners'), h('dd', {}, 'may be changed by it')])));
+};
+
+// ---- Everything ----
+
+const openTab = name => { tab = name; store.set('tab', tab); drawn = ''; draw(); };
+const drawTabs = () => {
+  const waits = { plans: all?.plans.items, access: all?.requests.items };
+  $('tabs').replaceChildren(...Object.entries(TABS).filter(([name]) => !me?.noCluster || name === 'map').map(([name, title]) => {
+    const n = waits[name]?.filter(({ state }) => state === 'waiting').length;
+    return h('button', { id: 'tab-' + name, type: 'button', role: 'tab', 'aria-selected': name === tab, 'aria-controls': name, onclick: () => openTab(name) },
+      title, n > 0 && h('span.count', { title: 'Waiting for approval' }, n));
+  }));
+  for (const name of Object.keys(TABS)) $(name).hidden = !(all || me?.noCluster) || name !== tab;
+};
+const draw = () => {
+  if (me.noCluster) { drawTabs(); drawMap(); return; }
+  if (!all) return;
+  const now = JSON.stringify([all, tab, chosen, chosenPolicy]);
+  if (now !== drawn) {
+    const focused = document.activeElement?.id;
+    drawTabs();
+    if (tab === 'plans') { drawPlan(); drawPlanList(); }
+    if (tab === 'access') { drawRequests(); drawAsk(); }
+    if (tab === 'map') drawMap();
+    if (tab === 'policies') { drawPolicy(); drawPolicyList(); }
+    drawn = JSON.stringify([all, tab, chosen, chosenPolicy]);
+    if (focused && document.activeElement?.id !== focused) $(focused)?.focus({ preventScroll: true });
+  }
+  tick();
+};
+$('namespace').onchange = event => {
+  space = event.target.value;
+  store.set('namespace', space);
+  chosen = chosenPolicy = null;
+  all = null;
+  // A role that was typed for one database may exist in another too.
+  chooseAccess(null);
+  $('ask').reset();
+  $('ask-refused').hidden = true;
+  drawTabs();
+  load();
+};
+
+const start = async () => {
+  drawTabs();
+  try { me = await call('GET', 'me'); } catch (error) { trouble(error); return; }
+  setInterval(tick, 1000);
+  if (me.noCluster) {
+    tab = 'map';
+    $('namespace').parentElement.hidden = true;
+    $('who').textContent = 'No cluster, only a database';
+    $('who').title = me.noCluster;
+    draw();
+    return;
+  }
+  const remembered = store.get('namespace');
+  space = me.namespaces.includes(remembered) ? remembered : me.namespace;
+  $('namespace').replaceChildren(...me.namespaces.map(name => h('option', { value: name, selected: name === space }, name)));
+  $('who').textContent = me.demo ? `Demo with made-up data. You are ${me.user}.` : `${me.user} on ${me.context}`;
+  await load();
+  document.addEventListener('visibilitychange', refresh);
+};
+start();
+}
+</script>
+</body>
+</html>

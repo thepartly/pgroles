@@ -164,14 +164,14 @@
                     "description": "Object kind and target to which the privileges apply.",
                     "properties": {
                       "name": {
-                        "description": "Object name, or \"*\" for all objects. Omit for schema-level grants;\nrequired for database grants, where it names the connected database.",
+                        "description": "Object name, or \"*\" for all objects of the type in the schema. A\n`schema` target puts the schema's name here, and a `database` target the\nconnected database's. `schema`, `database` and `type` targets take no\nwildcard.",
                         "maxLength": 256,
                         "minLength": 1,
                         "nullable": true,
                         "type": "string"
                       },
                       "schema": {
-                        "description": "Schema name. Required for most object types except database.",
+                        "description": "Schema that contains the object. Required except for `schema` and\n`database` targets, which must omit it.",
                         "maxLength": 63,
                         "minLength": 1,
                         "nullable": true,
@@ -596,6 +596,11 @@
                         "description": "Generate a random password and store it in a new Kubernetes Secret.\nMutually exclusive with `secretRef`.",
                         "nullable": true,
                         "properties": {
+                          "adoptExistingSecret": {
+                            "description": "Use the password in a Secret this policy did not create, such as one\nrestored from a backup or created ahead of time to keep an existing\npassword. Without it, a pre-existing Secret at the generated name is\nrefused, because anyone able to create Secrets in the namespace could\notherwise choose the role's password. Once the operator applies the\npassword it records the Secret's UID, and the flag can be removed.",
+                            "nullable": true,
+                            "type": "boolean"
+                          },
                           "length": {
                             "description": "Password length. Defaults to 32. Minimum 16, maximum 128.",
                             "format": "uint32",

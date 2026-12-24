@@ -148,7 +148,7 @@ jobs:
       # repository, so a newly published advisory must not stop the drift and
       # skill checks above from reporting on the change under review.
       - name: Install cargo-deny
-        run: cargo install cargo-deny@0.19.0 --locked
+        run: cargo install cargo-deny@0.22.2 --locked
 
       - name: Check dependencies
         run: cargo deny check
@@ -201,7 +201,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@1.100
         with:
           components: clippy
 
@@ -996,17 +996,19 @@ jobs:
 
       # The candidate scenarios below drive the `pgroles` CLI against this live
       # cluster, so the binary has to exist on the runner. Built from the
-      # Dockerfile's existing `cli` target rather than with a second cargo
+      # Dockerfile's existing CLI stage rather than with a second cargo
       # toolchain: `setup-e2e` has just built the operator image, so the shared
       # `base` stage and the cargo registry/target cache mounts are warm and
       # only the CLI crate itself is compiled.
       - name: Build the pgroles CLI
         run: |
-          docker build -f docker/Dockerfile --target cli -t pgroles-cli:e2e .
+          docker build -f docker/Dockerfile --target builder-cli -t pgroles-cli:e2e .
           container="$(docker create pgroles-cli:e2e)"
           trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
-          docker cp "$container:/usr/local/bin/pgroles" /usr/local/bin/pgroles
+          docker cp "$container:/out/pgroles" /usr/local/bin/pgroles
+          docker cp "$container:/out/kubectl-pgroles" /usr/local/bin/kubectl-pgroles
           pgroles --version
+          kubectl pgroles --version
 
       # The cluster scenarios are Rust tests that drive this cluster through
       # the Kubernetes API and a port-forward to PostgreSQL. They wait on
@@ -1022,7 +1024,10 @@ jobs:
         run: cargo test -p pgroles-operator --features cluster-e2e --test cluster_e2e --no-run
 
       - name: Recover from a Secret-first process crash
-        run: scripts/e2e-secret-first-crash.sh
+        run: scripts/e2e-secret-first-crash.sh after-secret
+
+      - name: Recover from a crash before the generated Secret is pinned
+        run: scripts/e2e-secret-first-crash.sh before-pin
 
       - name: Recover from a computed plan name collision
         run: scripts/e2e-plan-name-collision.sh
@@ -1764,7 +1769,7 @@ jobs:
           # staying absent is meaningful.
           reconcile_baseline=$(kubectl get pgr promo-policy \
             -o jsonpath='{.status.last_successful_reconcile_time}')
-          approve_plan "$cand_plan"
+          scripts/e2e-plugin-decision.sh default "$cand_plan"
           for i in $(seq 1 20); do
             reconcile_now=$(kubectl get pgr promo-policy \
               -o jsonpath='{.status.last_successful_reconcile_time}' 2>/dev/null || true)
@@ -2102,6 +2107,9 @@ jobs:
           grep -q 'not basic-policy' /tmp/cli-replaces.txt \
             || { echo "::error::the refusal did not name the policy mismatch"; exit 1; }
 
+          # The local UI writes a decision that the live CRD accepts.
+          scripts/e2e-ui-decision.sh default "$cli_plan"
+
           kubectl delete pgcand "$cli_cand" --wait=true
 
           # Cleanup
@@ -2207,6 +2215,7 @@ jobs:
           fi
           kubectl wait --for=jsonpath='{.status.conditionStatus.ready}'=true \
             validatingpolicy/pgroles-ephemeral-access-decision-integrity \
+            validatingpolicy/pgroles-ephemeral-access-unentitled-request-limit \
             --timeout=120s
 
       - name: Run ephemeral access lifecycle E2E

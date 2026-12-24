@@ -52,7 +52,6 @@ rendering and reloading a bundle produces the same role names. An explicit
 ```yaml
 # bundle.yaml
 shared:
-  default_owner: app_owner
   profiles:
     editor:
       grants:
@@ -120,7 +119,6 @@ spec:
   mode: apply
   approval: auto
   # ... paste the rendered manifest body here:
-  default_owner: app_owner
   profiles:
     editor:
       # ...
@@ -167,8 +165,37 @@ The `--check` flag exits with code **2** on drift and **0** on match, so any CI 
 - **Out-of-scope declarations**: a fragment defining a role or schema facet outside its declared `scope`.
 - **Duplicate ownership**: two fragments claiming the same role name, grant key, default-privilege key, or membership selector.
 - **Overlapping schema facets**: two fragments both managing the `owner` facet of the same schema, or both managing the `bindings` facet.
+- **Overlapping database claims**: two fragments listing the same database in `scope.databases`.
+- **An unclaimed default owner**: `shared.default_owner` would take over a schema whose `owner` facet no fragment holds.
 
 The error message names both fragments and the conflicting key, so reviewers can resolve it without running the database.
+
+## Scope enforcement
+
+A fragment may give access to what it owns to any role. It may not grant, or assert `ensure: absent`, on something it does not own. A fragment owns the roles in its `scope.roles` and the roles its schema bindings generate.
+
+| Declaration | What the fragment needs |
+|---|---|
+| Members of a role, including `pg_*` roles | Own the role being granted. The member may belong to anyone |
+| Database privileges for a role | Own the grantee, or list the database in `scope.databases` |
+| Database privileges for `PUBLIC` | List the database in `scope.databases` |
+| A role in `scope.roles` | No other fragment owns it |
+
+`scope_enforcement` in the bundle root decides what happens when a fragment breaks one of these rules:
+
+- `warn` (the default) composes the bundle and logs a warning for each one on stderr.
+- `strict` rejects the bundle and lists them all.
+
+```yaml
+scope_enforcement: strict
+sources:
+  - file: platform.yaml
+  - file: app.yaml
+```
+
+Use `strict` when fragments belong to teams that should not be able to change each other's access. Under `warn`, a fragment can add itself to another team's role. A later release will make `strict` the default.
+
+To fix a warning, move the rule to the fragment that owns the role. If no fragment owns it, add the role to `scope.roles`, or the database to `scope.databases`, of the one that should. Fragments still declare their own scope, so review changes to `scope` as you would a grant.
 
 ## Limitations
 

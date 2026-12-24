@@ -59,6 +59,13 @@ pub struct SqlContext {
     /// rest of the plan (and the pooled connection). When set, revokes
     /// restore this role explicitly instead of using `RESET ROLE`.
     pub execution_role: Option<String>,
+    /// The grantor this session's plain membership `GRANT` and `REVOKE` are
+    /// recorded under, when the session can't name it in `GRANTED BY`. On
+    /// Google AlloyDB, a non-superuser holding `alloydbsuperuser` acts as the
+    /// bootstrap superuser for role management but lacks its privileges, so
+    /// `GRANTED BY` that superuser fails. Membership changes attributed to
+    /// this grantor render without the clause.
+    pub implicit_membership_grantor: Option<String>,
 }
 
 impl SqlContext {
@@ -69,6 +76,7 @@ impl SqlContext {
             object_inventory: BTreeMap::new(),
             owned_relations: BTreeSet::new(),
             execution_role: None,
+            implicit_membership_grantor: None,
         }
     }
 
@@ -77,6 +85,24 @@ impl SqlContext {
     pub fn with_execution_role(mut self, execution_role: Option<String>) -> Self {
         self.execution_role = execution_role;
         self
+    }
+
+    /// Attach the session's implicit membership grantor (see
+    /// [`SqlContext::implicit_membership_grantor`]).
+    pub fn with_implicit_membership_grantor(mut self, grantor: Option<String>) -> Self {
+        self.implicit_membership_grantor = grantor;
+        self
+    }
+
+    /// The `GRANTED BY` clause, with its leading space, that attributes a
+    /// membership statement to `grantor`; empty when the session's plain
+    /// statements already are.
+    fn membership_granted_by(&self, grantor: &str) -> String {
+        if self.implicit_membership_grantor.as_deref() == Some(grantor) {
+            String::new()
+        } else {
+            format!(" GRANTED BY {}", quote_ident(grantor))
+        }
     }
 
     /// Attach live object inventory for safer wildcard rendering.
@@ -129,6 +155,7 @@ impl Default for SqlContext {
             object_inventory: BTreeMap::new(),
             owned_relations: BTreeSet::new(),
             execution_role: None,
+            implicit_membership_grantor: None,
         }
     }
 }
@@ -406,10 +433,10 @@ fn render_unscoped_statements(change: &Change, ctx: &SqlContext) -> Vec<String> 
             for (name, value) in [("INHERIT", inherit), ("ADMIN", admin)] {
                 if *value == Some(false) {
                     statements.push(format!(
-                        "REVOKE {name} OPTION FOR {} FROM {} GRANTED BY {} RESTRICT;",
+                        "REVOKE {name} OPTION FOR {} FROM {}{} RESTRICT;",
                         quote_ident(role),
                         quote_ident(member),
-                        quote_ident(grantor)
+                        ctx.membership_granted_by(grantor)
                     ));
                 }
             }
@@ -435,11 +462,11 @@ fn render_unscoped_statements(change: &Change, ctx: &SqlContext) -> Vec<String> 
                     options.push("SET FALSE");
                 }
                 statements.push(format!(
-                    "GRANT {} TO {} WITH {} GRANTED BY {};",
+                    "GRANT {} TO {} WITH {}{};",
                     quote_ident(role),
                     quote_ident(member),
                     options.join(", "),
-                    quote_ident(grantor)
+                    ctx.membership_granted_by(grantor)
                 ));
             }
             statements
@@ -1002,10 +1029,10 @@ fn sql_object_type_plural(object_type: ObjectType) -> &'static str {
         ObjectType::Table | ObjectType::View | ObjectType::MaterializedView => "TABLES",
         ObjectType::Sequence => "SEQUENCES",
         ObjectType::Function => "ROUTINES",
-        // PostgreSQL has no ALL TYPES IN SCHEMA syntax. Type grants should use
-        // specific object names, not wildcards. If we get here the manifest is
-        // likely misconfigured, but produce the closest valid SQL anyway.
-        ObjectType::Type => "TABLES",
+        // PostgreSQL has no ALL TYPES IN SCHEMA syntax, and manifest validation
+        // rejects a type wildcard. Any keyword it does accept here would grant
+        // on other objects, so render one it refuses.
+        ObjectType::Type => "TYPES",
         // Schema/Database don't use ALL ... IN SCHEMA syntax
         ObjectType::Schema | ObjectType::Database => "TABLES",
     }
@@ -1147,10 +1174,10 @@ fn render_remove_member(
     // the clause is version-gated alongside the data that feeds it.
     match grantor {
         Some(grantor) if ctx.supports_grant_with_options() => vec![format!(
-            "REVOKE {} FROM {} GRANTED BY {};",
+            "REVOKE {} FROM {}{};",
             quote_ident(role),
             quote_ident(member),
-            quote_ident(grantor)
+            ctx.membership_granted_by(grantor)
         )],
         _ => vec![format!(
             "REVOKE {} FROM {};",
@@ -1986,6 +2013,57 @@ mod tests {
             sql,
             "REVOKE \"editors\" FROM \"user@example.com\" GRANTED BY \"team_lead\";"
         );
+    }
+
+    #[test]
+    fn implicit_membership_grantor_renders_without_granted_by() {
+        let ctx =
+            SqlContext::default().with_implicit_membership_grantor(Some("postgres".to_string()));
+        let render = |change: Change| {
+            render_statements_with_context(&change, &ctx)
+                .unwrap()
+                .join("\n")
+        };
+        let live = crate::model::MembershipOptions {
+            inherit: true,
+            admin: false,
+            set: true,
+        };
+        let update = |grantor: &str, inherit: Option<bool>, admin: Option<bool>| {
+            Change::UpdateMemberOptions {
+                role: "owner".to_string(),
+                member: "app".to_string(),
+                grantor: grantor.to_string(),
+                inherit,
+                admin,
+                binding: Some(crate::membership_options::MembershipOptionBinding {
+                    executor: "executor".to_string(),
+                    set_effect: crate::membership_options::MembershipSetEffect::Preserve,
+                    expected: crate::membership_options::MembershipExpectedState::Present {
+                        options: live.clone(),
+                    },
+                    expected_edges: BTreeMap::from([(grantor.to_string(), live.clone())]),
+                }),
+            }
+        };
+        assert_eq!(
+            render(update("postgres", Some(false), None)),
+            "REVOKE INHERIT OPTION FOR \"owner\" FROM \"app\" RESTRICT;"
+        );
+        assert_eq!(
+            render(update("postgres", None, Some(true))),
+            "GRANT \"owner\" TO \"app\" WITH ADMIN TRUE;"
+        );
+        assert_eq!(
+            render(Change::RemoveMember {
+                role: "owner".to_string(),
+                member: "app".to_string(),
+                grantor: Some("postgres".to_string()),
+            }),
+            "REVOKE \"owner\" FROM \"app\";"
+        );
+        // Any other grantor is still named.
+        assert!(render(update("team_lead", None, Some(true))).contains("GRANTED BY \"team_lead\""));
     }
 
     #[test]

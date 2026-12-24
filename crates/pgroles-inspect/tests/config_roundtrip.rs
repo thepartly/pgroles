@@ -36,7 +36,7 @@ fn with_runtime<T>(future: impl std::future::Future<Output = T>) -> T {
 
 async fn execute_all(pool: &PgPool, statements: &[String]) {
     for statement in statements {
-        pool.execute(statement.as_str())
+        pool.execute(sqlx::AssertSqlSafe(statement.clone()))
             .await
             .unwrap_or_else(|error| panic!("failed to execute `{statement}`: {error}"));
     }
@@ -55,7 +55,9 @@ impl Drop for RoleCleanup {
                 .expect("failed to connect for cleanup");
             for role in roles {
                 let _ = pool
-                    .execute(format!(r#"DROP ROLE IF EXISTS "{role}";"#).as_str())
+                    .execute(sqlx::AssertSqlSafe(format!(
+                        r#"DROP ROLE IF EXISTS "{role}";"#
+                    )))
                     .await;
             }
         });
@@ -82,12 +84,16 @@ impl Drop for RoleAndSchemaCleanup {
                 .expect("failed to connect for cleanup");
             for schema in schemas {
                 let _ = pool
-                    .execute(format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE;"#).as_str())
+                    .execute(sqlx::AssertSqlSafe(format!(
+                        r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE;"#
+                    )))
                     .await;
             }
             for role in roles {
                 let _ = pool
-                    .execute(format!(r#"DROP ROLE IF EXISTS "{role}";"#).as_str())
+                    .execute(sqlx::AssertSqlSafe(format!(
+                        r#"DROP ROLE IF EXISTS "{role}";"#
+                    )))
                     .await;
             }
         });

@@ -33,7 +33,10 @@ async fn apply(pool: &PgPool, desired: &RoleGraph, config: &InspectConfig) {
     let mut transaction = pool.begin().await.unwrap();
     for change in diff(&current, desired) {
         for statement in render_statements(&change).unwrap() {
-            transaction.execute(statement.as_str()).await.unwrap();
+            transaction
+                .execute(sqlx::AssertSqlSafe(statement))
+                .await
+                .unwrap();
         }
     }
     transaction.commit().await.unwrap();
@@ -62,9 +65,8 @@ async fn fixture() -> (PgPool, String, String) {
     );
     let schema = format!("routine_{suffix}");
     let role = format!("routine_role_{suffix}");
-    pool.execute(
-        format!(
-            r#"
+    pool.execute(sqlx::AssertSqlSafe(format!(
+        r#"
         CREATE SCHEMA "{schema}";
         CREATE ROLE "{role}";
         CREATE FUNCTION "{schema}".backoff_duration(attempt smallint, max_attempts smallint)
@@ -84,18 +86,18 @@ async fn fixture() -> (PgPool, String, String) {
             RETURNS text LANGUAGE sql AS 'SELECT value::text';
         REVOKE EXECUTE ON ALL ROUTINES IN SCHEMA "{schema}" FROM PUBLIC;
     "#
-        )
-        .as_str(),
-    )
+    )))
     .await
     .unwrap();
     (pool, schema, role)
 }
 
 async fn cleanup(pool: PgPool, schema: &str, role: &str) {
-    pool.execute(format!(r#"DROP SCHEMA "{schema}" CASCADE; DROP ROLE "{role}";"#).as_str())
-        .await
-        .unwrap();
+    pool.execute(sqlx::AssertSqlSafe(format!(
+        r#"DROP SCHEMA "{schema}" CASCADE; DROP ROLE "{role}";"#
+    )))
+    .await
+    .unwrap();
     pool.close().await;
 }
 
@@ -187,9 +189,9 @@ async fn routine_signatures_converge_across_catalog_spellings() {
 #[ignore = "requires a live PostgreSQL"]
 async fn routine_aliases_resolve_public_absences_and_reject_conflicts() {
     let (pool, schema, role) = fixture().await;
-    pool.execute(
-        format!(r#"GRANT EXECUTE ON ALL ROUTINES IN SCHEMA "{schema}" TO PUBLIC;"#).as_str(),
-    )
+    pool.execute(sqlx::AssertSqlSafe(format!(
+        r#"GRANT EXECUTE ON ALL ROUTINES IN SCHEMA "{schema}" TO PUBLIC;"#
+    )))
     .await
     .unwrap();
     let absent = json!({

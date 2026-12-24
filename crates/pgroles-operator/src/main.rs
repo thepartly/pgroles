@@ -35,6 +35,7 @@ use pgroles_operator::observability::{
 use pgroles_operator::plan::PlanRetention;
 use pgroles_operator::reconciler::{error_policy, reconcile};
 use pgroles_operator::request_index::RequestIndex;
+use pgroles_operator::request_retention::EntitlementDenialRetention;
 
 /// Build a controller with the operator-wide concurrency bound already applied.
 ///
@@ -112,6 +113,8 @@ fn policy_trigger_hash(policy: &PostgresPolicy) -> Option<u64> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     // Initialize structured stdout logs and, when configured, export the same
     // events through OTLP. Lifecycle audit events therefore survive outside
     // the cluster without making Kubernetes objects the system of record.
@@ -193,6 +196,13 @@ async fn main() -> anyhow::Result<()> {
             "plan retention bounds set from environment"
         );
     }
+    let entitlement_denial_retention = EntitlementDenialRetention::from_env()?;
+    if entitlement_denial_retention != EntitlementDenialRetention::default() {
+        info!(
+            ?entitlement_denial_retention,
+            "entitlement denial retention bounds set from environment"
+        );
+    }
 
     // Create the shared operator context.
     let ctx = Arc::new(
@@ -203,7 +213,8 @@ async fn main() -> anyhow::Result<()> {
             request_index.clone(),
             watch_namespace.clone(),
         )
-        .with_plan_retention(plan_retention),
+        .with_plan_retention(plan_retention)
+        .with_entitlement_denial_retention(entitlement_denial_retention),
     );
 
     // Watch all PostgresPolicy resources across all namespaces.

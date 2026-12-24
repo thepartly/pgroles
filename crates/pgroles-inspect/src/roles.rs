@@ -257,7 +257,7 @@ mod tests {
             let pool = PgPool::connect(&database_url())
                 .await
                 .expect("failed to connect to live test database");
-            pool.execute(sql)
+            pool.execute(sqlx::AssertSqlSafe(sql.to_owned()))
                 .await
                 .expect("failed to execute setup SQL");
         });
@@ -395,10 +395,9 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .expect("failed to read current database name");
-            pool.execute(
-                format!(r#"ALTER ROLE "{login}" IN DATABASE "{dbname}" SET "work_mem" = '64MB';"#)
-                    .as_str(),
-            )
+            pool.execute(sqlx::AssertSqlSafe(format!(
+                r#"ALTER ROLE "{login}" IN DATABASE "{dbname}" SET "work_mem" = '64MB';"#
+            )))
             .await
             .expect("failed to set per-database config");
 

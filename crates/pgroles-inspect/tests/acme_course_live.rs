@@ -42,7 +42,7 @@ fn isolated(source: &str, prefix: &str) -> String {
 async fn execute(pool: &PgPool, sql: &str) {
     let mut transaction = pool.begin().await.expect("begin transaction");
     transaction
-        .execute(sql)
+        .execute(sqlx::AssertSqlSafe(sql.to_owned()))
         .await
         .unwrap_or_else(|error| panic!("failed SQL: {sql}\n{error}"));
     transaction.commit().await.expect("commit SQL");
@@ -72,13 +72,16 @@ async fn plan(pool: &PgPool, yaml: &str) -> Vec<Change> {
 async fn assert_orders_access(pool: &PgPool, prefix: &str, role: &str, allowed: bool) {
     let mut transaction = pool.begin().await.expect("begin reader probe");
     transaction
-        .execute(format!("SET LOCAL ROLE {prefix}{role}").as_str())
+        .execute(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL ROLE {prefix}{role}"
+        )))
         .await
         .expect("select reader identity");
-    let result =
-        sqlx::query_scalar::<_, i32>(&format!("SELECT id FROM {prefix}app.orders ORDER BY id"))
-            .fetch_all(&mut *transaction)
-            .await;
+    let result = sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM {prefix}app.orders ORDER BY id"
+    )))
+    .fetch_all(&mut *transaction)
+    .await;
     transaction
         .rollback()
         .await
@@ -114,20 +117,26 @@ impl Drop for Cleanup {
                 if let Ok(pool) = PgPool::connect(&self.database_url).await {
                     for schema in ["app", "legacy"] {
                         let _ = pool
-                            .execute(
-                                format!("DROP SCHEMA IF EXISTS {}{schema} CASCADE", self.prefix)
-                                    .as_str(),
-                            )
+                            .execute(sqlx::AssertSqlSafe(format!(
+                                "DROP SCHEMA IF EXISTS {}{schema} CASCADE",
+                                self.prefix
+                            )))
                             .await;
                     }
                     for role in ROLES {
                         let _ = pool
-                            .execute(format!("DROP OWNED BY {}{role}", self.prefix).as_str())
+                            .execute(sqlx::AssertSqlSafe(format!(
+                                "DROP OWNED BY {}{role}",
+                                self.prefix
+                            )))
                             .await;
                     }
                     for role in ROLES {
                         let _ = pool
-                            .execute(format!("DROP ROLE IF EXISTS {}{role}", self.prefix).as_str())
+                            .execute(sqlx::AssertSqlSafe(format!(
+                                "DROP ROLE IF EXISTS {}{role}",
+                                self.prefix
+                            )))
                             .await;
                     }
                 }

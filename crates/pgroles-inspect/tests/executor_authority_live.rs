@@ -17,19 +17,16 @@ const PASSWORD: &str = "eap-test-password";
 const ROLES: &str = "\"eap-fresh-editor\", eap_seeded_owner, eap_app_core, eap_exec";
 
 async fn reset(root: &PgPool, self_grant: &str) {
-    root.execute(format!("DROP ROLE IF EXISTS {ROLES}").as_str())
+    root.execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {ROLES}")))
         .await
         .unwrap();
-    root.execute(
-        format!(
-            "CREATE ROLE {EXECUTOR} LOGIN CREATEROLE PASSWORD '{PASSWORD}';
-             ALTER ROLE {EXECUTOR} SET createrole_self_grant = '{self_grant}';
-             CREATE ROLE eap_app_core LOGIN;
-             CREATE ROLE eap_seeded_owner;
-             GRANT eap_seeded_owner TO {EXECUTOR} WITH ADMIN OPTION"
-        )
-        .as_str(),
-    )
+    root.execute(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {EXECUTOR} LOGIN CREATEROLE PASSWORD '{PASSWORD}';
+         ALTER ROLE {EXECUTOR} SET createrole_self_grant = '{self_grant}';
+         CREATE ROLE eap_app_core LOGIN;
+         CREATE ROLE eap_seeded_owner;
+         GRANT eap_seeded_owner TO {EXECUTOR} WITH ADMIN OPTION"
+    )))
     .await
     .unwrap();
 }
@@ -73,7 +70,7 @@ async fn apply(pool: &PgPool, changes: &[Change], case: &str) {
     let statements = render_batch_with_context(changes, &SqlContext::default()).unwrap();
     let mut tx = pool.begin().await.unwrap();
     for statement in statements {
-        tx.execute(statement.sql.as_str())
+        tx.execute(sqlx::AssertSqlSafe(statement.sql.clone()))
             .await
             .unwrap_or_else(|error| panic!("{case}: {}: {error}", statement.sql));
     }
@@ -196,7 +193,7 @@ memberships:
             pool.close().await;
         }
     }
-    root.execute(format!("DROP ROLE IF EXISTS {ROLES}").as_str())
+    root.execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {ROLES}")))
         .await
         .unwrap();
     root.close().await;
@@ -238,7 +235,7 @@ memberships:
     )
     .await;
     pool.close().await;
-    root.execute(format!("DROP ROLE IF EXISTS {ROLES}").as_str())
+    root.execute(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {ROLES}")))
         .await
         .unwrap();
     root.close().await;
@@ -293,19 +290,16 @@ async fn partial_membership_removal_keeps_inherited_default_privilege_authority(
         return;
     }
     for retained_inherits in [true, false] {
-        pool.execute(
-            format!(
-                "BEGIN;
-                 CREATE ROLE eap_part_exec CREATEROLE NOINHERIT;
-                 CREATE ROLE eap_part_owner;
-                 GRANT eap_part_owner TO eap_part_exec
-                     WITH ADMIN TRUE, INHERIT {retained_inherits}, SET FALSE;
-                 SET LOCAL ROLE eap_part_exec;
-                 GRANT eap_part_owner TO eap_part_exec
-                     WITH INHERIT TRUE, SET TRUE GRANTED BY eap_part_exec"
-            )
-            .as_str(),
-        )
+        pool.execute(sqlx::AssertSqlSafe(format!(
+            "BEGIN;
+             CREATE ROLE eap_part_exec CREATEROLE NOINHERIT;
+             CREATE ROLE eap_part_owner;
+             GRANT eap_part_owner TO eap_part_exec
+                 WITH ADMIN TRUE, INHERIT {retained_inherits}, SET FALSE;
+             SET LOCAL ROLE eap_part_exec;
+             GRANT eap_part_owner TO eap_part_exec
+                 WITH INHERIT TRUE, SET TRUE GRANTED BY eap_part_exec"
+        )))
         .await
         .unwrap();
         let changes = vec![
@@ -326,7 +320,7 @@ async fn partial_membership_removal_keeps_inherited_default_privilege_authority(
         let mut failure = None;
         'plan: for change in &changes {
             for statement in render_statements(change).unwrap() {
-                if let Err(error) = pool.execute(statement.as_str()).await {
+                if let Err(error) = pool.execute(sqlx::AssertSqlSafe(statement.clone())).await {
                     failure = Some((statement, error));
                     break 'plan;
                 }

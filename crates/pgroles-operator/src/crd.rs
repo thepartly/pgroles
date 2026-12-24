@@ -992,6 +992,14 @@ pub struct GeneratePasswordSpec {
     #[serde(default)]
     #[schemars(length(min = 1, max = MAX_SECRET_KEY))]
     pub secret_key: Option<String>,
+    /// Use the password in a Secret this policy did not create, such as one
+    /// restored from a backup or created ahead of time to keep an existing
+    /// password. Without it, a pre-existing Secret at the generated name is
+    /// refused, because anyone able to create Secrets in the namespace could
+    /// otherwise choose the role's password. Once the operator applies the
+    /// password it records the Secret's UID, and the flag can be removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopt_existing_secret: Option<bool>,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -1163,6 +1171,16 @@ pub struct PostgresPolicyStatus {
     #[serde(default)]
     pub managed_database_identity: Option<String>,
 
+    /// The database this policy's connection reached, as the server reports
+    /// it. Other policies compare against this to detect ownership conflicts
+    /// on one database, or on one server, reached through different Secrets
+    /// or namespaces.
+    // Serialized as `null` when absent: status is written as a merge patch,
+    // and an omitted field would leave a target recorded through an earlier
+    // connection in place after the server stops identifying itself.
+    #[serde(default)]
+    pub resolved_database_target: Option<ResolvedDatabaseTarget>,
+
     /// Roles claimed by this policy's declared ownership scope.
     #[serde(default)]
     pub owned_roles: Vec<String>,
@@ -1178,6 +1196,18 @@ pub struct PostgresPolicyStatus {
     /// Last applied password source version for each password-managed role.
     #[serde(default)]
     pub applied_password_source_versions: BTreeMap<String, String>,
+
+    /// UID of the generated password Secret this policy trusts, per role.
+    /// Mirrored in the `pgroles.io/generated-secret-uids` annotation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub generated_secret_uids: BTreeMap<String, String>,
+
+    /// Per role, a commitment to the password of a generated Secret the
+    /// operator is creating, kept until the Secret's UID is recorded in
+    /// `generated_secret_uids`. Mirrored in the
+    /// `pgroles.io/generated-secret-pending` annotation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub generated_secret_pending: BTreeMap<String, String>,
 
     /// Consecutive transient operational failures used for exponential backoff.
     #[serde(default)]
@@ -1643,6 +1673,14 @@ impl std::fmt::Display for PlanPhase {
 pub const EPHEMERAL_BUNDLE_ENCODING_V1: &str = "pgroles.io/ephemeral-membership-bundle-v1";
 pub const EPHEMERAL_MEMBERSHIP_SEMANTICS_V1: &str =
     "postgres-membership-v1-admin-false-set-server-default";
+/// `decidedBy.username` the operator asserts when it denies a request because
+/// its requester is not entitled. The reference admission policy replaces it
+/// with the operator's authenticated identity; without that policy this
+/// reserved name is what the record shows. Mirrors the plan lifecycle's
+/// auto-approval actor.
+pub const ENTITLEMENT_DENIAL_ACTOR: &str = "system:pgroles-operator(requester-entitlement)";
+/// `Denied` reason the operator records for a requester without the `use` verb.
+pub const REASON_REQUESTER_NOT_ENTITLED: &str = "RequesterNotEntitled";
 /// A GitOps-managed bundle of PostgreSQL memberships that may be requested.
 #[derive(CustomResource, KubeSchema, Debug, Clone, Serialize, Deserialize)]
 #[kube(
@@ -1656,6 +1694,7 @@ pub const EPHEMERAL_MEMBERSHIP_SEMANTICS_V1: &str =
     printcolumn = r#"{"name":"Target","type":"string","jsonPath":".spec.postgresPolicyRef.name"}"#,
     printcolumn = r#"{"name":"Accepted","type":"string","jsonPath":".status.conditions[?(@.type==\"Accepted\")].status"}"#,
     printcolumn = r#"{"name":"Suspended","type":"boolean","jsonPath":".spec.suspend"}"#,
+    printcolumn = r#"{"name":"Unentitled","type":"string","jsonPath":".spec.approval.unentitledRequesters","priority":1}"#,
     printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#
 )]
 #[serde(rename_all = "camelCase")]
@@ -1665,6 +1704,9 @@ pub struct EphemeralAccessPolicySpec {
     #[schemars(length(min = 1, max = 32))]
     /// Role memberships that this policy permits a subject to request.
     pub memberships: Vec<EphemeralMembership>,
+    #[serde(default)]
+    /// Whether subject roles must be declared or may be existing PostgreSQL logins.
+    pub subject_mode: EphemeralSubjectMode,
     #[schemars(length(max = 64), regex(pattern = r"^([0-9]+[smh])+$"))]
     /// Longest permitted access duration, using s, m, and h units.
     pub maximum_duration: String,
@@ -1691,6 +1733,19 @@ pub struct EphemeralAccessPolicySpec {
     #[schemars(length(max = 2048))]
     /// Optional explanation of the access this policy provides.
     pub description: Option<String>,
+}
+
+#[derive(JsonSchema, Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum EphemeralSubjectMode {
+    #[default]
+    Declared,
+    ExistingLogin,
+}
+
+impl EphemeralSubjectMode {
+    fn is_declared(&self) -> bool {
+        *self == Self::Declared
+    }
 }
 
 fn default_pending_request_ttl() -> String {
@@ -1720,9 +1775,27 @@ pub struct EphemeralJustificationPolicy {
 }
 
 #[derive(KubeSchema, Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EphemeralApprovalPolicy {
     /// Automatic activates without a human decision; Required waits for approval.
+    /// Applies to requesters recorded as entitled, and to requests on which no
+    /// admission layer recorded an entitlement.
     pub mode: EphemeralApprovalMode,
+    /// How requests from requesters recorded as lacking the logical `use` verb
+    /// are handled. Reject ends them as Rejected. RequireApproval holds them for
+    /// a decision by a holder of the `approve-unentitled` verb, whatever `mode`
+    /// says; it also discloses this policy's existence, bundle, and limits to
+    /// anyone who can create requests in the namespace.
+    #[serde(default)]
+    pub unentitled_requesters: UnentitledRequesterHandling,
+}
+
+/// Handling of requests whose requester does not hold the logical `use` verb.
+#[derive(JsonSchema, Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum UnentitledRequesterHandling {
+    #[default]
+    Reject,
+    RequireApproval,
 }
 
 #[derive(JsonSchema, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1761,8 +1834,37 @@ pub struct EphemeralAccessPolicyStatus {
     printcolumn = r#"{"name":"Access Policy","type":"string","jsonPath":".spec.accessPolicyRef.name"}"#,
     printcolumn = r#"{"name":"Subject","type":"string","jsonPath":".spec.subject.role"}"#,
     printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#,
+    printcolumn = r#"{"name":"Approval","type":"string","jsonPath":".status.approvalRequirement"}"#,
+    printcolumn = r#"{"name":"Entitlement","type":"string","jsonPath":".spec.entitlement","priority":1}"#,
     printcolumn = r#"{"name":"Expires","type":"date","jsonPath":".status.expiresAt"}"#,
-    printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#
+    printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#,
+    // Root-level rules: they read `spec.entitlement` and `status` together,
+    // which neither struct can do alone. They bind an unentitled request to an
+    // escalated approval in the API server itself, so they hold against an
+    // older or faulty controller and without any admission layer.
+    validation = Rule::new(
+        "!(has(self.spec.entitlement) && self.spec.entitlement == 'Unentitled') || !has(self.status) || !has(self.status.resolvedAccess) || (has(self.status.approvalRequirement) && self.status.approvalRequirement == 'Escalated')"
+    ).message("a resolved request from an unentitled requester must record approvalRequirement Escalated"),
+    validation = Rule::new(
+        "!has(self.status) || !has(self.status.approvalRequirement) || self.status.approvalRequirement != 'Escalated' || (has(self.spec.entitlement) && self.spec.entitlement == 'Unentitled')"
+    ).message("approvalRequirement Escalated is reserved for unentitled requesters"),
+    validation = Rule::new(
+        "!has(self.status) || !((has(self.spec.entitlement) && self.spec.entitlement == 'Unentitled') || (has(self.status.approvalRequirement) && self.status.approvalRequirement != 'NotRequired')) || !(self.status.phase in ['Applying', 'Active'] || has(self.status.activatedAt)) || self.status.conditions.exists(c, c.type == 'Approved' && c.status == 'True')"
+    ).message("a request that requires approval cannot activate without Approved=True"),
+    validation = Rule::new(
+        "!(has(self.spec.entitlement) && self.spec.entitlement == 'Unentitled') || !has(self.status) || !has(self.status.decidedBy) || !self.status.conditions.exists(c, c.type == 'Approved' && c.status == 'True') || self.status.decidedBy.username != self.spec.requestedBy.username"
+    ).message("a requester cannot approve their own escalated request"),
+    validation = Rule::new(
+        "!has(self.status) || self.status.conditions.filter(c, c.type == 'Approved' && c.status == 'True').all(c, has(c.approvalRequirement) ? (has(self.status.approvalRequirement) && c.approvalRequirement == self.status.approvalRequirement) : !(has(self.status.approvalRequirement) && self.status.approvalRequirement == 'Escalated'))"
+    ).message("an approval must attest the request's approvalRequirement: required when it is Escalated, and equal to it whenever present"),
+    // `AutoApproved` is reserved for a controller-authored approval. Until the
+    // controller writes one, a request that needs no approval accepts none.
+    validation = Rule::new(
+        "!has(self.status) || !has(self.status.approvalRequirement) || self.status.approvalRequirement != 'NotRequired' || self.status.conditions.filter(c, c.type == 'Approved' && c.status == 'True').all(c, has(c.reason) && c.reason == 'AutoApproved')"
+    ).message("a request that needs no approval accepts Approved=True only with reason AutoApproved"),
+    validation = Rule::new(
+        "(has(self.spec.entitlement) && self.spec.entitlement == 'Unentitled') || !has(self.status) || !self.status.conditions.exists(c, c.type == 'Denied' && c.status == 'True' && has(c.reason) && c.reason == 'RequesterNotEntitled')"
+    ).message("Denied reason RequesterNotEntitled is valid only on a request from an unentitled requester")
 )]
 #[x_kube(
     validation = Rule::new("self == oldSelf").message("request spec is immutable")
@@ -1782,8 +1884,48 @@ pub struct EphemeralAccessRequestSpec {
     pub requested_duration: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 2048))]
-    /// Reason for requesting access; required when the policy demands it.
+    /// Reason for requesting access; required when the policy demands it, and
+    /// always for a request from an unentitled requester.
     pub justification: Option<String>,
+    /// Whether the requester held the logical `use` verb on the referenced
+    /// policy when the request was created. Like `requestedBy`, this is only as
+    /// trustworthy as the admission layer that records it. Omitted means no
+    /// admission layer recorded a result; the request is handled as entitled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entitlement: Option<RequesterEntitlement>,
+}
+
+/// Admission-time outcome of the logical `use` check for a request.
+#[derive(JsonSchema, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RequesterEntitlement {
+    Entitled,
+    Unentitled,
+}
+
+impl std::fmt::Display for RequesterEntitlement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+/// Approval a request needs before it may activate, decided at resolution.
+///
+/// `NotRequired` activates without a decision. `Standard` needs a decision from
+/// a holder of the `approve` verb. `Escalated` needs one from a holder of the
+/// `approve-unentitled` verb who is not the requester.
+// Variants carry no doc comments: schemars would turn a documented variant
+// into a `oneOf` of constants, which is not a structural enum.
+#[derive(JsonSchema, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum EphemeralApprovalRequirement {
+    NotRequired,
+    Standard,
+    Escalated,
+}
+
+impl std::fmt::Display for EphemeralApprovalRequirement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
 }
 
 #[derive(KubeSchema, Debug, Clone, Serialize, Deserialize)]
@@ -1837,8 +1979,19 @@ pub struct DecisionActor {
         "self.conditions.exists(c, (c.type == 'Approved' || c.type == 'Denied') && c.status == 'True') == has(self.decidedBy)"
     ).message("a terminal approval decision and decidedBy identity must be recorded together"),
     validation = Rule::new(
-        "self.conditions.all(c, c.type in ['Approved', 'Denied', 'Resolved', 'Ready', 'Applied'])"
-    ).message("request conditions must use a declared lifecycle or decision type")
+        "self.conditions.all(c, c.type in ['Approved', 'Denied', 'Resolved', 'Ready', 'Applied', 'EphemeralMembershipConflict'])"
+    ).message("request conditions must use a declared lifecycle or decision type"),
+    validation = Rule::new(
+        "!has(oldSelf.approvalRequirement) || (has(self.approvalRequirement) && self.approvalRequirement == oldSelf.approvalRequirement)"
+    ).message("approvalRequirement is write-once"),
+    validation = Rule::new(
+        "!has(self.approvalRequirement) || has(self.resolvedAccess)"
+    ).message("approvalRequirement is recorded only with resolvedAccess"),
+    // The request-side answer to a decision that could have no effect: it is
+    // refused, not accepted and ignored.
+    validation = Rule::new(
+        "oldSelf.conditions.filter(c, (c.type == 'Approved' || c.type == 'Denied') && c.status == 'True').size() > 0 || self.conditions.filter(c, (c.type == 'Approved' || c.type == 'Denied') && c.status == 'True').size() == 0 || oldSelf.phase in ['Pending', 'PendingApproval', 'Applying', 'Active']"
+    ).message("a decision is accepted only while the request is Pending, PendingApproval, Applying, or Active")
 )]
 #[serde(rename_all = "camelCase")]
 /// Controller lifecycle state and approval decisions for an access request.
@@ -1854,6 +2007,11 @@ pub struct EphemeralAccessRequestStatus {
     /// Write-once snapshot of the resolved target, duration, and exact memberships,
     /// recorded before approval so the decision binds to this access bundle.
     pub resolved_access: Option<ResolvedEphemeralAccess>,
+    /// Write-once approval requirement decided at resolution and recorded in
+    /// the same status write as `resolvedAccess`. Escalated marks a request
+    /// from an unentitled requester.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_requirement: Option<EphemeralApprovalRequirement>,
     /// Kubernetes identity which approved or denied the request. The supplied
     /// Kyverno reference policy overwrites this from authenticated admission
     /// `userInfo` in the same status update as the terminal decision.
@@ -1937,6 +2095,10 @@ pub struct EphemeralAccessCondition {
     #[schemars(length(max = 64))]
     /// Access duration to which this decision applies.
     pub granted_duration: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Approval requirement to which an Approved decision attests. Required
+    /// when the request's approvalRequirement is Escalated.
+    pub approval_requirement: Option<EphemeralApprovalRequirement>,
 }
 
 #[derive(KubeSchema, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1965,6 +2127,12 @@ pub struct ResolvedEphemeralAccess {
     #[schemars(length(max = 71))]
     /// SHA-256 digest of the canonical target and membership bundle.
     pub bundle_hash: String,
+    #[serde(default, skip_serializing_if = "EphemeralSubjectMode::is_declared")]
+    /// Subject eligibility mode at resolution.
+    pub subject_mode: EphemeralSubjectMode,
+    /// PostgreSQL identity of an ExistingLogin subject at resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_oid: Option<i64>,
     #[schemars(length(max = 32))]
     /// Exact membership edges frozen for activation and revocation.
     pub memberships: Vec<ResolvedEphemeralMembership>,
@@ -1990,6 +2158,10 @@ struct CanonicalEphemeralBundle<'a> {
     membership_semantics: &'a str,
     target_database_fingerprint: &'a str,
     memberships: &'a [ResolvedEphemeralMembership],
+    #[serde(skip_serializing_if = "EphemeralSubjectMode::is_declared")]
+    subject_mode: EphemeralSubjectMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject_oid: Option<i64>,
 }
 
 impl ResolvedEphemeralAccess {
@@ -2001,6 +2173,8 @@ impl ResolvedEphemeralAccess {
             membership_semantics: EPHEMERAL_MEMBERSHIP_SEMANTICS_V1,
             target_database_fingerprint: &self.target_database_fingerprint,
             memberships: &memberships,
+            subject_mode: self.subject_mode,
+            subject_oid: self.subject_oid,
         })
         .expect("canonical ephemeral bundle is serializable")
     }
@@ -2019,7 +2193,8 @@ impl ResolvedEphemeralAccess {
     }
 
     pub fn has_valid_bundle_hash(&self) -> bool {
-        self.bundle_encoding == EPHEMERAL_BUNDLE_ENCODING_V1
+        (self.subject_mode == EphemeralSubjectMode::ExistingLogin) == self.subject_oid.is_some()
+            && self.bundle_encoding == EPHEMERAL_BUNDLE_ENCODING_V1
             && self.bundle_hash == self.compute_bundle_hash()
     }
 }
@@ -2043,58 +2218,456 @@ impl DatabaseIdentity {
     }
 }
 
-/// Conservative ownership claims for a policy.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The database a policy's connection reached, as observed from the server.
+///
+/// [`DatabaseIdentity`] names a database the way the policy refers to it —
+/// namespace, Secret and key — so two policies reaching one database through
+/// different Secrets or namespaces get different identities. Conflict
+/// detection needs the database itself, which only the server can report, and
+/// a peer's server is only reachable by connecting as that peer. Each policy
+/// therefore records what it resolved in its own status, and peers compare
+/// against the recorded value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResolvedDatabaseTarget {
+    /// Opaque digest of the server-reported identity: `system_identifier`,
+    /// `inet_server_addr()`, `inet_server_port()` and `current_database()`.
+    pub key: String,
+    /// The [`DatabaseIdentity`] the key was resolved through. A peer's key is
+    /// trusted only while this still matches the peer's spec, so a key left
+    /// over from before a connection change cannot match.
+    pub connection_identity: String,
+    /// Opaque digest of the server alone: the same identity without
+    /// `current_database()`. Roles and memberships live in catalogs that every
+    /// database of a server shares, so policies on different databases of one
+    /// server are compared on those. A target without one is compared per
+    /// database only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_key: Option<String>,
+}
+
+impl ResolvedDatabaseTarget {
+    /// Derive the target from what the server reported.
+    ///
+    /// `system_identifier` alone would equate a snapshot restore or clone with
+    /// its source, since they share storage lineage; pairing it with the
+    /// server-side address keeps a staging clone distinct from production.
+    /// The address alone would equate unrelated servers that happen to listen
+    /// on the same private address in different networks; pairing it with the
+    /// lineage keeps them apart. Returns `None` when the server reports
+    /// neither, because the database name on its own identifies nothing.
+    pub fn from_server(
+        connection_identity: &DatabaseIdentity,
+        system_identifier: Option<&str>,
+        endpoint: &pgroles_inspect::ServerEndpoint,
+    ) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write;
+
+        if system_identifier.is_none() && endpoint.address.is_none() {
+            return None;
+        }
+        let digest_of = |canonical: serde_json::Value| {
+            let digest = Sha256::digest(canonical.to_string().as_bytes());
+            let mut key = String::with_capacity(7 + digest.len() * 2);
+            key.push_str("sha256:");
+            for byte in digest {
+                write!(&mut key, "{byte:02x}").expect("writing to a String cannot fail");
+            }
+            key
+        };
+        let key = digest_of(serde_json::json!({
+            "v": 1,
+            "system_identifier": system_identifier,
+            "address": endpoint.address,
+            "port": endpoint.port,
+            "database": endpoint.database,
+        }));
+        let server_key = digest_of(serde_json::json!({
+            "v": 1,
+            "system_identifier": system_identifier,
+            "address": endpoint.address,
+            "port": endpoint.port,
+        }));
+        Some(Self {
+            key,
+            connection_identity: connection_identity.as_str().to_string(),
+            server_key: Some(server_key),
+        })
+    }
+}
+
+/// Whether a peer policy targets the same database as this one.
+///
+/// Matching connection identities always count, which preserves the
+/// pre-resolution behaviour for peers that have not connected yet. Beyond that,
+/// a peer counts when the target it last resolved equals ours and was resolved
+/// through the connection its spec still names.
+pub fn targets_same_database(
+    identity: &DatabaseIdentity,
+    resolved: Option<&ResolvedDatabaseTarget>,
+    peer_identity: &DatabaseIdentity,
+    peer_resolved: Option<&ResolvedDatabaseTarget>,
+) -> bool {
+    if identity == peer_identity {
+        return true;
+    }
+    match (resolved, peer_resolved) {
+        (Some(ours), Some(theirs)) => {
+            ours.key == theirs.key && theirs.connection_identity == peer_identity.as_str()
+        }
+        _ => false,
+    }
+}
+
+/// Where two policies meet: on one database, or on different databases of one
+/// server.
+///
+/// Roles, their attributes and memberships live in catalogs every database of
+/// a server shares (`pg_authid`, `pg_auth_members`), so policies meet on those
+/// wherever they connect. Schemas, object and database privileges and default
+/// privileges belong to one database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharedTarget {
+    Database,
+    Server,
+}
+
+/// Where an `adopt` or `authoritative` policy inspects a declared role's
+/// privileges, and so where it revokes what it finds undeclared.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PrivilegeScope {
+    /// Objects in the schema, the schema itself, and default privileges
+    /// scoped to it (for any owner).
+    Schema(String),
+    /// The database the policy connects to. Inspected only when the policy
+    /// declares a database grant.
+    Database,
+    /// Global default privileges for objects this owner creates.
+    GlobalDefaults(String),
+}
+
+impl std::fmt::Display for PrivilegeScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PrivilegeScope::Schema(schema) => write!(f, "schema {schema}"),
+            PrivilegeScope::Database => write!(f, "the database"),
+            PrivilegeScope::GlobalDefaults(owner) => {
+                write!(f, "global default privileges of {owner}")
+            }
+        }
+    }
+}
+
+/// Whether a peer policy targets another database on the same server as this
+/// one.
+///
+/// Matching connection identities reach one database, which is also one
+/// server. Beyond that, both recorded targets must carry a server key, and the
+/// peer's must have been resolved through the connection its spec still names.
+pub fn targets_same_server(
+    identity: &DatabaseIdentity,
+    resolved: Option<&ResolvedDatabaseTarget>,
+    peer_identity: &DatabaseIdentity,
+    peer_resolved: Option<&ResolvedDatabaseTarget>,
+) -> bool {
+    if identity == peer_identity {
+        return true;
+    }
+    match (resolved, peer_resolved) {
+        (Some(ours), Some(theirs)) => {
+            theirs.connection_identity == peer_identity.as_str()
+                && ours.server_key.is_some()
+                && ours.server_key == theirs.server_key
+        }
+        _ => false,
+    }
+}
+
+/// What a policy claims, and what it can revoke.
+///
+/// Two policies are unsafe together only where one can undo the other's work,
+/// so a policy claims the things it alone may decide — the lifecycle of the
+/// roles it creates, the schemas it declares, and each grant it asserts
+/// present or absent — and merely *references* a role it grants to. Whether a
+/// reference collides with another policy depends on that policy's revoke
+/// reach, which follows inspection: an `adopt` or `authoritative` policy
+/// revokes undeclared privileges of every role it declares (external ones
+/// included) in the schemas it names, and removes undeclared members of the
+/// roles it creates; an `additive` policy revokes nothing it does not name.
+#[derive(Debug, Clone, Default)]
 pub struct OwnershipClaims {
-    /// PostgreSQL roles claimed by this policy.
-    pub roles: BTreeSet<String>,
-    /// PostgreSQL schemas claimed by this policy.
+    /// Roles whose lifecycle this policy manages: expanded roles not marked
+    /// `external`, retired roles, and the resolved owner of every global
+    /// default privilege (no schema scopes those, so the owner is the claim).
+    pub lifecycle_roles: BTreeSet<String>,
+    /// Schemas declared under `spec.schemas`. A schema named only as a grant
+    /// target is not claimed; the revoke reach below covers it.
     pub schemas: BTreeSet<String>,
+    /// Roles this policy adds members to.
+    pub membership_roles: BTreeSet<String>,
+    /// Every role this policy names in any way: declared (external
+    /// included), retired, granted to, owning a schema or default privileges,
+    /// added as a member, or receiving reassigned objects.
+    pub referenced_roles: BTreeSet<String>,
+    /// Each membership edge this policy declares, with its resolved
+    /// `(inherit, admin)` options.
+    pub membership_options: BTreeMap<(String, String), (bool, bool)>,
+    /// Privileges this policy asserts present, as grantee and the scope the
+    /// privilege falls in. `PUBLIC` is covered by `public_databases` and the
+    /// contradiction check instead.
+    pub privilege_assertions: BTreeSet<(String, PrivilegeScope)>,
+    /// Roles whose undeclared privileges this policy revokes, in each of
+    /// `privilege_reach_scopes`: every declared role (external included) and
+    /// every retired role. Empty for an `additive` policy.
+    pub privilege_reach_roles: BTreeSet<String>,
+    /// Where this policy inspects the roles in `privilege_reach_roles`: the
+    /// schemas it names in grants, default privileges and `schemas`; the
+    /// database, if it declares a database grant; and the owners of its global
+    /// default privileges.
+    pub privilege_reach_scopes: BTreeSet<PrivilegeScope>,
+    /// Roles whose undeclared members this policy removes: declared roles
+    /// that are neither `external` nor predefined, retired roles, and the
+    /// granted role of every `exclusive` membership stanza (which may be a
+    /// predefined `pg_*` role). Empty for an `additive` policy.
+    pub member_reach: BTreeSet<String>,
+    /// Roles this policy retires: dropped, and their objects reassigned or
+    /// dropped. `authoritative` mode only (`adopt` and `additive` filter
+    /// retirement steps).
+    pub drop_reach: BTreeSet<String>,
     /// Databases whose PUBLIC privileges this policy asserts.
     ///
-    /// A database-level rule names no schema, and PUBLIC cannot be claimed as
-    /// a role, so such a rule would otherwise claim nothing at all. PUBLIC is
-    /// one shared surface per database, so two policies writing it conflict
-    /// even when their roles and schemas are disjoint. Database grants to a
-    /// named role are already covered by the role claim, and are deliberately
-    /// not claimed here — two teams granting CONNECT to their own roles on a
-    /// shared database do not conflict.
+    /// PUBLIC cannot be claimed as a role, and it is one shared surface per
+    /// database, so two policies writing it conflict even when nothing else
+    /// overlaps.
     pub public_databases: BTreeSet<String>,
+    /// Expanded grants and default privileges (owners resolved), kept for the
+    /// present-versus-absent check between two policies.
+    grants: Vec<pgroles_core::manifest::Grant>,
+    default_privileges: Vec<DefaultPrivilege>,
 }
 
 impl OwnershipClaims {
-    pub fn overlaps(&self, other: &Self) -> bool {
-        !self.roles.is_disjoint(&other.roles)
-            || !self.schemas.is_disjoint(&other.schemas)
-            || !self.public_databases.is_disjoint(&other.public_databases)
+    /// Every reason the two policies cannot safely share a database.
+    pub fn conflicts(&self, other: &Self) -> Vec<String> {
+        self.conflicts_on(other, SharedTarget::Database)
     }
 
-    pub fn overlap_summary(&self, other: &Self) -> String {
-        let overlapping_roles: Vec<_> = self.roles.intersection(&other.roles).cloned().collect();
-        let overlapping_schemas: Vec<_> =
-            self.schemas.intersection(&other.schemas).cloned().collect();
-        let overlapping_databases: Vec<_> = self
-            .public_databases
-            .intersection(&other.public_databases)
-            .cloned()
-            .collect();
+    /// Every reason the two policies cannot safely share `target`.
+    ///
+    /// On different databases of one server, only the rules about roles and
+    /// memberships apply: grants, schemas and default privileges on one
+    /// database are invisible from another.
+    pub fn conflicts_on(&self, other: &Self, target: SharedTarget) -> Vec<String> {
+        let mut reasons = Vec::new();
+        let join = |set: BTreeSet<&String>| set.into_iter().cloned().collect::<Vec<_>>().join(", ");
 
-        let mut parts = Vec::new();
-        if !overlapping_roles.is_empty() {
-            parts.push(format!("roles: {}", overlapping_roles.join(", ")));
+        // Server-wide: role lifecycle, memberships, retirement.
+        let shared_lifecycle: BTreeSet<_> = self
+            .lifecycle_roles
+            .intersection(&other.lifecycle_roles)
+            .collect();
+        if !shared_lifecycle.is_empty() {
+            reasons.push(format!("both manage roles: {}", join(shared_lifecycle)));
         }
-        if !overlapping_schemas.is_empty() {
-            parts.push(format!("schemas: {}", overlapping_schemas.join(", ")));
+
+        let removed_here: BTreeSet<_> = self
+            .member_reach
+            .intersection(&other.membership_roles)
+            .collect();
+        if !removed_here.is_empty() {
+            reasons.push(format!(
+                "this policy can remove members the other adds to roles: {}",
+                join(removed_here)
+            ));
         }
-        if !overlapping_databases.is_empty() {
-            parts.push(format!(
-                "PUBLIC on databases: {}",
-                overlapping_databases.join(", ")
+        let removed_there: BTreeSet<_> = other
+            .member_reach
+            .intersection(&self.membership_roles)
+            .collect();
+        if !removed_there.is_empty() {
+            reasons.push(format!(
+                "the other policy can remove members this one adds to roles: {}",
+                join(removed_there)
             ));
         }
 
-        parts.join("; ")
+        let dropped_here: BTreeSet<_> = self
+            .drop_reach
+            .intersection(&other.referenced_roles)
+            .collect();
+        if !dropped_here.is_empty() {
+            reasons.push(format!(
+                "this policy retires roles the other references: {}",
+                join(dropped_here)
+            ));
+        }
+        let dropped_there: BTreeSet<_> = other
+            .drop_reach
+            .intersection(&self.referenced_roles)
+            .collect();
+        if !dropped_there.is_empty() {
+            reasons.push(format!(
+                "the other policy retires roles this one references: {}",
+                join(dropped_there)
+            ));
+        }
+
+        // The same edge with different options makes each plan reverse the
+        // other's option change.
+        let differing_options: Vec<String> = self
+            .membership_options
+            .iter()
+            .filter(|(edge, options)| {
+                other
+                    .membership_options
+                    .get(*edge)
+                    .is_some_and(|theirs| theirs != *options)
+            })
+            .map(|((role, member), _)| format!("{member} in {role}"))
+            .collect();
+        if !differing_options.is_empty() {
+            reasons.push(format!(
+                "both declare memberships with different inherit or admin options: {}",
+                differing_options.join(", ")
+            ));
+        }
+
+        if target == SharedTarget::Server {
+            return reasons;
+        }
+
+        // One database: schemas, privileges, default privileges, PUBLIC.
+        let shared_schemas: BTreeSet<_> = self.schemas.intersection(&other.schemas).collect();
+        if !shared_schemas.is_empty() {
+            reasons.push(format!("both declare schemas: {}", join(shared_schemas)));
+        }
+        let shared_public: BTreeSet<_> = self
+            .public_databases
+            .intersection(&other.public_databases)
+            .collect();
+        if !shared_public.is_empty() {
+            reasons.push(format!(
+                "both write PUBLIC on databases: {}",
+                join(shared_public)
+            ));
+        }
+
+        let grants: Vec<_> = self.grants.iter().chain(&other.grants).cloned().collect();
+        let defaults: Vec<_> = self
+            .default_privileges
+            .iter()
+            .chain(&other.default_privileges)
+            .cloned()
+            .collect();
+        if let Err(error) =
+            pgroles_core::manifest::validate_ensure_conflicts(None, &grants, &defaults)
+        {
+            reasons.push(format!("contradicting assertions: {error}"));
+        }
+
+        let revoked_here = self.revocable(&other.privilege_assertions);
+        if !revoked_here.is_empty() {
+            reasons.push(format!(
+                "this policy can revoke privileges the other grants: {}",
+                revoked_here.join(", ")
+            ));
+        }
+        let revoked_there = other.revocable(&self.privilege_assertions);
+        if !revoked_there.is_empty() {
+            reasons.push(format!(
+                "the other policy can revoke privileges this one grants: {}",
+                revoked_there.join(", ")
+            ));
+        }
+
+        let routines = routine_contradictions(&self.grants, &other.grants);
+        if !routines.is_empty() {
+            reasons.push(format!(
+                "one grants and the other declares absent the same routine privilege: {}",
+                routines.join(", ")
+            ));
+        }
+
+        reasons
     }
+
+    /// The assertions in `assertions` that this policy's inspection covers,
+    /// as "role in scope".
+    fn revocable(&self, assertions: &BTreeSet<(String, PrivilegeScope)>) -> Vec<String> {
+        assertions
+            .iter()
+            .filter(|(role, scope)| {
+                self.privilege_reach_roles.contains(role)
+                    && self.privilege_reach_scopes.contains(scope)
+            })
+            .map(|(role, scope)| format!("{role} in {scope}"))
+            .collect()
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        !self.conflicts(other).is_empty()
+    }
+
+    pub fn overlap_summary(&self, other: &Self) -> String {
+        self.conflicts(other).join("; ")
+    }
+}
+
+/// Function grants asserted present by one policy and absent by the other,
+/// compared without their argument lists.
+///
+/// A routine named `f` and one named `f(integer)` can be the same function:
+/// planning resolves the bare name against the live catalog, which no check
+/// here can see. Comparing by base name is conservative: two different
+/// overloads of `f` with opposite assertions are reported too.
+fn routine_contradictions(
+    ours: &[pgroles_core::manifest::Grant],
+    theirs: &[pgroles_core::manifest::Grant],
+) -> Vec<String> {
+    use pgroles_core::manifest::Ensure;
+    type RoutineKey = (String, String, String, pgroles_core::manifest::Privilege);
+    /// Per key: whether any grant asserts it present, and whether any absent.
+    fn keyed(grants: &[pgroles_core::manifest::Grant]) -> BTreeMap<RoutineKey, (bool, bool)> {
+        let mut out: BTreeMap<RoutineKey, (bool, bool)> = BTreeMap::new();
+        for grant in grants {
+            if grant.object.object_type != ObjectType::Function {
+                continue;
+            }
+            let (Some(schema), Some(name)) = (&grant.object.schema, &grant.object.name) else {
+                continue;
+            };
+            let base = name.split('(').next().unwrap_or(name).trim();
+            if base == "*" {
+                // Wildcards are compared by the manifest check.
+                continue;
+            }
+            for privilege in &grant.privileges {
+                let seen = out
+                    .entry((
+                        grant.role.clone(),
+                        schema.clone(),
+                        base.to_string(),
+                        *privilege,
+                    ))
+                    .or_default();
+                match grant.ensure {
+                    Ensure::Present => seen.0 = true,
+                    Ensure::Absent => seen.1 = true,
+                }
+            }
+        }
+        out
+    }
+    let ours = keyed(ours);
+    let theirs = keyed(theirs);
+    ours.iter()
+        .filter_map(|(key, (our_present, our_absent))| {
+            let (their_present, their_absent) = theirs.get(key)?;
+            let opposed = (*our_present && *their_absent) || (*our_absent && *their_present);
+            let (role, schema, base, privilege) = key;
+            opposed.then(|| format!("{privilege} on {schema}.{base} for {role}"))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -2560,84 +3133,199 @@ impl PostgresPolicySpec {
         )
     }
 
-    /// Derive a conservative ownership claim set from the policy spec.
+    /// Derive what this policy claims, references and can revoke.
     ///
-    /// This intentionally claims all declared/expanded roles and all referenced
-    /// schemas so overlapping policies are rejected safely.
+    /// See [`OwnershipClaims`] for why a grantee is a reference rather than a
+    /// claim.
     pub fn ownership_claims(
         &self,
     ) -> Result<OwnershipClaims, pgroles_core::manifest::ManifestError> {
         let manifest = self.to_policy_manifest();
         let expanded = pgroles_core::manifest::expand_manifest(&manifest)?;
+        let not_public = |role: &String| role != "PUBLIC";
 
-        let mut roles: BTreeSet<String> = expanded.roles.into_iter().map(|r| r.name).collect();
-        let mut schemas: BTreeSet<String> = self.schemas.iter().map(|s| s.name.clone()).collect();
-        // A database-level PUBLIC rule names no schema and no claimable role.
-        let public_databases: BTreeSet<String> = manifest
+        let retired = manifest.retirements.iter().map(|r| r.role.clone());
+        let mut lifecycle_roles: BTreeSet<String> = expanded
+            .roles
+            .iter()
+            .filter(|role| !role.external)
+            .map(|role| role.name.clone())
+            .chain(retired.clone())
+            .collect();
+        // Global-scope default privileges name no schema, so the owner they
+        // act for is the claim. `expand_manifest` already resolved it.
+        for dp in &expanded.default_privileges {
+            if let Ok(scope) = dp.resolved_scope()
+                && scope.schema().is_none()
+                && let Some(owner) = &dp.owner
+            {
+                lifecycle_roles.insert(owner.clone());
+            }
+        }
+
+        let schemas: BTreeSet<String> = self.schemas.iter().map(|s| s.name.clone()).collect();
+
+        let public_databases: BTreeSet<String> = expanded
             .grants
             .iter()
             .filter(|g| g.object.object_type == ObjectType::Database && g.role == "PUBLIC")
             .filter_map(|g| g.object.name.clone())
             .collect();
 
-        roles.extend(manifest.retirements.into_iter().map(|r| r.role));
-        // PUBLIC is a pseudo-role, not a role this policy may claim.
-        roles.extend(
-            manifest
-                .grants
-                .iter()
-                .map(|g| g.role.clone())
-                .filter(|role| role != "PUBLIC"),
-        );
-        roles.extend(
-            manifest
-                .default_privileges
-                .iter()
-                .flat_map(|dp| dp.grant.iter().filter_map(|grant| grant.role.clone()))
-                .filter(|role| role != "PUBLIC"),
-        );
-        roles.extend(manifest.memberships.iter().map(|m| m.role.clone()));
-        roles.extend(
-            manifest
-                .memberships
-                .iter()
-                .flat_map(|m| m.members.iter().map(|member| member.name.clone())),
-        );
+        let membership_roles: BTreeSet<String> = expanded
+            .memberships
+            .iter()
+            .map(|m| m.role.clone())
+            .collect();
+        let membership_options: BTreeMap<(String, String), (bool, bool)> = expanded
+            .memberships
+            .iter()
+            .flat_map(|m| {
+                m.members.iter().map(|member| {
+                    (
+                        (m.role.clone(), member.name.clone()),
+                        (member.inherit(), member.admin()),
+                    )
+                })
+            })
+            .collect();
+        let grantees: BTreeSet<String> = expanded
+            .grants
+            .iter()
+            .map(|g| g.role.clone())
+            .chain(
+                expanded
+                    .default_privileges
+                    .iter()
+                    .flat_map(|dp| dp.grant.iter().filter_map(|grant| grant.role.clone())),
+            )
+            .filter(not_public)
+            .collect();
+        let referenced_roles: BTreeSet<String> = expanded
+            .roles
+            .iter()
+            .map(|role| role.name.clone())
+            .chain(retired.clone())
+            .chain(
+                manifest
+                    .retirements
+                    .iter()
+                    .filter_map(|r| r.reassign_owned_to.clone()),
+            )
+            .chain(grantees)
+            .chain(membership_roles.iter().cloned())
+            .chain(expanded.schemas.iter().filter_map(|s| s.owner.clone()))
+            .chain(
+                expanded
+                    .default_privileges
+                    .iter()
+                    .filter_map(|dp| dp.owner.clone()),
+            )
+            .chain(membership_options.keys().map(|(_, member)| member.clone()))
+            .filter(not_public)
+            .collect();
 
-        schemas.extend(
-            manifest
+        // Scopes as inspection derives them (`InspectConfig::from_expanded`):
+        // every schema a grant, default privilege or `schemas` entry names;
+        // the database when any database grant is declared; and the global
+        // default-privilege layer of each owner the policy sets one for.
+        // A default privilege with no owner after expansion is inspected for
+        // `postgres`, as inspection does.
+        let default_owner =
+            |dp: &DefaultPrivilege| dp.owner.clone().unwrap_or_else(|| "postgres".to_string());
+        let grant_scope = |grant: &pgroles_core::manifest::Grant| match grant.object.object_type {
+            ObjectType::Database => Some(PrivilegeScope::Database),
+            ObjectType::Schema => grant.object.name.clone().map(PrivilegeScope::Schema),
+            _ => grant.object.schema.clone().map(PrivilegeScope::Schema),
+        };
+        let default_scope = |dp: &DefaultPrivilege| {
+            dp.resolved_scope().ok().map(|scope| match scope.schema() {
+                Some(schema) => PrivilegeScope::Schema(schema.to_string()),
+                None => PrivilegeScope::GlobalDefaults(default_owner(dp)),
+            })
+        };
+
+        let privilege_assertions: BTreeSet<(String, PrivilegeScope)> = expanded
+            .grants
+            .iter()
+            .filter(|g| g.ensure == Ensure::Present && not_public(&g.role))
+            .filter_map(|g| grant_scope(g).map(|scope| (g.role.clone(), scope)))
+            .chain(expanded.default_privileges.iter().flat_map(|dp| {
+                let scope = default_scope(dp);
+                dp.grant.iter().filter_map(move |grant| {
+                    let role = grant.role.clone().filter(not_public)?;
+                    (grant.ensure == Ensure::Present)
+                        .then(|| scope.clone().map(|scope| (role, scope)))
+                        .flatten()
+                })
+            }))
+            .collect();
+
+        let can_revoke = matches!(
+            self.reconciliation_mode,
+            CrdReconciliationMode::Authoritative | CrdReconciliationMode::Adopt
+        );
+        let (privilege_reach_roles, privilege_reach_scopes, member_reach) = if can_revoke {
+            let roles: BTreeSet<String> = expanded
+                .roles
+                .iter()
+                .map(|role| role.name.clone())
+                .chain(retired.clone())
+                .collect();
+            let scopes: BTreeSet<PrivilegeScope> = expanded
                 .grants
                 .iter()
-                .filter_map(|g| match g.object.object_type {
-                    ObjectType::Database => None,
-                    ObjectType::Schema => g.object.name.clone(),
-                    _ => g.object.schema.clone(),
-                }),
-        );
-        // Global-scope entries have no schema; their claim is the owner role.
-        for dp in &manifest.default_privileges {
-            match dp.resolved_scope() {
-                Ok(scope) => match scope.schema() {
-                    Some(schema) => {
-                        schemas.insert(schema.to_string());
-                    }
-                    // An entry that omits `owner` still resolves to one, so it
-                    // has to claim the same role the reconcile will act as.
-                    None => {
-                        if let Some(owner) = dp.owner.as_ref().or(manifest.default_owner.as_ref()) {
-                            roles.insert(owner.clone());
-                        }
-                    }
-                },
-                // expand_manifest above already rejected invalid scopes.
-                Err(_) => continue,
-            }
-        }
+                .filter_map(grant_scope)
+                .chain(expanded.default_privileges.iter().filter_map(default_scope))
+                .chain(
+                    expanded
+                        .schemas
+                        .iter()
+                        .map(|schema| PrivilegeScope::Schema(schema.name.clone())),
+                )
+                .collect();
+            // Undeclared members are left alone in external and predefined
+            // roles unless an exclusive stanza opts them in
+            // (`filter_external_role_changes`).
+            let members: BTreeSet<String> = expanded
+                .roles
+                .iter()
+                .filter(|role| {
+                    !role.external && !pgroles_core::manifest::is_predefined_role(&role.name)
+                })
+                .map(|role| role.name.clone())
+                .chain(retired.clone())
+                .chain(
+                    expanded
+                        .memberships
+                        .iter()
+                        .filter(|m| m.exclusive)
+                        .map(|m| m.role.clone()),
+                )
+                .collect();
+            (roles, scopes, members)
+        } else {
+            Default::default()
+        };
+        let drop_reach: BTreeSet<String> = match self.reconciliation_mode {
+            CrdReconciliationMode::Authoritative => retired.collect(),
+            CrdReconciliationMode::Additive | CrdReconciliationMode::Adopt => BTreeSet::new(),
+        };
 
         Ok(OwnershipClaims {
-            roles,
+            lifecycle_roles,
             schemas,
+            membership_roles,
+            referenced_roles,
+            membership_options,
+            privilege_assertions,
+            privilege_reach_roles,
+            privilege_reach_scopes,
+            member_reach,
+            drop_reach,
             public_databases,
+            grants: expanded.grants,
+            default_privileges: expanded.default_privileges,
         })
     }
 }
@@ -2793,6 +3481,10 @@ pub const CONDITION_MODE_VALUE_DEPRECATED: &str = "ModeValueDeprecated";
 /// Condition type reporting ignored exclusive membership removals in additive mode.
 pub const CONDITION_ABSENCE_ASSERTIONS_IGNORED: &str = "AbsenceAssertionsIgnored";
 
+/// Condition type reporting direct access held in the policy's schemas by roles
+/// no policy on the database declares. Advisory: it never affects `Ready`.
+pub const CONDITION_UNDECLARED_ACCESS: &str = "UndeclaredAccess";
+
 /// Condition type reporting that a plan carries an approval annotation which
 /// cannot take effect, because `spec.mode: observe` never executes.
 pub const CONDITION_APPROVAL_IGNORED: &str = "ApprovalIgnored";
@@ -2807,6 +3499,70 @@ pub fn absence_assertions_ignored_condition() -> PolicyCondition {
             "Exclusive membership removals are ignored in additive mode; use adopt or authoritative mode to enforce them."
                 .to_string(),
         ),
+        last_transition_time: Some(now_rfc3339()),
+    }
+}
+
+/// Roles named in an `UndeclaredAccess` message before the rest are counted.
+const UNDECLARED_ACCESS_ROLE_LIMIT: usize = 20;
+
+/// Places named for each of those roles before the rest are counted. With
+/// PostgreSQL's 63-byte names, the two limits bound the message to under 10 KB
+/// however many schemas a policy spans.
+const UNDECLARED_ACCESS_PLACE_LIMIT: usize = 5;
+
+/// Helper to create an `UndeclaredAccess` condition.
+///
+/// The message names roles and schemas but not object counts, so creating a
+/// table does not rewrite the status.
+pub fn undeclared_access_condition(
+    grantees: &[pgroles_inspect::UndeclaredGrantee],
+) -> PolicyCondition {
+    let mut roles: Vec<String> = grantees
+        .iter()
+        .take(UNDECLARED_ACCESS_ROLE_LIMIT)
+        .map(|grantee| {
+            let places: BTreeSet<&str> = grantee
+                .access
+                .iter()
+                .map(|access| match (&access.schema, access.kind) {
+                    (Some(schema), _) => schema.as_str(),
+                    (None, pgroles_inspect::UndeclaredAccessKind::Database) => "the database",
+                    (None, _) => "future objects in any schema",
+                })
+                .collect();
+            let mut named: Vec<String> = places
+                .iter()
+                .take(UNDECLARED_ACCESS_PLACE_LIMIT)
+                .map(ToString::to_string)
+                .collect();
+            if places.len() > UNDECLARED_ACCESS_PLACE_LIMIT {
+                named.push(format!(
+                    "and {} more",
+                    places.len() - UNDECLARED_ACCESS_PLACE_LIMIT
+                ));
+            }
+            format!("{} ({})", grantee.role, named.join(", "))
+        })
+        .collect();
+    if grantees.len() > UNDECLARED_ACCESS_ROLE_LIMIT {
+        roles.push(format!(
+            "and {} more",
+            grantees.len() - UNDECLARED_ACCESS_ROLE_LIMIT
+        ));
+    }
+    PolicyCondition {
+        condition_type: CONDITION_UNDECLARED_ACCESS.to_string(),
+        status: "True".to_string(),
+        reason: Some("UndeclaredRolesHoldAccess".to_string()),
+        message: Some(format!(
+            "Roles that no policy on this database declares hold direct access: {}. The operator \
+             does not revoke it, but can remove such a role from a role the policy declares. To \
+             keep a role, declare it with `external: true` and the grants, default privileges and \
+             memberships it needs, then review the plan: `adopt` and `authoritative` can revoke \
+             what you leave out. To remove one, list it under `retirements`.",
+            roles.join("; ")
+        )),
         last_transition_time: Some(now_rfc3339()),
     }
 }
@@ -3709,9 +4465,9 @@ mod tests {
         };
 
         let claims = spec.ownership_claims().unwrap();
-        assert!(claims.roles.contains("inventory-editor"));
-        assert!(claims.roles.contains("app-service"));
-        assert!(claims.roles.contains("legacy-app"));
+        assert!(claims.lifecycle_roles.contains("inventory-editor"));
+        assert!(claims.lifecycle_roles.contains("app-service"));
+        assert!(claims.lifecycle_roles.contains("legacy-app"));
         assert!(claims.schemas.contains("inventory"));
     }
 
@@ -3735,7 +4491,23 @@ mod tests {
             default_owner: Some("app_owner".to_string()),
             profiles: std::collections::HashMap::new(),
             schemas: vec![],
-            roles: vec![],
+            roles: vec![RoleSpec {
+                name: "reader".to_string(),
+                external: true,
+                preserve_undeclared_grants: false,
+                login: None,
+                superuser: None,
+                createdb: None,
+                createrole: None,
+                inherit: None,
+                replication: None,
+                bypassrls: None,
+                connection_limit: None,
+                comment: None,
+                password: None,
+                password_valid_until: None,
+                config: Default::default(),
+            }],
             grants: vec![],
             // No `owner`, so the claim has to come from `default_owner`.
             default_privileges: vec![DefaultPrivilege {
@@ -3759,20 +4531,20 @@ mod tests {
 
         let claims = spec.ownership_claims().unwrap();
         assert!(
-            claims.roles.contains("app_owner"),
+            claims.lifecycle_roles.contains("app_owner"),
             "expected the resolved default owner to be claimed, got {:?}",
-            claims.roles
+            claims.lifecycle_roles
         );
     }
 
     #[test]
     fn ownership_overlap_summary_reports_roles_and_schemas() {
         let mut left = OwnershipClaims::default();
-        left.roles.insert("analytics".to_string());
+        left.lifecycle_roles.insert("analytics".to_string());
         left.schemas.insert("reporting".to_string());
 
         let mut right = OwnershipClaims::default();
-        right.roles.insert("analytics".to_string());
+        right.lifecycle_roles.insert("analytics".to_string());
         right.schemas.insert("reporting".to_string());
         right.schemas.insert("other".to_string());
 
@@ -4780,14 +5552,152 @@ params:
         }
     }
 
+    fn secret_connection(secret: &str) -> ConnectionSpec {
+        ConnectionSpec {
+            secret_ref: Some(SecretReference {
+                name: secret.to_string(),
+            }),
+            secret_key: Some("DATABASE_URL".to_string()),
+            params: None,
+            require_physical_identity: None,
+        }
+    }
+
+    fn endpoint(address: Option<&str>) -> pgroles_inspect::ServerEndpoint {
+        pgroles_inspect::ServerEndpoint {
+            database: "app".to_string(),
+            address: address.map(str::to_string),
+            port: address.map(|_| 5432),
+        }
+    }
+
+    #[test]
+    fn resolved_target_is_independent_of_the_connection_used_to_reach_it() {
+        let a = DatabaseIdentity::from_connection("platform", &secret_connection("db-a"));
+        let b = DatabaseIdentity::from_connection("payments", &secret_connection("db-b"));
+        let via_a =
+            ResolvedDatabaseTarget::from_server(&a, Some("42"), &endpoint(Some("10.0.0.5")))
+                .unwrap();
+        let via_b =
+            ResolvedDatabaseTarget::from_server(&b, Some("42"), &endpoint(Some("10.0.0.5")))
+                .unwrap();
+        assert_eq!(via_a.key, via_b.key);
+        assert!(targets_same_database(&a, Some(&via_a), &b, Some(&via_b)));
+    }
+
+    #[test]
+    fn resolved_target_separates_clones_and_coincident_addresses() {
+        let id = DatabaseIdentity::from_connection("ns", &secret_connection("db"));
+        let key = |lineage: Option<&str>, address: Option<&str>| {
+            ResolvedDatabaseTarget::from_server(&id, lineage, &endpoint(address)).map(|t| t.key)
+        };
+        let primary = key(Some("42"), Some("10.0.0.5"));
+        // A snapshot restore shares lineage but runs on another server.
+        assert_ne!(primary, key(Some("42"), Some("10.0.0.6")));
+        // Another cluster can reuse a private address.
+        assert_ne!(primary, key(Some("43"), Some("10.0.0.5")));
+        // Engines without pg_control_system() still resolve by endpoint.
+        assert!(key(None, Some("10.0.0.5")).is_some());
+        // A database name alone identifies nothing.
+        assert_eq!(key(None, None), None);
+    }
+
+    #[test]
+    fn matching_connection_identities_count_without_resolved_targets() {
+        let id = DatabaseIdentity::from_connection("ns", &secret_connection("db"));
+        assert!(targets_same_database(&id, None, &id, None));
+    }
+
+    #[test]
+    fn an_absent_resolved_target_is_written_as_null_so_a_merge_patch_clears_it() {
+        let status = PostgresPolicyStatus::default();
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            json.get("resolved_database_target"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+
+    #[test]
+    fn databases_of_one_server_share_a_server_key_only() {
+        let a = DatabaseIdentity::from_connection("platform", &secret_connection("db-a"));
+        let b = DatabaseIdentity::from_connection("billing", &secret_connection("db-b"));
+        let on = |identity: &DatabaseIdentity, database: &str, address: &str| {
+            ResolvedDatabaseTarget::from_server(
+                identity,
+                Some("42"),
+                &pgroles_inspect::ServerEndpoint {
+                    database: database.to_string(),
+                    address: Some(address.to_string()),
+                    port: Some(5432),
+                },
+            )
+            .unwrap()
+        };
+        let app = on(&a, "app", "10.0.0.5");
+        let billing = on(&b, "billing", "10.0.0.5");
+        assert!(!targets_same_database(&a, Some(&app), &b, Some(&billing)));
+        assert!(targets_same_server(&a, Some(&app), &b, Some(&billing)));
+
+        let elsewhere = on(&b, "billing", "10.0.0.6");
+        assert!(!targets_same_server(&a, Some(&app), &b, Some(&elsewhere)));
+
+        // A target recorded before server keys existed is compared per
+        // database only.
+        let legacy = ResolvedDatabaseTarget {
+            server_key: None,
+            ..billing.clone()
+        };
+        assert!(!targets_same_server(&a, Some(&app), &b, Some(&legacy)));
+
+        // A key resolved through a connection the peer no longer uses is stale.
+        let moved = DatabaseIdentity::from_connection("billing", &secret_connection("db-c"));
+        assert!(!targets_same_server(&a, Some(&app), &moved, Some(&billing)));
+    }
+
+    #[test]
+    fn on_another_database_only_role_and_membership_rules_apply() {
+        let left = claims_of(serde_json::json!({
+            "roles": [{"name": "app_runtime"}, {"name": "team"}],
+            "schemas": [{"name": "shared", "profiles": []}],
+            "grants": [grant("app_runtime", "SELECT", "shared", "*", "present")],
+        }));
+        let right = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
+            "schemas": [{"name": "shared", "profiles": []}],
+            "grants": [grant("app_runtime", "SELECT", "shared", "*", "absent")],
+        }));
+        assert!(left.overlaps(&right));
+        assert_eq!(
+            left.conflicts_on(&right, SharedTarget::Server),
+            Vec::<String>::new()
+        );
+
+        let joiner = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime"}],
+            "memberships": [{"role": "team", "members": [{"name": "alice"}]}],
+        }));
+        let summary = left.conflicts_on(&joiner, SharedTarget::Server).join("; ");
+        assert!(
+            summary.contains("both manage roles: app_runtime"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("this policy can remove members the other adds to roles: team"),
+            "{summary}"
+        );
+    }
+
     #[test]
     fn ownership_claims_no_overlap() {
         let mut left = OwnershipClaims::default();
-        left.roles.insert("analytics".to_string());
+        left.lifecycle_roles.insert("analytics".to_string());
         left.schemas.insert("reporting".to_string());
 
         let mut right = OwnershipClaims::default();
-        right.roles.insert("billing".to_string());
+        right.lifecycle_roles.insert("billing".to_string());
         right.schemas.insert("payments".to_string());
 
         assert!(!left.overlaps(&right));
@@ -4848,7 +5758,7 @@ params:
             .ownership_claims()
             .unwrap();
 
-        assert!(present.roles.is_disjoint(&absent.roles));
+        assert!(present.lifecycle_roles.is_disjoint(&absent.lifecycle_roles));
         assert!(present.schemas.is_disjoint(&absent.schemas));
         assert!(
             present.overlaps(&absent),
@@ -4872,17 +5782,393 @@ params:
     #[test]
     fn ownership_claims_partial_role_overlap() {
         let mut left = OwnershipClaims::default();
-        left.roles.insert("analytics".to_string());
-        left.roles.insert("reporting-viewer".to_string());
+        left.lifecycle_roles.insert("analytics".to_string());
+        left.lifecycle_roles.insert("reporting-viewer".to_string());
 
         let mut right = OwnershipClaims::default();
-        right.roles.insert("analytics".to_string());
-        right.roles.insert("other-role".to_string());
+        right.lifecycle_roles.insert("analytics".to_string());
+        right.lifecycle_roles.insert("other-role".to_string());
 
         assert!(left.overlaps(&right));
         let summary = left.overlap_summary(&right);
         assert!(summary.contains("roles: analytics"));
         assert!(!summary.contains("schemas"));
+    }
+
+    /// A policy spec from JSON content plus a connection, for claim tests.
+    fn claims_of(content: serde_json::Value) -> OwnershipClaims {
+        let mut spec = content;
+        spec["connection"] = serde_json::json!({"secretRef": {"name": "db"}});
+        serde_json::from_value::<PostgresPolicySpec>(spec)
+            .expect("test spec deserializes")
+            .ownership_claims()
+            .expect("test spec expands")
+    }
+
+    fn grant(
+        role: &str,
+        privilege: &str,
+        schema: &str,
+        name: &str,
+        ensure: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "role": role,
+            "privileges": [privilege],
+            "object": {"type": "table", "schema": schema, "name": name},
+            "ensure": ensure,
+        })
+    }
+
+    #[test]
+    fn additive_policies_sharing_a_grantee_do_not_conflict() {
+        // The creator manages app_runtime; the other only references it.
+        let creator = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime"}],
+            "grants": [grant("app_runtime", "SELECT", "platform", "*", "present")],
+        }));
+        let referrer = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
+            "grants": [grant("app_runtime", "SELECT", "billing", "*", "present")],
+        }));
+        assert_eq!(creator.conflicts(&referrer), Vec::<String>::new());
+    }
+
+    #[test]
+    fn two_policies_creating_one_role_conflict() {
+        let left = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime"}],
+        }));
+        let right = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime"}],
+        }));
+        let summary = left.overlap_summary(&right);
+        assert!(
+            summary.contains("both manage roles: app_runtime"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn granting_what_another_declares_absent_conflicts() {
+        let present = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
+            "grants": [grant("app_runtime", "SELECT", "billing", "invoices", "present")],
+        }));
+        let absent = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
+            "grants": [grant("app_runtime", "SELECT", "billing", "invoices", "absent")],
+        }));
+        assert!(
+            present
+                .overlap_summary(&absent)
+                .contains("contradicting assertions")
+        );
+
+        // A wildcard on one side and a named table on the other contradict too.
+        let wildcard = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
+            "grants": [grant("app_runtime", "SELECT", "billing", "*", "present")],
+        }));
+        assert!(wildcard.overlaps(&absent));
+    }
+
+    #[test]
+    fn a_policy_that_can_revoke_conflicts_with_grants_to_its_roles_in_its_schemas() {
+        let authoritative = claims_of(serde_json::json!({
+            "reconciliation_mode": "authoritative",
+            "roles": [{"name": "app_runtime", "external": true}],
+            "grants": [grant("app_runtime", "SELECT", "platform", "*", "present")],
+        }));
+        let additive = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
+            "grants": [grant("app_runtime", "INSERT", "platform", "events", "present")],
+        }));
+        let summary = authoritative.overlap_summary(&additive);
+        assert!(
+            summary.contains(
+                "this policy can revoke privileges the other grants: app_runtime in schema platform"
+            ),
+            "{summary}"
+        );
+        assert!(
+            additive
+                .overlap_summary(&authoritative)
+                .contains("the other policy can revoke privileges this one grants")
+        );
+    }
+
+    #[test]
+    fn grants_outside_the_schemas_a_policy_names_are_out_of_its_reach() {
+        // The documented setup: the creator runs in the default mode, the
+        // others declare the role external and grant on their own schemas.
+        let creator = claims_of(serde_json::json!({
+            "roles": [{"name": "app_runtime"}],
+            "grants": [grant("app_runtime", "SELECT", "platform", "*", "present")],
+        }));
+        let referrer = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
+            "grants": [grant("app_runtime", "SELECT", "billing", "*", "present")],
+        }));
+        assert_eq!(creator.conflicts(&referrer), Vec::<String>::new());
+        assert_eq!(referrer.conflicts(&creator), Vec::<String>::new());
+    }
+
+    #[test]
+    fn adopt_reaches_as_far_as_authoritative() {
+        let adopt = claims_of(serde_json::json!({
+            "reconciliation_mode": "adopt",
+            "roles": [
+                {"name": "app_runtime", "external": true},
+                {"name": "reporting", "external": true},
+            ],
+            "grants": [grant("reporting", "SELECT", "billing", "*", "present")],
+        }));
+        let additive = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
+            "grants": [grant("app_runtime", "SELECT", "billing", "*", "present")],
+        }));
+        assert!(adopt.overlaps(&additive));
+    }
+
+    #[test]
+    fn database_privileges_are_in_reach_only_with_a_database_grant() {
+        let connect = |role: &str| {
+            serde_json::json!({
+                "role": role,
+                "privileges": ["CONNECT"],
+                "object": {"type": "database", "name": "app"},
+            })
+        };
+        let other = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
+            "grants": [connect("app_runtime")],
+        }));
+        let without = claims_of(serde_json::json!({
+            "roles": [{"name": "app_runtime", "external": true}],
+            "grants": [grant("app_runtime", "SELECT", "platform", "*", "present")],
+        }));
+        assert_eq!(without.conflicts(&other), Vec::<String>::new());
+
+        let with = claims_of(serde_json::json!({
+            "roles": [{"name": "app_runtime", "external": true}, {"name": "reporting"}],
+            "grants": [connect("reporting")],
+        }));
+        assert!(
+            with.overlap_summary(&other)
+                .contains("app_runtime in the database")
+        );
+    }
+
+    #[test]
+    fn global_default_privileges_are_in_reach_per_owner() {
+        let defaults = |owner: &str, grantee: &str| {
+            serde_json::json!([{
+                "owner": owner,
+                "scope": {"type": "global"},
+                "grant": [{"role": grantee, "privileges": ["EXECUTE"], "on_type": "function"}],
+            }])
+        };
+        let creator = claims_of(serde_json::json!({
+            "roles": [
+                {"name": "app_runtime", "external": true},
+                {"name": "reporting", "external": true},
+            ],
+            "default_privileges": defaults("app_owner", "reporting"),
+        }));
+        let same_owner = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
+            "default_privileges": defaults("app_owner", "app_runtime"),
+        }));
+        assert!(
+            creator
+                .overlap_summary(&same_owner)
+                .contains("app_runtime in global default privileges of app_owner")
+        );
+        let other_owner = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "app_runtime", "external": true}],
+            "default_privileges": defaults("billing_owner", "app_runtime"),
+        }));
+        assert!(!creator.overlap_summary(&other_owner).contains("can revoke"));
+    }
+
+    #[test]
+    fn authoritative_policies_granting_on_one_schema_to_their_own_roles_do_not_conflict() {
+        let left = claims_of(serde_json::json!({
+            "reconciliation_mode": "authoritative",
+            "roles": [{"name": "billing_api"}],
+            "grants": [grant("billing_api", "SELECT", "shared", "*", "present")],
+        }));
+        let right = claims_of(serde_json::json!({
+            "reconciliation_mode": "authoritative",
+            "roles": [{"name": "shipping_api"}],
+            "grants": [grant("shipping_api", "SELECT", "shared", "*", "present")],
+        }));
+        assert_eq!(left.conflicts(&right), Vec::<String>::new());
+    }
+
+    #[test]
+    fn adding_the_same_person_to_different_team_roles_does_not_conflict() {
+        let left = claims_of(serde_json::json!({
+            "roles": [{"name": "team_payments"}],
+            "memberships": [{"role": "team_payments", "members": [{"name": "alice"}]}],
+        }));
+        let right = claims_of(serde_json::json!({
+            "roles": [{"name": "team_fulfillment"}],
+            "memberships": [{"role": "team_fulfillment", "members": [{"name": "alice"}]}],
+        }));
+        assert_eq!(left.conflicts(&right), Vec::<String>::new());
+    }
+
+    #[test]
+    fn adding_members_to_a_role_another_policy_prunes_conflicts() {
+        let joiner = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "memberships": [{"role": "team_payments", "members": [{"name": "billing_api"}]}],
+        }));
+
+        // An additive owner removes no members, so joining its role is safe.
+        let additive_owner = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "team_payments"}],
+        }));
+        assert_eq!(joiner.conflicts(&additive_owner), Vec::<String>::new());
+
+        let authoritative_owner = claims_of(serde_json::json!({
+            "roles": [{"name": "team_payments"}],
+        }));
+        assert!(
+            joiner.overlap_summary(&authoritative_owner).contains(
+                "the other policy can remove members this one adds to roles: team_payments"
+            )
+        );
+
+        // Undeclared members of an external role are left alone.
+        let external_reference = claims_of(serde_json::json!({
+            "roles": [{"name": "team_payments", "external": true}],
+        }));
+        assert_eq!(joiner.conflicts(&external_reference), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_exclusive_membership_reaches_an_undeclared_predefined_role() {
+        let exclusive = claims_of(serde_json::json!({
+            "reconciliation_mode": "authoritative",
+            "roles": [{"name": "alice"}],
+            "memberships": [{"role": "pg_monitor", "exclusive": true, "members": [{"name": "alice"}]}],
+        }));
+        let other = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "bob"}],
+            "memberships": [{"role": "pg_monitor", "members": [{"name": "bob"}]}],
+        }));
+        assert!(
+            exclusive
+                .overlap_summary(&other)
+                .contains("this policy can remove members the other adds to roles: pg_monitor")
+        );
+    }
+
+    #[test]
+    fn retiring_a_role_another_policy_adds_as_a_member_conflicts() {
+        let retiring = claims_of(serde_json::json!({
+            "reconciliation_mode": "authoritative",
+            "retirements": [{"role": "alice"}],
+        }));
+        let member = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "team"}],
+            "memberships": [{"role": "team", "members": [{"name": "alice"}]}],
+        }));
+        assert!(
+            retiring
+                .overlap_summary(&member)
+                .contains("this policy retires roles the other references: alice")
+        );
+
+        // Adopt never drops roles, so the same pair is safe there.
+        let adopt = claims_of(serde_json::json!({
+            "reconciliation_mode": "adopt",
+            "retirements": [{"role": "alice"}],
+        }));
+        assert!(!adopt.overlap_summary(&member).contains("retires"));
+    }
+
+    #[test]
+    fn retiring_a_role_another_policy_uses_as_a_schema_owner_conflicts() {
+        let retiring = claims_of(serde_json::json!({
+            "reconciliation_mode": "authoritative",
+            "retirements": [{"role": "alice", "drop_owned": true}],
+        }));
+        let owner_reference = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "roles": [{"name": "alice", "external": true}],
+            "schemas": [{"name": "shared", "owner": "alice"}],
+        }));
+        assert!(
+            owner_reference
+                .overlap_summary(&retiring)
+                .contains("the other policy retires roles this one references: alice")
+        );
+    }
+
+    #[test]
+    fn one_membership_with_different_options_conflicts() {
+        let inheriting = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "memberships": [{"role": "pg_monitor", "members": [{"name": "alice", "inherit": true}]}],
+        }));
+        let not_inheriting = claims_of(serde_json::json!({
+            "reconciliation_mode": "authoritative",
+            "memberships": [{"role": "pg_monitor", "members": [{"name": "alice", "inherit": false}]}],
+        }));
+        assert!(
+            inheriting
+                .overlap_summary(&not_inheriting)
+                .contains("different inherit or admin options: alice in pg_monitor")
+        );
+
+        // The same edge with the same options is not a conflict.
+        let same = claims_of(serde_json::json!({
+            "reconciliation_mode": "additive",
+            "memberships": [{"role": "pg_monitor", "members": [{"name": "alice"}]}],
+        }));
+        assert!(!inheriting.overlap_summary(&same).contains("options"));
+    }
+
+    #[test]
+    fn a_routine_and_its_signature_are_compared_as_one() {
+        let routine = |name: &str, ensure: &str| {
+            claims_of(serde_json::json!({
+                "reconciliation_mode": "additive",
+                "grants": [{
+                    "role": "PUBLIC",
+                    "privileges": ["EXECUTE"],
+                    "object": {"type": "function", "schema": "shared", "name": name},
+                    "ensure": ensure,
+                }],
+            }))
+        };
+        let bare = routine("f", "present");
+        let signed = routine("f(integer)", "absent");
+        assert!(
+            bare.overlap_summary(&signed)
+                .contains("same routine privilege: EXECUTE on shared.f for PUBLIC")
+        );
+        assert!(!bare.overlaps(&routine("g(integer)", "absent")));
     }
 
     #[test]
@@ -5554,6 +6840,7 @@ retirements:
                         length: Some(32),
                         secret_name: None,
                         secret_key: None,
+                        adopt_existing_secret: None,
                     }),
                 }),
                 password_valid_until: None,
@@ -5612,6 +6899,7 @@ retirements:
                         length: Some(8),
                         secret_name: None,
                         secret_key: None,
+                        adopt_existing_secret: None,
                     }),
                 }),
                 password_valid_until: None,
@@ -5670,6 +6958,7 @@ retirements:
                         length: Some(32),
                         secret_name: None,
                         secret_key: Some("bad/key".to_string()),
+                        adopt_existing_secret: None,
                     }),
                 }),
                 password_valid_until: None,
@@ -5729,6 +7018,7 @@ retirements:
                         length: Some(32),
                         secret_name: Some("Bad_Name".to_string()),
                         secret_key: None,
+                        adopt_existing_secret: None,
                     }),
                 }),
                 password_valid_until: None,
@@ -5787,6 +7077,7 @@ retirements:
                         length: Some(32),
                         secret_name: None,
                         secret_key: Some("verifier".to_string()),
+                        adopt_existing_secret: None,
                     }),
                 }),
                 password_valid_until: None,
@@ -6128,6 +7419,8 @@ retirements:
             target_database_fingerprint: "sha256:database".into(),
             granted_duration: "1800s".into(),
             bundle_encoding: EPHEMERAL_BUNDLE_ENCODING_V1.into(),
+            subject_mode: EphemeralSubjectMode::Declared,
+            subject_oid: None,
             bundle_hash: String::new(),
             memberships,
         }
@@ -6175,6 +7468,37 @@ retirements:
     }
 
     #[test]
+    fn ephemeral_subject_mode_is_bound_without_changing_legacy_hashes() {
+        let declared = resolved_bundle(Vec::new());
+        let mut existing_login = declared.clone();
+        existing_login.subject_mode = EphemeralSubjectMode::ExistingLogin;
+        assert_ne!(
+            declared.compute_bundle_hash(),
+            existing_login.compute_bundle_hash()
+        );
+
+        existing_login.subject_oid = Some(42);
+        existing_login.bundle_hash = existing_login.compute_bundle_hash();
+        assert!(existing_login.has_valid_bundle_hash());
+        existing_login.subject_oid = Some(43);
+        assert!(!existing_login.has_valid_bundle_hash());
+
+        let legacy = serde_json::to_value(&declared).unwrap();
+        assert!(legacy.get("subjectMode").is_none());
+        let round_trip: ResolvedEphemeralAccess = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            round_trip.compute_bundle_hash(),
+            declared.compute_bundle_hash()
+        );
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&declared.canonical_bundle_bytes())
+                .unwrap()
+                .get("subjectMode")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn ephemeral_bundle_hash_covers_database_target() {
         let original = resolved_bundle(Vec::new());
         let mut retargeted = original.clone();
@@ -6197,6 +7521,30 @@ retirements:
         assert!(json.contains(
             "a terminal approval decision and decidedBy identity must be recorded together"
         ));
+        assert!(json.contains("approvalRequirement is write-once"));
+        assert!(json.contains("approvalRequirement is recorded only with resolvedAccess"));
+        assert!(json.contains(
+            "a decision is accepted only while the request is Pending, PendingApproval, Applying, or Active"
+        ));
+        assert!(json.contains(
+            "a resolved request from an unentitled requester must record approvalRequirement Escalated"
+        ));
+        assert!(
+            json.contains("approvalRequirement Escalated is reserved for unentitled requesters")
+        );
+        assert!(
+            json.contains("a request that requires approval cannot activate without Approved=True")
+        );
+        assert!(json.contains("a requester cannot approve their own escalated request"));
+        assert!(json.contains(
+            "a request that needs no approval accepts Approved=True only with reason AutoApproved"
+        ));
+        assert!(json.contains(
+            "Denied reason RequesterNotEntitled is valid only on a request from an unentitled requester"
+        ));
+        assert!(!json.contains("Rejected"));
+        assert!(json.contains(r#""entitlement""#));
+        assert!(json.contains(r#""approvalRequirement""#));
         assert!(json.contains(r#""requestedBy""#));
         assert!(json.contains(r#""decidedBy""#));
         assert!(json.contains(r#""maxItems":8"#));
@@ -6517,5 +7865,225 @@ retirements:
         assert!(json.contains("Accepted"));
         assert!(json.contains(r#""minItems":1"#));
         assert!(json.contains(r#""pattern":"^([0-9]+[smh])+$""#));
+        assert!(json.contains(r#"".spec.approval.unentitledRequesters""#));
+    }
+
+    fn request_schema() -> serde_json::Value {
+        let value =
+            serde_json::to_value(EphemeralAccessRequest::crd()).expect("CRD should serialize");
+        value["spec"]["versions"][0]["schema"]["openAPIV3Schema"].clone()
+    }
+
+    fn rule_for<'a>(rules: &'a serde_json::Value, message: &str) -> &'a str {
+        rules
+            .as_array()
+            .expect("x-kubernetes-validations")
+            .iter()
+            .find(|rule| rule["message"] == message)
+            .unwrap_or_else(|| panic!("no rule with message {message:?}"))["rule"]
+            .as_str()
+            .expect("rule text")
+    }
+
+    /// The rules that bind an unentitled request to an escalated approval read
+    /// `spec` and `status` together, so they must sit on the resource root; a
+    /// rule emitted on either child could not evaluate.
+    #[test]
+    fn ephemeral_request_crd_binds_entitlement_to_approval_at_the_root() {
+        let schema = request_schema();
+        let root = &schema["x-kubernetes-validations"];
+        let unentitled = "(has(self.spec.entitlement) && self.spec.entitlement == 'Unentitled')";
+
+        let resolved_is_escalated = rule_for(
+            root,
+            "a resolved request from an unentitled requester must record approvalRequirement Escalated",
+        );
+        assert!(resolved_is_escalated.starts_with(&format!("!{unentitled}")));
+        assert!(resolved_is_escalated.contains("!has(self.status.resolvedAccess)"));
+        assert!(
+            resolved_is_escalated.ends_with(
+                "(has(self.status.approvalRequirement) && self.status.approvalRequirement == 'Escalated')"
+            )
+        );
+
+        let escalated_is_unentitled = rule_for(
+            root,
+            "approvalRequirement Escalated is reserved for unentitled requesters",
+        );
+        assert!(escalated_is_unentitled.ends_with(unentitled));
+        assert!(escalated_is_unentitled.contains("self.status.approvalRequirement != 'Escalated'"));
+
+        let activation = rule_for(
+            root,
+            "a request that requires approval cannot activate without Approved=True",
+        );
+        assert!(activation.contains(unentitled));
+        assert!(activation.contains("self.status.approvalRequirement != 'NotRequired'"));
+        assert!(activation.contains(
+            "!(self.status.phase in ['Applying', 'Active'] || has(self.status.activatedAt))"
+        ));
+        assert!(activation.ends_with(
+            "self.status.conditions.exists(c, c.type == 'Approved' && c.status == 'True')"
+        ));
+
+        let self_approval = rule_for(
+            root,
+            "a requester cannot approve their own escalated request",
+        );
+        assert!(self_approval.starts_with(&format!("!{unentitled}")));
+        assert!(
+            self_approval
+                .ends_with("self.status.decidedBy.username != self.spec.requestedBy.username")
+        );
+
+        let attestation = rule_for(
+            root,
+            "an approval must attest the request's approvalRequirement: required when it is Escalated, and equal to it whenever present",
+        );
+        assert!(attestation.contains("c.approvalRequirement == self.status.approvalRequirement"));
+        assert!(attestation.contains("self.status.approvalRequirement == 'Escalated'"));
+
+        let auto_approved = rule_for(
+            root,
+            "a request that needs no approval accepts Approved=True only with reason AutoApproved",
+        );
+        assert!(auto_approved.contains("self.status.approvalRequirement != 'NotRequired'"));
+        assert!(auto_approved.ends_with("c.reason == 'AutoApproved')"));
+
+        let denial_reason = rule_for(
+            root,
+            "Denied reason RequesterNotEntitled is valid only on a request from an unentitled requester",
+        );
+        assert!(denial_reason.starts_with(unentitled));
+        assert!(denial_reason.contains(&format!("c.reason == '{REASON_REQUESTER_NOT_ENTITLED}'")));
+
+        assert_eq!(root.as_array().expect("root rules").len(), 7);
+        // Every root rule tolerates an object that has no status yet, which is
+        // every object at CREATE.
+        for rule in root.as_array().expect("root rules") {
+            assert!(
+                rule["rule"]
+                    .as_str()
+                    .expect("rule")
+                    .contains("!has(self.status)"),
+                "{rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn ephemeral_request_crd_makes_the_approval_requirement_write_once() {
+        let schema = request_schema();
+        let status = &schema["properties"]["status"];
+        let rules = &status["x-kubernetes-validations"];
+        assert_eq!(
+            rule_for(rules, "approvalRequirement is write-once"),
+            "!has(oldSelf.approvalRequirement) || (has(self.approvalRequirement) && self.approvalRequirement == oldSelf.approvalRequirement)"
+        );
+        assert_eq!(
+            rule_for(
+                rules,
+                "approvalRequirement is recorded only with resolvedAccess"
+            ),
+            "!has(self.approvalRequirement) || has(self.resolvedAccess)"
+        );
+        let live_only = rule_for(
+            rules,
+            "a decision is accepted only while the request is Pending, PendingApproval, Applying, or Active",
+        );
+        assert!(
+            live_only
+                .ends_with("oldSelf.phase in ['Pending', 'PendingApproval', 'Applying', 'Active']")
+        );
+        // The pre-existing rules are still there.
+        assert_eq!(rules.as_array().expect("status rules").len(), 9);
+
+        assert_eq!(
+            status["properties"]["approvalRequirement"]["enum"],
+            serde_json::json!(["NotRequired", "Standard", "Escalated", null])
+        );
+        assert_eq!(
+            status["properties"]["conditions"]["items"]["properties"]["approvalRequirement"]["enum"],
+            serde_json::json!(["NotRequired", "Standard", "Escalated", null])
+        );
+        assert_eq!(
+            schema["properties"]["spec"]["properties"]["entitlement"]["enum"],
+            serde_json::json!(["Entitled", "Unentitled", null])
+        );
+        // Admission records the entitlement; a client need not send it.
+        assert!(
+            !schema["properties"]["spec"]["required"]
+                .as_array()
+                .expect("required")
+                .contains(&serde_json::json!("entitlement"))
+        );
+        // No request phase was added for an entitlement denial.
+        assert_eq!(
+            status["properties"]["phase"]["enum"],
+            serde_json::json!([
+                "Pending",
+                "PendingApproval",
+                "Applying",
+                "Active",
+                "Revoking",
+                "Ended",
+                "Revoked",
+                "Cancelled",
+                "Denied",
+                "ApprovalExpired",
+                "Failed"
+            ])
+        );
+    }
+
+    #[test]
+    fn unentitled_handling_is_optional_and_defaults_to_reject() {
+        let value =
+            serde_json::to_value(EphemeralAccessPolicy::crd()).expect("CRD should serialize");
+        let approval = &value["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
+            ["properties"]["approval"];
+        assert_eq!(approval["required"], serde_json::json!(["mode"]));
+        assert_eq!(
+            approval["properties"]["unentitledRequesters"]["enum"],
+            serde_json::json!(["Reject", "RequireApproval"])
+        );
+        assert_eq!(
+            approval["properties"]["unentitledRequesters"]["default"],
+            "Reject"
+        );
+    }
+
+    #[test]
+    fn ephemeral_request_crd_shows_approval_and_entitlement_columns() {
+        let value =
+            serde_json::to_value(EphemeralAccessRequest::crd()).expect("CRD should serialize");
+        let columns = value["spec"]["versions"][0]["additionalPrinterColumns"]
+            .as_array()
+            .expect("columns")
+            .clone();
+        let column = |name: &str| {
+            columns
+                .iter()
+                .find(|column| column["name"] == name)
+                .unwrap_or_else(|| panic!("no {name} column"))
+                .clone()
+        };
+        assert_eq!(
+            column("Approval")["jsonPath"],
+            ".status.approvalRequirement"
+        );
+        assert_eq!(column("Entitlement")["jsonPath"], ".spec.entitlement");
+        assert_eq!(column("Entitlement")["priority"], 1);
+    }
+
+    #[test]
+    fn entitlement_denial_actor_is_a_reserved_non_user_name() {
+        // Kubernetes usernames for people and service accounts never take this
+        // shape, so the name cannot collide with an authenticated identity.
+        assert_eq!(
+            ENTITLEMENT_DENIAL_ACTOR,
+            "system:pgroles-operator(requester-entitlement)"
+        );
+        assert!(!ENTITLEMENT_DENIAL_ACTOR.starts_with("system:serviceaccount:"));
     }
 }

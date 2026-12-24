@@ -1,13 +1,13 @@
 {
   "schema_version": "pgroles.review-artifact.v3",
   "provenance": {
-    "tool_version": "0.15.0",
-    "captured_at": "2026-10-19T02:12:07.943875Z",
+    "tool_version": "0.17.0",
+    "captured_at": "2026-12-16T02:06:23.986956Z",
     "policy": {
       "content_digest": "sha256:8c24a336d84453f447df2ed0b55e0860d6e15afbfdb0e0d7866ba19b89451e9d"
     },
     "target_label": "Local PostgreSQL review fixture",
-    "pg_major_version": 16
+    "pg_major_version": 18
   },
   "context": {
     "mode": "adopt",
@@ -281,7 +281,7 @@
       "status": "available",
       "sql": "CREATE ROLE \"review_app\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOREPLICATION NOBYPASSRLS;\nCREATE ROLE \"review_app_reader\" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOREPLICATION NOBYPASSRLS;\nGRANT \"review_app_reader\" TO \"review_app\" WITH INHERIT TRUE;"
     },
-    "review_fingerprint": "sha256:a9971befabb3e3482731b1198d4477fa63bdf157e5800f20adcab254a03f3e86"
+    "review_fingerprint": "sha256:a14170d01b0b2f1a0f7f38517673e37d549d18141ebefe3c8dc87c1875538aa6"
   },
   "exploration": {
     "status": "omitted",

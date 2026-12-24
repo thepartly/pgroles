@@ -517,6 +517,12 @@ fn derive_current(rng: &mut Rng, desired: &RoleGraph) -> RoleGraph {
         }
     }
 
+    // Dropping a role removes its memberships in PostgreSQL. Do not leave
+    // impossible edges that would require revoking from a newly created role.
+    c.memberships.retain(|edge| {
+        c.roles.contains_key(&edge.role)
+            && (!desired.roles.contains_key(&edge.member) || c.roles.contains_key(&edge.member))
+    });
     c
 }
 
@@ -1288,7 +1294,7 @@ fn absence_assertions_converge_and_leave_unmanaged_public_alone() {
 }
 
 #[test]
-fn absence_assertions_are_ignored_in_additive_mode() {
+fn context_free_additive_filter_never_revokes() {
     let mut outer = Rng::new(0xADD1_71FE);
     for _ in 0..ITERATIONS {
         let seed = outer.next_u64();
@@ -1301,7 +1307,7 @@ fn absence_assertions_are_ignored_in_additive_mode() {
         );
         let converged = apply_changes(&current, &additive);
 
-        // Additive never revokes, so nothing loses a privilege it held.
+        // Only `plan_changes` sees the absences, so this filter revokes nothing.
         for (key, state) in &current.grants {
             let after = converged
                 .grants

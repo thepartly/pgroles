@@ -1,6 +1,17 @@
 # Bind these logical verbs to deployment-specific requester and approver
 # identities. They are consumed by the tested Kyverno reference policies;
 # the Kubernetes API does not invoke them for ordinary CRD operations.
+#
+# `use` decides whether a request is entitled, not whether it may be created.
+# An identity that should be able to ask without being entitled needs only
+# `get, list, watch, create, delete` on ephemeralaccessrequests: its requests
+# are recorded as Unentitled, and the operator denies them unless the
+# referenced policy sets `approval.unentitledRequesters: RequireApproval`.
+#
+# None of these roles grants `manage`. That verb belongs to the operator's
+# controller role alone: the admission policy waives the approve check for a
+# `manage` holder that is recording the `RequesterNotEntitled` denial, and
+# lets nobody else record that reason.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -21,6 +32,26 @@ rules:
   - apiGroups: [pgroles.io]
     resources: [ephemeralaccesspolicies]
     verbs: [get, list, approve]
+  - apiGroups: [pgroles.io]
+    resources: [ephemeralaccessrequests]
+    verbs: [get, list, watch]
+  - apiGroups: [pgroles.io]
+    resources: [ephemeralaccessrequests/status]
+    verbs: [get, patch, update]
+---
+# Decides requests from requesters without `use`. This is a wider trust than
+# `approve`: the approver is the only control between an arbitrary requester
+# and the bundle, and must check that the requested subject role belongs to
+# the requester. Plain `approve` cannot decide such a request, and a wildcard
+# verb grant on ephemeralaccesspolicies confers this verb too.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pgroles-ephemeral-access-escalation-approver
+rules:
+  - apiGroups: [pgroles.io]
+    resources: [ephemeralaccesspolicies]
+    verbs: [get, list, approve-unentitled]
   - apiGroups: [pgroles.io]
     resources: [ephemeralaccessrequests]
     verbs: [get, list, watch]

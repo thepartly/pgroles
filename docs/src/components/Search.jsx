@@ -292,7 +292,13 @@ function SearchContents({ basePath, onClose }) {
 export function Search() {
   const { basePath, asPath } = useRouter()
   const [isOpen, setIsOpen] = useState(false)
-  useEffect(() => setIsOpen(false), [asPath])
+  // Following a result closes the dialog, including a result on this page that
+  // only changes the hash.
+  const [lastPath, setLastPath] = useState(asPath)
+  if (lastPath !== asPath) {
+    setLastPath(asPath)
+    setIsOpen(false)
+  }
   useEffect(() => {
     const onKeyDown = (event) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {

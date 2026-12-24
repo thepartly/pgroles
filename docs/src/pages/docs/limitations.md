@@ -7,6 +7,13 @@ What pgroles does not cover, so you know where the edges of the declared-state m
 
 ---
 
+## Roles outside the manifest
+
+pgroles never revokes privileges from a role the manifest does not name, though
+it can remove that role from roles the manifest manages. It reports those that
+hold direct access in the managed schemas; see
+[undeclared roles](/docs/adoption#undeclared-roles).
+
 ## Column-level grants
 
 `GRANT SELECT (col) ON table` remains unmanaged by pgroles: column-level grants are not diffed, not revoked, and `pgroles generate` does not export them — manifests only describe table-level access. pgroles does, however, detect column-level grants during `diff` and `apply` — in schemas whose privileges it manages (schemas referenced by grants or default privileges in the manifest): if any are found, it prints a warning (schema, table, grantee, affected columns, and privileges) so the gap is visible instead of silent. The warning does not block `diff`/`apply` and the grants themselves are still not managed — you must review and, if needed, revoke them manually.
@@ -58,7 +65,7 @@ If identical effects remain after apply, the operator reports `NonConvergentPlan
 and retries at the policy interval. Investigate the retained ACL and authority
 instead of repeatedly approving the same changes.
 
-More generally, pgroles converges managed direct ACLs; it does not claim that absence from a manifest means absence of effective access. Membership, ownership, `PUBLIC`, column grants, row security, or unmodeled object types may change the answer. Use PostgreSQL's `has_*_privilege` and `pg_has_role` functions to verify the effective path. Work through [The permission chain](/docs/postgresql-access-model) and [The security review](/docs/postgresql-security-review) to test those paths interactively.
+More generally, pgroles converges managed direct ACLs; it does not claim that absence from a manifest means absence of effective access. Membership, ownership, `PUBLIC`, column grants, row security, or unmodeled object types may change the answer. Use [`pgroles access`](/docs/effective-access) to see who can use an object and by what route, or PostgreSQL's `has_*_privilege` and `pg_has_role` functions directly. Work through [The permission chain](/docs/postgresql-access-model) and [The security review](/docs/postgresql-security-review) to test those paths interactively.
 
 ## Predefined roles
 

@@ -63,6 +63,7 @@ pgroles diff --bundle path/to/pgroles.bundle.yaml --database-url postgres://loca
 | `--mode` | Reconciliation mode: `authoritative` (default), `additive`, or `adopt` |
 | `--exit-code` | Exit with code 2 when drift is detected (default: `true`) |
 | `--no-exit-code` | Suppress drift exit code 2; command failures still exit nonzero |
+| `--fail-on-undeclared` | Also exit with code 2 when a role the manifest does not declare holds direct access in its schemas. See [undeclared roles](/docs/adoption#undeclared-roles) |
 | `--allow-schema-owner-transfers` | Evaluate the plan as `apply --allow-schema-owner-transfers` would. Without it, an adopt-mode schema ownership transfer is reported as one `apply` refuses |
 | `--review-out` | Write a sanitized recorded review artifact alongside normal output |
 | `--target-label` | Human-readable target label for `--review-out`, such as `staging`; a value containing `://` is rejected |
@@ -98,11 +99,11 @@ For single-manifest mode, the `json` format outputs the change list as a JSON ar
 
 ### CI drift detection
 
-By default, `diff` exits with code **2** when structural changes are detected and **0** when the database is in sync. Password-only changes are excluded from drift detection because PostgreSQL does not expose password hashes for comparison — they always appear in the plan but will not trigger a non-zero exit. Command failures, including review-export failures, exit with **1**. Command-line usage errors, such as an unknown flag or a flag an older release does not support, also exit with **2** before anything is planned, so a gate that accepts `2` should confirm the run produced its output (see the [PR-comment recipe](/docs/ci-cd#diff-as-a-pr-comment)). This makes it suitable for CI gates and SRE runbooks:
+By default, `diff` exits with code **2** when structural changes are detected and **0** when the declared roles match. Roles the manifest does not declare never affect the exit code unless you pass `--fail-on-undeclared`; those holding access are listed in a warning on stderr either way. Password-only changes are excluded from drift detection because PostgreSQL does not expose password hashes for comparison — they always appear in the plan but will not trigger a non-zero exit. Command failures, including review-export failures, exit with **1**. Command-line usage errors, such as an unknown flag or a flag an older release does not support, also exit with **2** before anything is planned, so a gate that accepts `2` should confirm the run produced its output (see the [PR-comment recipe](/docs/ci-cd#diff-as-a-pr-comment)). This makes it suitable for CI gates and SRE runbooks:
 
 ```shell
 if pgroles diff --database-url postgres://localhost/mydb; then
-  echo "database is in sync"
+  echo "no drift"
 else
   case $? in
     2) echo "drift detected" ;;
@@ -211,6 +212,25 @@ pgroles inspect --bundle path/to/pgroles.bundle.yaml --database-url postgres://l
 ```
 
 Without `-f` or `--bundle`, `inspect` shows all non-system roles and visible privileges. With `-f`, it scopes inspection to the manifest's managed roles and referenced schemas. With `--bundle`, it scopes inspection to the composed managed ownership boundary and prints a managed-scope summary before the role graph summary.
+
+## access
+
+List every login that can use an object, by any route, or check a file of
+assertions against the database. See [effective access checks](/docs/effective-access).
+
+```shell
+pgroles access --schema payments --name cards --privilege SELECT
+pgroles access --check access-checks.yaml
+```
+
+| Flag | Description |
+|---|---|
+| `--check` | Access checks file. Exits with 2 when a check fails; cannot be combined with the flags that name an object |
+| `--type` | `table` (default), `view`, `materialized_view`, `sequence`, `function`, `schema`, `database`, or `type` |
+| `--schema`, `--name` | The object. `--name "*"` covers every object of the type in the schema; a function name without input types covers every overload |
+| `--privilege` | Privilege to look up; repeat for several. Default: all of them |
+| `--format` | `text` (default) or `json` |
+| `--database-url` | PostgreSQL connection string (or `DATABASE_URL` env) |
 
 ## generate
 
@@ -327,7 +347,7 @@ The command patches the policy annotation `reconcile.pgroles.io/requestedAt` wit
 
 | Flag | Description |
 |---|---|
-| `-n`, `--namespace` | Kubernetes namespace containing the `PostgresPolicy` (default: `default`) |
+| `-n`, `--namespace` | Kubernetes namespace containing the `PostgresPolicy` (default: the context's namespace) |
 | `--wait` | Wait until the operator has run the request. Succeeds when `status.lastHandledReconcileAt` reaches the requested timestamp; fails with the policy's `Ready` reason and message as soon as `status.lastAttemptedReconcileAt` shows the request ran without succeeding, for example `ExecutorAuthority` |
 | `--timeout` | Maximum wait duration, e.g. `30s`, `2m`, or `1m30s` (default: `2m`). Requires `--wait` |
 
@@ -335,7 +355,7 @@ The command patches the policy annotation `reconcile.pgroles.io/requestedAt` wit
 
 Propose policy content for review, and read what the operator planned for it. See [Candidates and promotion](/docs/operator-candidates) for the workflow these commands serve; this section is the flag reference.
 
-All four subcommands talk to Kubernetes using your current kubeconfig context, and take `-n` / `--namespace` (default: `default`). No database connection is involved: the operator does the planning.
+All four subcommands talk to Kubernetes using your current kubeconfig context, and take `-n` / `--namespace` (default: the context's namespace). No database connection is involved: the operator does the planning.
 
 ```shell
 pgroles candidate create --policy orders -f policy.yaml
@@ -353,7 +373,7 @@ Files a `PostgresPolicyCandidate` carrying the content of a local manifest. The 
 | `--policy` | Name of the `PostgresPolicy` this candidate proposes content for (required) |
 | `-f`, `--file` | Manifest holding the proposed content (required) |
 | `--replaces` | Name of an earlier candidate this one supersedes; must belong to the same policy |
-| `-n`, `--namespace` | Kubernetes namespace (default: `default`) |
+| `-n`, `--namespace` | Kubernetes namespace (default: the context's namespace) |
 
 The manifest may be a bare pgroles manifest, a `PostgresPolicy` CR (whose `connection`, `interval`, `mode`, `suspend` and `approval` are dropped, since a candidate takes those from its parent), or a `PostgresPolicyCandidate` CR. A key with no candidate counterpart is rejected rather than silently pruned server-side.
 
@@ -369,7 +389,26 @@ One candidate in detail — phase, full content digest, conditions with their me
 
 Prints the reviewed plan's SQL on stdout — what approving the candidate would execute. It reads `status.sqlInline`, falling back to the gzipped ConfigMap in `status.sqlRef` when the plan is too large to inline. A plan whose SQL survives only as a truncated preview is an error rather than a short diff. Context lines go to stderr, so stdout pipes cleanly into a file or a reviewer's pager.
 
-Deciding a plan is deliberately not a CLI verb: a decision is a status write gated by admission so that `decidedBy` records an authenticated identity. Approve and reject with `kubectl` — see [Deciding a plan](/docs/operator-plan-approval#deciding-a-plan).
+To decide the plan, use [`kubectl pgroles`](/docs/kubectl-plugin) or [`pgroles ui`](#ui). There is no `pgroles approve`, because `pgroles plan` compares a local file with a database and has nothing to approve.
+
+## ui
+
+Serve a page on `127.0.0.1` to review plans and handle temporary access with your own kubeconfig, and to see who has access to a database. See [Review in a browser](/docs/ui).
+
+```shell
+pgroles ui -n databases
+pgroles ui --database-url postgres://localhost/mydb
+pgroles ui --demo
+```
+
+| Flag | Description |
+|---|---|
+| `--port` | Port on `127.0.0.1` (default: `8432`) |
+| `-n`, `--namespace` | Namespace to show first (default: the context's namespace) |
+| `--context` | Kubeconfig context to use instead of the current one |
+| `--database-url` | Database to show who has access to. `DATABASE_URL` is not read. |
+| `--auth` | Get a short-lived password for `--database-url` from a token provider |
+| `--demo` | Use made-up data and connect to nothing |
 
 ## graph
 
@@ -420,7 +459,7 @@ The `--mode` flag controls how aggressively pgroles converges the database. Both
 
 ### authoritative (default)
 
-Full convergence. Anything not in the manifest is revoked or dropped. This is the standard GitOps model — the manifest is the single source of truth.
+Full convergence of the roles the manifest declares. Access they hold beyond the manifest is revoked, and roles listed under `retirements` are dropped. A role the manifest does not name keeps its own privileges in every mode, though `authoritative` and `adopt` remove it from roles the manifest manages; `diff` and `apply` [warn about those that hold access](/docs/adoption#undeclared-roles).
 
 ```shell
 pgroles apply --database-url postgres://localhost/mydb --mode authoritative
@@ -463,7 +502,7 @@ For brownfield roles that already exist, additive mode intentionally leaves role
 
 ### adopt
 
-Manage declared roles fully (including revoking excess grants within their scope), but never drop undeclared roles. This is the middle ground — you get full convergence for roles in the manifest, but roles outside the manifest are left untouched.
+Manage declared roles fully (including revoking excess grants within their scope), but never drop roles. This is the middle ground — you get full convergence for roles in the manifest, while entries under `retirements` wait for authoritative mode.
 
 ```shell
 pgroles apply --database-url postgres://localhost/mydb --mode adopt

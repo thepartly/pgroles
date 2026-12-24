@@ -59,17 +59,20 @@ release or namespace names.
 | `GcpAuthFailed`, `SetRoleFailed` | Workload Identity token or post-login role switch failed. [Check authentication](#connection-and-authentication). |
 | `InvalidSpec` | The object passed admission but is not a valid pgroles policy. [Check policy validation](#policy-validation). |
 | `AbsenceAssertionsIgnored=True` | The additive policy uses `exclusive: true` memberships. Reason `AdditiveExclusiveMembershipsIgnored` reports that membership removals are ignored; use `adopt` or `authoritative` to enforce them. Explicit grant and default-privilege absences are enforced in additive mode. |
+| `UndeclaredAccess=True` | Roles outside every policy on this database hold access in its schemas. The policy still reconciles. [Decide each role](/docs/adoption#undeclared-roles). |
 | `InvalidDatabaseTarget` | A database grant names a database other than the one the connection reaches. Set `object.name` to `current_database()`. [Check database objects](#missing-database-objects). |
 | `InvalidRoutineTarget` | A function or procedure grant names a routine PostgreSQL cannot resolve. The message lists the input-type signatures to use. [Check database objects](#missing-database-objects). |
 | `InsufficientPrivileges` | The executor can connect but cannot inspect or apply an operation. [Check executor privileges](#executor-privileges). |
 | `ExecutorAuthority` | The authority preflight found a statement the executor cannot run, before any SQL executed. [Resolve the authority gap](#executor-authority-blocks-execution). |
-| `MissingDatabaseObject` | An external object referenced by the policy is absent. [Check database objects](#missing-database-objects). |
+| `InvalidObjectTarget` | A grant names an object of another kind, such as a view declared as a `table`. The message names the kind to declare. [Check database objects](#missing-database-objects). |
+| `MissingDatabaseObject` | An object or schema named by the policy is absent. [Check database objects](#missing-database-objects). |
 | `UnsatisfiableWildcardGrant` | A wildcard matched objects the executor cannot grant on. [Check wildcard grants](#wildcard-grants). |
-| `ConflictingPolicy` | Two policies claim overlapping state on the same database. [Resolve the conflict](#policy-conflicts). |
+| `ConflictingPolicy` | Another policy on the same database or server can undo this one's work. [Resolve the conflict](#policy-conflicts). |
 | `UnsafeRoleDrops` | A role drop is blocked by owned objects or other dependencies. [Plan a safe retirement](#unsafe-role-drops). |
 | `OwnerTransferBlocked` | An adopt-mode apply would transfer schema ownership the policy does not allow. [Decide the owner](#schema-ownership-transfer-refused). |
 | `Planned`, `Drifted=True`, plan `Pending` | A preview or manual approval gate is working. [Inspect the plan](#a-plan-does-not-execute). |
 | `ApprovalIgnored`, `ApprovalUnset` | Approval configuration is ineffective or implicit. [Fix the execution gates](#a-plan-does-not-execute). |
+| Request `PendingApproval`, `RequesterNotEntitled` | An ephemeral access request is waiting for an approver, or its requester lacks `use`. [Check the request](#an-ephemeral-request-does-not-activate). |
 | `ApplyFailed`, `DatabaseInspectionFailed` | A transient or uncategorized PostgreSQL operation failed. [Check transient failures](#transient-and-infrastructure-failures). |
 | `KubernetesApiError`, `PlanSqlStorageFailed` | Kubernetes state or large-plan storage failed. [Check infrastructure](#transient-and-infrastructure-failures). |
 | `LockContention` | Another reconcile owns the same database lock. [Check contention](#lock-contention). |
@@ -209,19 +212,27 @@ the input-type signatures of routines with that name in the schema. Name the
 routine by one of them, such as `process(integer)`. See
 [function signatures](/docs/grants#function-signatures).
 
-Before issuing DDL, the operator checks external schema references. Schemas
-declared in `spec.schemas` are excluded because the operator can create them;
-schemas referenced only by grants or default privileges must already exist.
+`InvalidObjectTarget` means a grant names an object that exists as another
+kind. PostgreSQL accepts `GRANT ... ON TABLE` for a view, but the privilege is
+then recorded on a view, so the declared `table` grant never converges. The
+message gives the `type` to declare instead. Foreign tables and other kinds
+pgroles does not manage cannot be named in a grant.
 
-`MissingDatabaseObject` therefore usually means one of three things:
+`MissingDatabaseObject` means a relation, type or schema named by the policy
+is not in the connected database. Before planning, the operator resolves every
+named target and lists all the ones it cannot find, up to 50. It usually means
+one of three things:
 
-- the policy references a misspelled or not-yet-migrated schema
-- the operator should own the schema, but it is not declared in `spec.schemas`
+- the name is misspelled, or a migration has not created the object yet
+- the operator should create the schema, but it is not declared in
+  `spec.schemas`
 - the connection points at the wrong PostgreSQL database
 
-The same reason can classify PostgreSQL undefined-object errors that pass the
-preflight. Read `last_error`, then create or declare the object, remove the
-reference, or correct the database connection.
+Nothing in the policy is applied until its targets resolve. For objects that a
+migration creates later, use a wildcard grant with default privileges, or
+deploy the policy after the migration. The same reason can classify an
+undefined-object error from PostgreSQL when an object is dropped between
+planning and apply.
 
 ## Wildcard grants
 
@@ -237,13 +248,65 @@ those objects under a different ownership boundary. See
 
 ## Policy conflicts
 
-`ConflictingPolicy` means another `PostgresPolicy` targeting the same database
-has overlapping ownership claims. The condition message names the other
-namespace/policy and summarizes the overlap.
+`ConflictingPolicy` means another `PostgresPolicy` can undo this policy's work,
+or this one can undo the other's. Both stop applying until the conflict is
+resolved. The condition message names the other namespace/policy and each rule
+that applied. When the other policy connects through a different Secret or
+namespace, the message adds `via <namespace>/<secret>/<key>`; when it manages a
+different database on the same server, it adds `on another database of the
+same server`.
 
-Keep one policy per database and credential boundary where possible. Otherwise
-make their roles, schemas, grants, memberships, and other ownership claims
-disjoint. Changing reconcile timing does not solve an ownership conflict.
+Roles and memberships belong to the whole server, so these rules apply to
+policies on any database of one server:
+
+- both manage the same role (neither declares it `external: true`). A policy
+  that sets global default privileges for an owner manages that owner for this
+  purpose;
+- one is `adopt` or `authoritative` and removes undeclared members from a role
+  the other adds members to. Those modes remove undeclared members of the roles
+  they create, and of any role they list with `exclusive: true`, including
+  predefined `pg_*` roles;
+- both declare the same membership with different `inherit` or `admin`
+  options;
+- one is `authoritative` and retires a role the other references in any way:
+  as a declared or external role, grantee, member, or schema or
+  default-privilege owner. Retirement drops the role and can drop or reassign
+  what it owns; `DROP OWNED` also revokes its privileges on other databases.
+
+These apply only to policies on the same database:
+
+- both declare the same schema under `schemas`;
+- one grants a privilege the other declares `ensure: absent`. Function names
+  are compared without their argument lists, because `f` and `f(integer)` can
+  name the same function;
+- one is `adopt` or `authoritative`, declares a role (external or not), and the
+  other grants that role a privilege where the first one inspects it: in a
+  schema the first names in a grant, default privilege or `schemas` entry; on
+  the database, if the first declares a database grant; or in the global
+  default privileges of an owner the first sets them for. Those modes revoke
+  undeclared privileges of declared roles there;
+- both write `PUBLIC` privileges on the same database.
+
+Policies that only grant to the same role do not conflict, as long as each
+grants where the other does not inspect. To let several policies grant to one
+shared role, create it in one policy and declare it with `external: true` in
+the others, so its grants are inspected and converge. Each policy can run in
+any mode if no two of them name the same schema; where they do, run the ones
+that do not create the role in `additive` mode.
+
+An `adopt` or `authoritative` policy removes undeclared members of the roles it
+creates, whoever added them. If another policy's executor is a member of such a
+role, for example to grant on the objects it owns, declare that membership in
+the policy that creates the role.
+
+Policies in `observe` mode and suspended policies cannot execute, so they do
+not block other policies. They still report a conflict themselves, and run
+the check again before they next apply.
+
+A policy that can no longer connect keeps the target it last recorded. If its
+Secret now points elsewhere, or its database is gone, it can keep blocking a
+peer; suspend or delete it to release the peer. Changing reconcile timing does
+not solve a conflict.
 
 ## Unsafe role drops
 
@@ -319,9 +382,9 @@ explicitly because that inference is deprecated.
 If policy or database state changed after review, the approved plan may become
 `Superseded`. Review and approve the newly referenced plan. If a plan was
 rejected, its replacement is created on the next reconcile rather than in the
-same cycle. Reject a plan by writing a terminal `Denied` condition and
-`decidedBy` to its status subresource; see [plan and
-approval](/docs/operator-plan-approval#deciding-a-plan) for the exact command
+same cycle. Reject a plan with [`kubectl pgroles deny`](/docs/kubectl-plugin), or
+by writing a terminal `Denied` condition and `decidedBy` to its status
+subresource; see [plan and approval](/docs/operator-plan-approval#deciding-a-plan) for the exact command
 and the full lifecycle.
 
 A superseded plan names its cause in the `Superseded=True` condition message —
@@ -329,6 +392,40 @@ effects changed, effects cleared, replaced by a newer plan, the policy stopped
 referencing it, another candidate's content was promoted and applied (reason
 `SupersededByPromotion`), or the target moved (reason `TargetChanged`,
 `TargetIdentityUnavailable`, or `TargetIdentityAppeared`).
+
+## An ephemeral request does not activate
+
+Read the request's phase, the approval it needs, and who asked for it:
+
+```bash
+kubectl get ephemeralaccessrequest "$REQUEST" --namespace "$NAMESPACE" \
+  -o jsonpath='phase={.status.phase}{" approval="}{.status.approvalRequirement}{" entitlement="}{.spec.entitlement}{"\n"}'
+```
+
+### Approval pending on a request
+
+`PendingApproval` means the bundle resolved and the request is waiting for a
+decision until `status.approvalExpiresAt`.
+
+- `approval=Standard`: the access policy sets `approval.mode: Required`. Someone
+  holding `approve` on the policy records the approval.
+- `approval=Escalated`: the requester lacks `use` and the policy sets
+  `approval.unentitledRequesters: RequireApproval`. Only someone holding
+  `approve-unentitled`, other than the requester, can approve, and the approval
+  must carry `approvalRequirement: Escalated`. If nobody holds that verb the
+  request waits until it becomes `ApprovalExpired`.
+
+An approval the API server refuses names the rule in its error. See
+[approve a request](/docs/ephemeral-access#approve-a-request) for the patch.
+
+### Requester without `use`
+
+Phase `Denied` with reason `RequesterNotEntitled` is the controller's answer to
+a requester who does not hold `use` on the access policy, or who named a policy
+that does not exist. It is terminal. Grant `use` through the requester role, or
+set `approval.unentitledRequesters: RequireApproval` on the policy, then submit
+a new request. See
+[requesters without `use`](/docs/ephemeral-access#requesters-without-use).
 
 ## Transient and infrastructure failures
 
@@ -384,5 +481,6 @@ kubectl annotate pgr "$POLICY" --namespace "$NAMESPACE" \
 ```
 
 Then re-read conditions rather than relying only on Events. Several reasons,
-including `InvalidDatabaseTarget`, `MissingDatabaseObject`, `InvalidConnectionParams`, and
+including `InvalidDatabaseTarget`, `InvalidObjectTarget`,
+`MissingDatabaseObject`, `InvalidConnectionParams`, and
 `UnsatisfiableWildcardGrant`, do not emit dedicated Events.

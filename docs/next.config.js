@@ -52,6 +52,28 @@ module.exports = (phase) => {
     experimental: {
       scrollRestoration: true,
     },
+    webpack(config, { isServer, webpack }) {
+      if (!isServer) {
+        // PGlite's Node-only branches dynamically import `node:*` built-ins;
+        // strip the `node:` scheme and disable Node fallbacks in client bundles.
+        config.plugins.push(
+          new webpack.NormalModuleReplacementPlugin(/^node:/, (resource) => {
+            resource.request = resource.request.replace(/^node:/, '')
+          }),
+        )
+        config.resolve.fallback = {
+          ...config.resolve.fallback,
+          crypto: false,
+          fs: false,
+          module: false,
+          path: false,
+          stream: false,
+          url: false,
+          zlib: false,
+        }
+      }
+      return config
+    },
   }
 
   return withMarkdoc()(nextConfig)
