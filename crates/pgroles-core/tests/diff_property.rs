@@ -333,6 +333,7 @@ fn gen_graph(rng: &mut Rng, allow_none: bool, messy: bool) -> RoleGraph {
         membership_edge_options: BTreeMap::new(),
         executor_authority_edges: BTreeSet::new(),
         grant_entry_grantors: BTreeMap::new(),
+        grant_entry_options: None,
     }
 }
 

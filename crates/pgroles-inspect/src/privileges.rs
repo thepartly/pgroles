@@ -28,7 +28,7 @@ use crate::{
     UnsatisfiableWildcardObject, WildcardGrantPattern, WildcardInspectionStats,
 };
 use pgroles_core::manifest::{ObjectType, Privilege};
-use pgroles_core::model::{GrantKey, GrantState, Grantee};
+use pgroles_core::model::{GrantKey, GrantState, Grantee, GrantorPrivileges};
 
 use crate::{InspectError, PublicObjectScope};
 
@@ -64,6 +64,10 @@ pub(crate) struct AclRow {
     /// grant to PUBLIC lives in the delegate's entry. `None` on synthesized
     /// inventory rows, which never feed grantor-targeted revokes.
     pub(crate) grantor: Option<String>,
+    /// Only real grantees can receive grant options. Inventory and PUBLIC
+    /// queries do not select this column.
+    #[sqlx(default)]
+    pub(crate) is_grantable: bool,
 }
 
 impl AclRow {
@@ -79,15 +83,20 @@ impl AclRow {
 
     /// Is this row inside `schemas` × `roles` — the scope a per-config query
     /// would have asked the server for?
-    fn in_scope(&self, schemas: &BTreeSet<String>, roles: &BTreeSet<String>) -> bool {
-        // Foreign servers and wrappers belong to no schema.
-        // `ForeignScope` decides whether a config manages them.
-        let schema_matches = matches!(
-            self.obj_type.as_str(),
-            "foreign_server" | "foreign_data_wrapper"
-        ) || self
-            .scoping_schema()
-            .is_some_and(|schema| schemas.contains(schema));
+    fn in_scope(
+        &self,
+        schemas: &BTreeSet<String>,
+        roles: &BTreeSet<String>,
+        include_database: bool,
+    ) -> bool {
+        let schema_matches = match self.obj_type.as_str() {
+            "database" => include_database,
+            // ForeignScope decides whether this policy manages them.
+            "foreign_server" | "foreign_data_wrapper" => true,
+            _ => self
+                .scoping_schema()
+                .is_some_and(|schema| schemas.contains(schema)),
+        };
         let grantee_matches = self
             .grantee
             .as_deref()
@@ -144,7 +153,8 @@ pub(crate) struct PrivilegeInspectionResult {
     pub grants: BTreeMap<GrantKey, GrantState>,
     /// Per-grantor privilege breakdown of each concrete grant target — see
     /// `RoleGraph::grant_entry_grantors`.
-    pub entry_grantors: BTreeMap<GrantKey, BTreeMap<String, BTreeSet<Privilege>>>,
+    pub entry_grantors: GrantorPrivileges,
+    pub entry_options: GrantorPrivileges,
     /// Grant targets whose ACL entry belongs to the object's owner. The diff
     /// engine never revokes these and treats them as covering any declared
     /// grant on the same target.
@@ -867,6 +877,7 @@ pub(crate) async fn fetch_privileges_with_wildcards(
         wildcard_grants,
         public_scopes,
         foreign_scope,
+        false,
     )?;
     let grantability = if derived.unsatisfied.is_empty() {
         None
@@ -900,7 +911,8 @@ pub(crate) struct DerivedPrivileges {
     /// entries' recorded grantors. Keyed by the pre-normalization concrete
     /// keys, including keys compacted by wildcard normalization. The diff
     /// range-scans these keys to expand wildcard revokes per object/grantor.
-    entry_grantors: BTreeMap<GrantKey, BTreeMap<String, BTreeSet<Privilege>>>,
+    entry_grantors: GrantorPrivileges,
+    entry_options: GrantorPrivileges,
     /// Objects each role owns, keyed by (role, object type, schema). Wildcard
     /// normalization replaces per-name entries with `name: "*"` keys, so the
     /// inherent tags are remapped onto the wildcard key when every object the
@@ -923,6 +935,7 @@ pub(crate) fn derive_privileges(
     wildcard_grants: &[WildcardGrantPattern],
     public_scopes: &[PublicObjectScope],
     foreign_scope: &ForeignScope,
+    include_database: bool,
 ) -> Result<DerivedPrivileges, InspectError> {
     // (role, object type, schema) -> privileges and object names.
     type ForeignKey = (String, ObjectType, Option<String>);
@@ -930,8 +943,8 @@ pub(crate) fn derive_privileges(
         BTreeMap::new();
     let mut grants: BTreeMap<GrantKey, GrantState> = BTreeMap::new();
     let mut inherent: BTreeSet<GrantKey> = BTreeSet::new();
-    let mut entry_grantors: BTreeMap<GrantKey, BTreeMap<String, BTreeSet<Privilege>>> =
-        BTreeMap::new();
+    let mut entry_grantors = GrantorPrivileges::new();
+    let mut entry_options = GrantorPrivileges::new();
     let mut owned_objects: BTreeMap<(String, ObjectType, String), BTreeSet<String>> =
         BTreeMap::new();
     let has_wildcards = !wildcard_grants.is_empty();
@@ -952,7 +965,7 @@ pub(crate) fn derive_privileges(
     let rows = raw
         .acl_rows
         .iter()
-        .filter(|row| row.in_scope(managed_schemas, managed_roles));
+        .filter(|row| row.in_scope(managed_schemas, managed_roles, include_database));
 
     for row in rows {
         if has_wildcards
@@ -1029,6 +1042,14 @@ pub(crate) fn derive_privileges(
         if row.owner_name.as_deref() != Some(grantee.as_str())
             && let Some(grantor) = &row.grantor
         {
+            if row.is_grantable {
+                entry_options
+                    .entry(key.clone())
+                    .or_default()
+                    .entry(grantor.clone())
+                    .or_default()
+                    .insert(privilege);
+            }
             entry_grantors
                 .entry(key.clone())
                 .or_default()
@@ -1072,6 +1093,7 @@ pub(crate) fn derive_privileges(
         grants,
         inherent,
         entry_grantors,
+        entry_options,
         owned_objects,
         inventory,
         wildcard_grants: wildcard_grants.to_vec(),
@@ -1209,6 +1231,7 @@ impl DerivedPrivileges {
             grants,
             inherent,
             entry_grantors: self.entry_grantors,
+            entry_options: self.entry_options,
             diagnostics,
             wildcard_stats: self.wildcard_stats,
             unmanaged_foreign_grants: self.unmanaged_foreign_grants,
@@ -1469,10 +1492,6 @@ pub(crate) async fn read_raw_public_privileges(
     Ok(rows)
 }
 
-/// Per-grant-target breakdown of which grantor's ACL entry carries which
-/// privileges (see `RoleGraph::grant_entry_grantors`).
-pub(crate) type EntryGrantors = BTreeMap<GrantKey, BTreeMap<String, BTreeSet<Privilege>>>;
-
 /// Narrow raw PUBLIC rows to the scopes one manifest declared.
 ///
 /// Rows are filtered to the privileges the manifest's PUBLIC rules mention
@@ -1482,10 +1501,9 @@ pub(crate) type EntryGrantors = BTreeMap<GrantKey, BTreeMap<String, BTreeSet<Pri
 pub(crate) fn derive_public_privileges(
     rows: &[AclRow],
     scopes: &[PublicObjectScope],
-) -> (BTreeMap<GrantKey, GrantState>, EntryGrantors) {
+) -> (BTreeMap<GrantKey, GrantState>, GrantorPrivileges) {
     let mut grants: BTreeMap<GrantKey, GrantState> = BTreeMap::new();
-    let mut entry_grantors: BTreeMap<GrantKey, BTreeMap<String, BTreeSet<Privilege>>> =
-        BTreeMap::new();
+    let mut entry_grantors = GrantorPrivileges::new();
     for row in rows {
         let Some(privilege) = acl_char_to_privilege(&row.privilege_type) else {
             continue;
@@ -2072,7 +2090,8 @@ async fn fetch_relation_privileges(
                 WHEN 'S' THEN 'sequence'
             END AS obj_type,
             pg_get_userbyid(c.relowner) AS owner_name,
-            pg_get_userbyid(acl.grantor) AS grantor
+            pg_get_userbyid(acl.grantor) AS grantor,
+            acl.is_grantable
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
         CROSS JOIN LATERAL aclexplode(c.relacl) AS acl
@@ -2107,7 +2126,8 @@ async fn fetch_schema_privileges(
             n.nspname::text AS object_name,
             'schema' AS obj_type,
             pg_get_userbyid(n.nspowner) AS owner_name,
-            pg_get_userbyid(acl.grantor) AS grantor
+            pg_get_userbyid(acl.grantor) AS grantor,
+            acl.is_grantable
         FROM pg_namespace n
         CROSS JOIN LATERAL aclexplode(n.nspacl) AS acl
         JOIN pg_roles grantee ON grantee.oid = acl.grantee
@@ -2142,7 +2162,8 @@ async fn fetch_function_privileges(
             p.proname || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')' AS object_name,
             'function' AS obj_type,
             pg_get_userbyid(p.proowner) AS owner_name,
-            pg_get_userbyid(acl.grantor) AS grantor
+            pg_get_userbyid(acl.grantor) AS grantor,
+            acl.is_grantable
         FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
         CROSS JOIN LATERAL aclexplode(p.proacl) AS acl
@@ -2178,7 +2199,8 @@ async fn fetch_type_privileges(
             t.typname::text AS object_name,
             'type' AS obj_type,
             pg_get_userbyid(t.typowner) AS owner_name,
-            pg_get_userbyid(acl.grantor) AS grantor
+            pg_get_userbyid(acl.grantor) AS grantor,
+            acl.is_grantable
         FROM pg_type t
         JOIN pg_namespace n ON n.oid = t.typnamespace
         CROSS JOIN LATERAL aclexplode(t.typacl) AS acl
@@ -2213,7 +2235,8 @@ async fn fetch_foreign_privileges(
             foreign_object.object_name,
             foreign_object.obj_type,
             pg_get_userbyid(foreign_object.owner) AS owner_name,
-            pg_get_userbyid(acl.grantor) AS grantor
+            pg_get_userbyid(acl.grantor) AS grantor,
+            acl.is_grantable
         FROM (
             SELECT srvname::text AS object_name, 'foreign_server' AS obj_type,
                    srvowner AS owner, srvacl AS acl
@@ -2232,6 +2255,34 @@ async fn fetch_foreign_privileges(
     .await
 }
 
+/// Keep grantor and grant option information until each policy is derived.
+pub(crate) async fn read_database_acl(
+    pool: &PgPool,
+    managed_roles: &[&str],
+) -> Result<Vec<AclRow>, sqlx::Error> {
+    sqlx::query_as::<_, AclRow>(
+        r#"
+        SELECT
+            grantee.rolname AS grantee,
+            acl.privilege_type,
+            NULL::text AS schema_name,
+            db.datname::text AS object_name,
+            'database' AS obj_type,
+            pg_get_userbyid(db.datdba) AS owner_name,
+            pg_get_userbyid(acl.grantor) AS grantor,
+            acl.is_grantable
+        FROM pg_database db
+        CROSS JOIN LATERAL aclexplode(db.datacl) AS acl
+        JOIN pg_roles grantee ON grantee.oid = acl.grantee
+        WHERE db.datname = current_database()
+          AND grantee.rolname = ANY($1)
+        "#,
+    )
+    .bind(managed_roles)
+    .fetch_all(pool)
+    .await
+}
+
 /// Fetch database-level privileges on the current database.
 ///
 /// Uses `pg_database`. This is separate because it's not schema-scoped; we
@@ -2242,27 +2293,7 @@ pub async fn fetch_database_privileges(
     pool: &PgPool,
     managed_roles: &[&str],
 ) -> Result<(BTreeMap<GrantKey, GrantState>, BTreeSet<GrantKey>), sqlx::Error> {
-    let rows = sqlx::query_as::<_, AclRow>(
-        r#"
-        SELECT
-            grantee.rolname AS grantee,
-            acl.privilege_type,
-            NULL::text AS schema_name,
-            db.datname::text AS object_name,
-            'database' AS obj_type,
-            pg_get_userbyid(db.datdba) AS owner_name,
-            pg_get_userbyid(acl.grantor) AS grantor
-        FROM pg_database db
-        CROSS JOIN LATERAL aclexplode(db.datacl) AS acl
-        JOIN pg_roles grantee ON grantee.oid = acl.grantee
-        WHERE db.datname = current_database()
-          AND grantee.rolname = ANY($1)
-        "#,
-    )
-    .bind(managed_roles)
-    .fetch_all(pool)
-    .await?;
-
+    let rows = read_database_acl(pool, managed_roles).await?;
     let mut grants: BTreeMap<GrantKey, GrantState> = BTreeMap::new();
     let mut inherent: BTreeSet<GrantKey> = BTreeSet::new();
 
