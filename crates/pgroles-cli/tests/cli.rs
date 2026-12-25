@@ -3072,6 +3072,112 @@ schemas:
 
     #[test]
     #[ignore]
+    fn relation_revoke_protects_only_matching_column_grants() {
+        let schema = unique_name("columns");
+        let reader = unique_name("reader");
+        let delegate = unique_name("delegate");
+        let table = format!("{schema}.t");
+        let _cleanup = TestDbCleanup::new(format!(
+            "DROP SCHEMA IF EXISTS {schema} CASCADE; DROP ROLE IF EXISTS {reader}, {delegate};"
+        ));
+        execute_sql(&format!(
+            "CREATE ROLE {reader};
+             CREATE ROLE {delegate};
+             CREATE SCHEMA {schema};
+             CREATE TABLE {table} (id int, note text);
+             GRANT SELECT ON {table} TO {reader}, PUBLIC;
+             GRANT SELECT(id) ON {table} TO {reader}, PUBLIC;
+             GRANT UPDATE(note) ON {table} TO {reader};
+             GRANT USAGE ON SCHEMA {schema} TO {delegate};
+             GRANT SELECT ON {table} TO {delegate} WITH GRANT OPTION;
+             SET ROLE {delegate};
+             GRANT SELECT(note) ON {table} TO {reader};
+             RESET ROLE;"
+        ));
+        let manifest = write_temp_manifest(&format!(
+            "
+roles: [{{name: {reader}}}]
+schemas: [{{name: {schema}}}]
+grants:
+  - {{role: {reader}, privileges: [USAGE], object: {{type: schema, name: {schema}}}}}
+  - {{role: {reader}, privileges: [SELECT], object: {{type: table, schema: {schema}, name: '*'}}, ensure: absent}}
+  - {{role: PUBLIC, privileges: [SELECT], object: {{type: table, schema: {schema}, name: '*'}}, ensure: absent}}
+"
+        ));
+        let cmd = |verb: &str, mode: &str| {
+            let mut cmd = pgroles_cmd();
+            cmd.args([
+                verb,
+                "--database-url",
+                &database_url(),
+                "--mode",
+                mode,
+                "-f",
+            ])
+            .arg(manifest.path());
+            cmd
+        };
+        let review = NamedTempFile::new().unwrap();
+        cmd("diff", "adopt")
+            .arg("--review-out")
+            .arg(review.path())
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("ColumnGrantOverlap"));
+        let recorded: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(review.path()).unwrap()).unwrap();
+        let check = recorded["preflight"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["check"] == "executor_authority")
+            .unwrap();
+        assert_eq!(check["status"], "failed");
+        let issues = check["issues"].as_array().unwrap();
+        assert_eq!(issues.len(), 2);
+        for role in [reader.as_str(), "PUBLIC"] {
+            assert!(
+                issues
+                    .iter()
+                    .any(|i| i["code"] == "column_grant_overlap" && i["role"] == role)
+            );
+        }
+
+        for mode in ["adopt", "additive"] {
+            cmd("apply", mode)
+                .assert()
+                .code(1)
+                .stderr(predicate::str::contains("ColumnGrantOverlap"));
+        }
+        // Even the earlier schema grant was not applied.
+        assert!(!query_has_schema_privilege(&reader, &schema, "USAGE"));
+        assert!(query_has_relation_privilege(&reader, &table, "SELECT"));
+
+        // A different privilege and a different grantor both survive.
+        execute_sql(&format!(
+            "REVOKE SELECT(id) ON {table} FROM {reader}, PUBLIC;"
+        ));
+        cmd("apply", "adopt").assert().success();
+        cmd("diff", "adopt").assert().success();
+        assert!(!query_has_relation_privilege(&reader, &table, "SELECT"));
+        with_runtime(async {
+            let pool = PgPool::connect(&database_url()).await.unwrap();
+            for privilege in ["SELECT", "UPDATE"] {
+                let kept: bool =
+                    sqlx::query_scalar("SELECT has_column_privilege($1, $2, 'note', $3)")
+                        .bind(&reader)
+                        .bind(&table)
+                        .bind(privilege)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert!(kept, "{privilege}");
+            }
+        });
+    }
+
+    #[test]
+    #[ignore]
     fn diff_review_out_writes_a_sanitized_recorded_artifact() {
         let role = unique_name("review_artifact_canary");
         let password_source = "REVIEW_ARTIFACT_UNRESOLVED_PASSWORD";

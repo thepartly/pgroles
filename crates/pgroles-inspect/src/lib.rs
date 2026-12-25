@@ -296,10 +296,8 @@ impl std::fmt::Display for UnsatisfiableWildcardGrant {
 /// A column-level grant detected on a relation inside a managed schema,
 /// aggregated by `(schema, relation, grantee)`.
 ///
-/// pgroles only manages table/view/etc.-level ACLs (`pg_class.relacl`); it
-/// never reads or writes `pg_attribute.attacl`. When column-level grants
-/// exist, the manifest is not the whole truth for that relation — this
-/// diagnostic surfaces that gap without attempting to manage it.
+/// pgroles reads column ACLs to report unmanaged grants. Preflight separately
+/// checks whether a relation-level revoke would remove any of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnLevelGrantDiagnostic {
     pub schema: String,
@@ -336,8 +334,8 @@ impl std::fmt::Display for ColumnLevelGrantDiagnostic {
         write!(
             f,
             "ColumnLevelGrant: \"{}\".\"{}\" has column-level grant(s) [{privileges}] to \"{}\" \
-             on column(s) [{columns}]; pgroles does not manage column-level privileges — they are \
-             not diffed, revoked, or included in `generate` output. See \
+             on column(s) [{columns}]. pgroles does not manage column-level privileges or \
+             include them in `generate` output. See \
              https://thepartly.github.io/pgroles/docs/limitations/ for details.",
             self.schema, self.relation, self.grantee
         )

@@ -1516,6 +1516,9 @@ fn authority_preflight_findings(
                 AuthorityIssue::ForeignGrantorRevoke { grantee, .. } => {
                     ("foreign_grantor_revoke", Some(grantee.clone()))
                 }
+                AuthorityIssue::ColumnGrantOverlap { grantee, .. } => {
+                    ("column_grant_overlap", Some(grantee.clone()))
+                }
                 AuthorityIssue::DependentGrant { role, .. } => {
                     ("dependent_grant", Some(role.clone()))
                 }

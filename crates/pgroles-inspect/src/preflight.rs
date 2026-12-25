@@ -173,6 +173,17 @@ pub enum AuthorityIssue {
     /// without `USAGE` on its schema, even when owning it.
     GrantorLacksSchemaUsage { grantor: String, schema: String },
 
+    /// PostgreSQL would remove this unmanaged column grant along with a
+    /// planned relation-level revoke.
+    ColumnGrantOverlap {
+        schema: String,
+        relation: String,
+        grantee: String,
+        grantor: String,
+        privilege: String,
+        column: String,
+    },
+
     /// A planned revoke takes a privilege from `role` that it has passed on to
     /// `grantee`, whose grant this plan doesn't revoke. PostgreSQL refuses that.
     DependentGrant {
@@ -217,6 +228,7 @@ impl AuthorityIssue {
             Self::ForeignGrantorMembershipRevoke { .. } => "ForeignGrantorMembershipRevoke",
             Self::RevokeGrantorUnavailable { .. } => "RevokeGrantorUnavailable",
             Self::GrantorLacksSchemaUsage { .. } => "GrantorLacksSchemaUsage",
+            Self::ColumnGrantOverlap { .. } => "ColumnGrantOverlap",
             Self::DependentGrant { .. } => "DependentGrant",
             Self::GrantorAuthorityRemovedByPlan { .. } => "GrantorAuthorityRemovedByPlan",
         }
@@ -380,6 +392,20 @@ impl std::fmt::Display for AuthorityIssue {
                  that \"{grantor}\" granted, which runs as that role, but \"{grantor}\" has \
                  no USAGE on the schema, so PostgreSQL would refuse it; grant \"{grantor}\" \
                  USAGE on schema \"{schema}\""
+            ),
+            AuthorityIssue::ColumnGrantOverlap {
+                schema,
+                relation,
+                grantee,
+                grantor,
+                privilege,
+                column,
+            } => write!(
+                f,
+                "ColumnGrantOverlap: revoking {privilege} on \"{schema}\".\"{relation}\" \
+                 from \"{grantee}\" as \"{grantor}\" would also remove an unmanaged \
+                 {privilege} grant on column \"{column}\". Keep the relation privilege \
+                 in the policy or resolve the column grant explicitly before applying."
             ),
             AuthorityIssue::DependentGrant {
                 role,
@@ -668,6 +694,7 @@ pub async fn preflight_authority_issues(
     }
 
     issues.extend(crate::revoke_checks::grantors_without_schema_usage(pool, changes).await?);
+    issues.extend(crate::revoke_checks::column_grant_overlaps(pool, changes).await?);
     issues.extend(crate::revoke_checks::revokes_with_dependents(pool, changes).await?);
 
     // --- Grantor authority removed by the plan itself ---
