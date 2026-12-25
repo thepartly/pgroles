@@ -354,6 +354,9 @@ pub struct MembershipOptions {
     pub set: bool,
 }
 
+/// Privileges recorded on a concrete object, grouped by the role that granted them.
+pub type GrantorPrivileges = BTreeMap<GrantKey, BTreeMap<String, BTreeSet<Privilege>>>;
+
 /// Complete state of managed roles, grants, default privileges, and memberships.
 ///
 /// Both the manifest expander and the database inspector produce this type.
@@ -422,7 +425,11 @@ pub struct RoleGraph {
     /// so revoking a privilege attributed to another grantor means acting as
     /// that grantor (`SET ROLE`). Only populated by inspection; empty maps
     /// diff into plain grantor-less revokes.
-    pub grant_entry_grantors: BTreeMap<GrantKey, BTreeMap<String, BTreeSet<Privilege>>>,
+    pub grant_entry_grantors: GrantorPrivileges,
+    /// The subset of those entries carrying WITH GRANT OPTION. Only these
+    /// can support a grant to someone else. None means the source (such as
+    /// an offline graph) did not report grant options.
+    pub grant_entry_options: Option<GrantorPrivileges>,
 }
 
 impl RoleGraph {

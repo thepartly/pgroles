@@ -1,4 +1,4 @@
-//! Object revokes that PostgreSQL would refuse, found before anything runs.
+//! Object revokes that would fail or affect grants outside the plan.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -77,6 +77,93 @@ pub(crate) async fn grantors_without_schema_usage(
     Ok(missing
         .into_iter()
         .map(|(grantor, schema)| AuthorityIssue::GrantorLacksSchemaUsage { grantor, schema })
+        .collect())
+}
+
+/// PostgreSQL also revokes matching explicit column grants when revoking
+/// relation privileges, even with RESTRICT. Check the exact ACL entries:
+/// another grantor's column privilege survives. Return one example column
+/// per conflict rather than trusting the truncated inspection diagnostics.
+pub(crate) async fn column_grant_overlaps(
+    pool: &PgPool,
+    changes: &[Change],
+) -> Result<Vec<AuthorityIssue>, sqlx::Error> {
+    let mut schemas = Vec::new();
+    let mut relations = Vec::new();
+    let mut grantees = Vec::new();
+    let mut grantors = Vec::new();
+    let mut revoked = Vec::new();
+    for change in changes {
+        let Change::Revoke {
+            role,
+            privileges,
+            object_type:
+                ObjectType::Table
+                | ObjectType::View
+                | ObjectType::MaterializedView
+                | ObjectType::ForeignTable,
+            schema: Some(schema),
+            name: Some(name),
+            grantor,
+        } = change
+        else {
+            continue;
+        };
+        for privilege in privileges {
+            if matches!(
+                privilege,
+                Privilege::Select | Privilege::Insert | Privilege::Update | Privilege::References
+            ) {
+                schemas.push(schema.as_str());
+                relations.push(name.as_str());
+                grantees.push((!role.is_public()).then(|| role.as_str()));
+                grantors.push(grantor.as_deref());
+                revoked.push(privilege.to_string());
+            }
+        }
+    }
+    if revoked.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let conflicts = sqlx::query_as(
+        r#"
+        SELECT r.schema_name, r.relation_name, coalesce(r.grantee, 'PUBLIC'),
+               pg_get_userbyid(acl.grantor)::text, r.privilege, min(a.attname::text)
+        FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
+          AS r(schema_name, relation_name, grantee, grantor, privilege)
+        JOIN pg_namespace n ON n.nspname = r.schema_name
+        JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = r.relation_name
+        JOIN pg_attribute a ON a.attrelid = c.oid AND NOT a.attisdropped AND a.attacl IS NOT NULL
+        CROSS JOIN LATERAL aclexplode(a.attacl) acl
+        WHERE acl.privilege_type = r.privilege
+          AND ((acl.grantee = 0 AND r.grantee IS NULL)
+               OR (acl.grantee <> 0 AND pg_get_userbyid(acl.grantee)::text = r.grantee))
+          AND pg_get_userbyid(acl.grantor)::text = coalesce(r.grantor, pg_get_userbyid(c.relowner)::text)
+        GROUP BY 1, 2, 3, 4, 5
+        ORDER BY 1, 2, 3, 4, 5
+        "#,
+    )
+    .bind(schemas)
+    .bind(relations)
+    .bind(grantees)
+    .bind(grantors)
+    .bind(revoked)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(conflicts
+        .into_iter()
+        .map(|(schema, relation, grantee, grantor, privilege, column)| {
+            AuthorityIssue::ColumnGrantOverlap {
+                schema,
+                relation,
+                grantee,
+                grantor,
+                privilege,
+                column,
+            }
+        })
         .collect())
 }
 

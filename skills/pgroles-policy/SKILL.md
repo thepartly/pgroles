@@ -243,8 +243,10 @@ Review effective and transitive privileges, not role names alone.
   schema-wide wildcards as security-sensitive.
 - Owner, definer, and other group roles may carry much broader inherited access
   than the new membership suggests.
-- Column-level grants are outside desired-state reconciliation. Read inspection
-  warnings and review them separately.
+- Review unmanaged column grants reported by `ColumnLevelGrant`. When a
+  relation revoke would remove a column grant for the same privilege, grantee
+  and grantor, `ColumnGrantOverlap` blocks apply. Keep the relation grant if
+  intended, or arrange an explicit transition with the grantor and rerun diff.
 - `type: table` never covers foreign tables; use `foreign_table`. Naming a
   relation with the wrong one of the two is an error once connected. Foreign
   tables, `foreign_server` and `foreign_data_wrapper` are each managed only once
