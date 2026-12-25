@@ -25,6 +25,19 @@ use pgroles_inspect::azure_auth::{AzureTokenSource, WorkloadIdentityConfig};
 /// Longest a reconcile waits on one Kubernetes API request.
 pub const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Pin `search_path` to trusted schemas on every pooled database connection.
+///
+/// Introspection runs catalog queries with unqualified operators and helpers
+/// (for example `proname || '('`). Without a pinned path those resolve through
+/// the session search path, so a database user who can create an object in a
+/// schema on that path (`public` on the pre-PostgreSQL 15 default, or the
+/// database owner) can plant a look-alike — an `||(name, name)` operator, say —
+/// that then runs inside the operator's privileged session. Pinning the path to
+/// `pg_catalog` (with `pg_temp` after it, never before) makes those names
+/// resolve only to the built-ins. Managed objects are always named
+/// schema-qualified, so a well-formed policy resolves unchanged.
+pub(crate) const PIN_SEARCH_PATH_SQL: &str = "SET search_path TO pg_catalog, pg_temp";
+
 /// The client for the requests reconciles make — gets, lists, patches, status
 /// writes, Events, finalizer updates — and never for watches.
 ///
@@ -598,11 +611,16 @@ impl OperatorContext {
                 .await?
             {
                 Some(value) => {
-                    value
-                        .parse::<u16>()
-                        .map_err(|_| ContextError::InvalidResolvedPort {
-                            value: value.clone(),
-                        })?
+                    value.parse::<u16>().map_err(|_| {
+                        // See InvalidResolvedSslMode: the value may be
+                        // Secret-derived, so log it operator-side and keep it
+                        // out of the error Display that reaches the status.
+                        tracing::debug!(
+                            resolved_value = %value,
+                            "connection param port resolved to a non-numeric value"
+                        );
+                        ContextError::InvalidResolvedPort
+                    })?
                 }
                 None => 5432,
             };
@@ -740,7 +758,14 @@ impl OperatorContext {
                 // Validate sslMode at runtime — CRD validation only catches
                 // literal values; a secret ref could resolve to anything.
                 if !crate::crd::VALID_SSL_MODES.contains(&ssl_mode.as_str()) {
-                    return Err(ContextError::InvalidResolvedSslMode { value: ssl_mode });
+                    // Operator-side only: the value may be Secret-derived, so it
+                    // is logged here (visible to cluster operators) and kept out
+                    // of the error Display, which reaches the policy status.
+                    tracing::debug!(
+                        resolved_value = %ssl_mode,
+                        "connection param sslMode resolved to an invalid value"
+                    );
+                    return Err(ContextError::InvalidResolvedSslMode);
                 }
                 url.push_str("?sslmode=");
                 url.push_str(&ssl_mode);
@@ -859,6 +884,13 @@ impl OperatorContext {
                             .await
                             .map_err(|err| wrap_set_role_failure(&role, err))?;
                     }
+                    // Pin search_path last, so neither the role default nor a
+                    // SET ROLE can leave an attacker-controlled schema ahead of
+                    // pg_catalog. Without it, catalog queries that use
+                    // unqualified operators resolve a planted look-alike in the
+                    // session's search path and run it with this connection's
+                    // privileges; see PIN_SEARCH_PATH_SQL.
+                    sqlx::query(PIN_SEARCH_PATH_SQL).execute(&mut *conn).await?;
                     Ok(())
                 })
             })
@@ -1009,13 +1041,19 @@ pub enum ContextError {
     #[error("connection URL is invalid: {detail}")]
     InvalidDatabaseUrl { detail: String },
 
-    #[error("connection port resolved to invalid value \"{value}\"")]
-    InvalidResolvedPort { value: String },
+    // `value` is Secret-derived: the author of a PostgresPolicy chooses which
+    // Secret and key a connection param reads from, but the operator — not the
+    // author — holds `get` on Secrets. The Display must not echo it, or an
+    // author without Secret access could read any Secret in the namespace back
+    // out of the policy status. The value is logged operator-side at the call
+    // site instead, where only cluster operators (not policy authors) see it.
+    #[error("connection port resolved to a value that is not a valid port number")]
+    InvalidResolvedPort,
 
     #[error(
-        "connection param sslMode resolved to invalid value \"{value}\" (expected one of: disable, allow, prefer, require, verify-ca, verify-full)"
+        "connection param sslMode resolved to an invalid value (expected one of: disable, allow, prefer, require, verify-ca, verify-full)"
     )]
-    InvalidResolvedSslMode { value: String },
+    InvalidResolvedSslMode,
 
     #[error("failed to fetch GCP auth token from {endpoint}: {source}")]
     GcpAuthHttp {

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Pinned `search_path` on every connection pgroles opens.** The operator and CLI run catalog introspection with unqualified operators and helpers; without a pinned `search_path` a role that can create objects in a schema on the session path could plant a look-alike that then ran inside pgroles' privileged session, escalating its own privileges. All connections now pin `pg_catalog, pg_temp` (the operator keeps its optional `SET ROLE`, pinning afterwards). Affects pgroles-operator and pgroles-cli through 0.18.0. (CWE-426)
+- **Stopped echoing Secret-derived connection values into policy status.** When a resolved `sslMode` or port came from a Secret and failed validation, the error carried the resolved value into `status.conditions`, which a policy author without access to that Secret could read. The errors no longer include the value; the operator logs it at debug level for diagnosis. Affects pgroles-operator through 0.18.0. (CWE-209)
+
 ## [0.18.0] - 2026-12-24
 
 ### Highlights

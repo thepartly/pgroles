@@ -717,8 +717,8 @@ fn retry_class_for_reconcile_error(error: &ReconcileError) -> RetryClass {
             ContextError::SetRoleFailed { .. } => RetryClass::Slow,
             ContextError::EmptyResolvedValue { .. }
             | ContextError::InvalidDatabaseUrl { .. }
-            | ContextError::InvalidResolvedPort { .. }
-            | ContextError::InvalidResolvedSslMode { .. } => RetryClass::Slow,
+            | ContextError::InvalidResolvedPort
+            | ContextError::InvalidResolvedSslMode => RetryClass::Slow,
         },
         ReconcileError::Inspect(error) => {
             if inspect_error_is_non_transient(error) {
@@ -3971,9 +3971,10 @@ impl ReconcileError {
                 ContextError::DatabaseConnect { .. } => "DatabaseConnectionFailed",
                 ContextError::SetRoleFailed { .. } => "SetRoleFailed",
                 ContextError::EmptyResolvedValue { .. } => "InvalidConnectionParams",
-                ContextError::InvalidDatabaseUrl { .. }
-                | ContextError::InvalidResolvedPort { .. } => "InvalidConnectionParams",
-                ContextError::InvalidResolvedSslMode { .. } => "InvalidConnectionParams",
+                ContextError::InvalidDatabaseUrl { .. } | ContextError::InvalidResolvedPort => {
+                    "InvalidConnectionParams"
+                }
+                ContextError::InvalidResolvedSslMode => "InvalidConnectionParams",
             },
             ReconcileError::Inspect(error) => match error {
                 pgroles_inspect::InspectError::ConflictingRoutineRules { .. } => "ValidationFailed",
@@ -5691,9 +5692,7 @@ mod tests {
     #[test]
     fn retry_classifies_invalid_resolved_ssl_mode_as_slow() {
         let error = finalizer::Error::ApplyFailed(ReconcileError::Context(Box::new(
-            crate::context::ContextError::InvalidResolvedSslMode {
-                value: "bogus".to_string(),
-            },
+            crate::context::ContextError::InvalidResolvedSslMode,
         )));
         assert_eq!(retry_class(&error), RetryClass::Slow);
     }
@@ -5701,11 +5700,30 @@ mod tests {
     #[test]
     fn error_reason_invalid_resolved_ssl_mode() {
         let err = ReconcileError::Context(Box::new(
-            crate::context::ContextError::InvalidResolvedSslMode {
-                value: "bogus".to_string(),
-            },
+            crate::context::ContextError::InvalidResolvedSslMode,
         ));
         assert_eq!(err.reason(), "InvalidConnectionParams");
+    }
+
+    // A PostgresPolicy author chooses which Secret a connection param reads
+    // from, but the operator holds `get` on Secrets and the author may not.
+    // The resolved value must never reach the error Display, which is written
+    // verbatim into the policy status an author can read: otherwise sslModeSecret
+    // becomes an oracle for any Secret in the namespace.
+    #[test]
+    fn invalid_connection_param_errors_do_not_echo_the_resolved_value() {
+        for err in [
+            crate::context::ContextError::InvalidResolvedSslMode,
+            crate::context::ContextError::InvalidResolvedPort,
+        ] {
+            let rendered = err.to_string();
+            assert!(
+                !rendered
+                    .to_ascii_lowercase()
+                    .contains("resolved to invalid value \""),
+                "connection-param error must not echo the resolved (possibly Secret-derived) value: {rendered}"
+            );
+        }
     }
 
     #[test]
