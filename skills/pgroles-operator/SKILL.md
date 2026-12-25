@@ -422,7 +422,9 @@ unblock replacement creation.
 4. Confirm the connection identity and referenced Secrets exist.
 5. Check policy ownership conflicts and overlapping role/schema claims.
 6. Verify the executor's PostgreSQL ownership, grant options, role administration,
-   and managed-provider limitations.
+   and managed-provider limitations. For `ColumnGrantOverlap`, review the named
+   relation and column with the grantor. PostgreSQL would remove a column
+   privilege outside the plan. Resolve the overlap before retrying.
 7. Recompute the plan only after resolving prerequisites; do not repeatedly
    approve unchanged failing SQL.
 

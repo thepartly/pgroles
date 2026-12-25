@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Order revokes using each grant's `WITH GRANT OPTION` flag, including on databases, foreign tables, servers and wrappers. Reciprocal grants and privileges delegated in opposite directions can now be removed in one apply. Grantors keep shared schema `USAGE` until their object revokes run.
+- Block relation revokes that would also remove unmanaged column grants. `diff` reports `ColumnGrantOverlap` with the grantor, grantee, privilege and an example column. The CLI and operator stop before applying the plan.
+- Show explicit grant and default privilege revocations in the additive policy view of `pgroles ui`, including the schema name for schema revokes.
+
 ## [0.18.0] - 2026-12-24
 
 ### Highlights
