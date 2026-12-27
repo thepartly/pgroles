@@ -869,6 +869,20 @@ jobs:
           kubectl -n pgroles-system logs deployment/otel-collector --tail=200
           exit 1
 
+      - name: Verify reconcile traces reach the collector
+        run: |
+          for i in $(seq 1 30); do
+            LOGS="$(kubectl -n pgroles-system logs deployment/otel-collector --tail=-1 2>/dev/null || true)"
+            if grep -qE 'Name +: reconcile$' <<<"$LOGS" && grep -qE 'Name +: inspect_database$' <<<"$LOGS"; then
+              echo "Collector received reconcile traces"
+              exit 0
+            fi
+            echo "Waiting for OTLP trace export... (attempt $i/30)"
+            sleep 5
+          done
+          echo "::error::Collector did not receive a reconcile trace"
+          exit 1
+
       - name: Diagnostics
         if: failure()
         run: |

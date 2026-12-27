@@ -20,7 +20,7 @@ use kube::ResourceExt;
 use kube::api::{Api, Patch, PatchParams};
 use kube::runtime::controller::Action;
 use kube::runtime::finalizer::{self, Event as FinalizerEvent};
-use tracing::info;
+use tracing::{Instrument, info};
 
 use crate::context::{ContextError, OperatorContext};
 use crate::crd::{
@@ -298,6 +298,7 @@ pub(crate) fn execution_settings(policy: &PostgresPolicy) -> pgroles_inspect::Ex
 
 /// Run the apply guards shared with the CLI under `policy`'s execution
 /// settings. A policy's apply and its candidates' previews both call this.
+#[tracing::instrument(name = "evaluate_execution_guards", skip_all)]
 pub(crate) async fn evaluate_execution_guards(
     pool: &sqlx::PgPool,
     policy: &PostgresPolicy,
@@ -487,13 +488,34 @@ pub async fn reconcile(
         resource.namespace().as_deref().unwrap_or("default"),
     );
 
-    finalizer::finalizer(&api, FINALIZER, resource, |event| async {
-        match event {
-            FinalizerEvent::Apply(resource) => reconcile_apply(&resource, &ctx).await,
-            FinalizerEvent::Cleanup(resource) => reconcile_cleanup(&resource, &ctx).await,
+    let span = crate::telemetry::reconcile_span(&*resource);
+    async {
+        let result = finalizer::finalizer(&api, FINALIZER, resource, |event| async {
+            match event {
+                FinalizerEvent::Apply(resource) => reconcile_apply(&resource, &ctx).await,
+                FinalizerEvent::Cleanup(resource) => reconcile_cleanup(&resource, &ctx).await,
+            }
+        })
+        .await;
+        if let Err(error) = &result {
+            log_reconcile_failure(error);
         }
-    })
+        result
+    }
+    .instrument(span)
     .await
+}
+
+/// The one place a failed reconcile's error is logged.
+///
+/// Waiting for a lock or for another object's finalizer is normal operation.
+fn log_reconcile_failure(error: &finalizer::Error<ReconcileError>) {
+    match retry_class(error) {
+        RetryClass::LockContention | RetryClass::CleanupPending => {
+            info!(%error, "reconcile deferred");
+        }
+        RetryClass::Slow | RetryClass::Transient => tracing::error!(%error, "reconcile failed"),
+    }
 }
 
 /// Error handler — called when reconcile returns an error.
@@ -502,23 +524,16 @@ pub fn error_policy(
     error: &finalizer::Error<ReconcileError>,
     _ctx: Arc<OperatorContext>,
 ) -> Action {
-    retry_action(&resource, error)
+    crate::telemetry::requeue_span(&*resource).in_scope(|| retry_action(&resource, error))
 }
 
 fn retry_action(resource: &PostgresPolicy, error: &finalizer::Error<ReconcileError>) -> Action {
     match retry_class(error) {
-        RetryClass::LockContention => {
-            if let finalizer::Error::ApplyFailed(ReconcileError::LockContention(db, reason)) = error
-            {
-                tracing::info!(database = %db, reason = %reason, "requeuing due to lock contention");
-            }
-            requeue_with_jitter()
-        }
+        RetryClass::LockContention => requeue_with_jitter(),
         RetryClass::Slow => {
             let delay = slow_retry_delay(resource);
             tracing::info!(
                 delay_secs = delay.as_secs(),
-                error = %error,
                 "requeuing on normal interval for non-transient failure"
             );
             Action::requeue(delay)
@@ -527,7 +542,6 @@ fn retry_action(resource: &PostgresPolicy, error: &finalizer::Error<ReconcileErr
             let delay = Duration::from_secs(10);
             tracing::info!(
                 delay_secs = delay.as_secs(),
-                error = %error,
                 "waiting for ephemeral access finalizers"
             );
             Action::requeue(delay)
@@ -535,10 +549,9 @@ fn retry_action(resource: &PostgresPolicy, error: &finalizer::Error<ReconcileErr
         RetryClass::Transient => {
             let attempts = next_transient_failure_count(resource);
             let delay = transient_backoff_delay(attempts);
-            tracing::warn!(
+            tracing::info!(
                 attempts,
                 delay_secs = delay.as_secs(),
-                error = %error,
                 "requeuing with exponential backoff after transient failure"
             );
             Action::requeue(delay)
@@ -860,6 +873,13 @@ async fn reconcile_apply(
                 )
                 .await?;
             }
+            crate::telemetry::record_outcome(outcome.result(), outcome.reason());
+            info!(
+                outcome = outcome.result(),
+                reason = outcome.reason(),
+                duration_ms = reconcile_guard.elapsed().as_millis() as u64,
+                "reconcile completed"
+            );
             reconcile_guard.record_result(outcome.result(), outcome.reason());
             Ok(action)
         }
@@ -867,11 +887,9 @@ async fn reconcile_apply(
             // Lock contention is expected during normal multi-replica operation.
             // Re-raise without setting Degraded status to avoid false alarms.
             ctx.observability.record_lock_contention();
-            reconcile_guard.record_result(
-                ReconcileOutcome::LockContention.result(),
-                ReconcileOutcome::LockContention.reason(),
-            );
-            tracing::info!(database = %db, %reason, "lock contention — will requeue");
+            let outcome = ReconcileOutcome::LockContention;
+            crate::telemetry::record_outcome(outcome.result(), outcome.reason());
+            reconcile_guard.record_result(outcome.result(), outcome.reason());
             Err(ReconcileError::LockContention(db, reason))
         }
         Err(err) => {
@@ -896,6 +914,7 @@ async fn reconcile_apply(
                 | "ExecutorAuthority" => ctx.observability.record_apply_result("error"),
                 _ => {}
             }
+            crate::telemetry::record_outcome("error", error_reason);
             reconcile_guard.record_result("error", error_reason);
             // The attempt is acknowledged in the same write as the failure,
             // so a reader that sees the acknowledgement sees this outcome.
@@ -1265,7 +1284,6 @@ async fn reconcile_apply_inner(
             ));
         }
         Err(err) => {
-            tracing::warn!(%err, "failed to acquire advisory lock — treating as connection error");
             return Err(ReconcileError::SqlExec(err));
         }
     };
@@ -1370,6 +1388,7 @@ fn overlay_edges(
 /// the logical half is resolved from the connection Secret, which is exactly
 /// the fingerprint the ephemeral path computes and covers URL-mode
 /// connections whose Kubernetes reference names only a Secret and key.
+#[tracing::instrument(name = "resolve_target_identity", skip_all)]
 async fn resolve_target_identity(
     ctx: &OperatorContext,
     pool: &sqlx::PgPool,
@@ -1563,7 +1582,7 @@ async fn apply_under_lock(
     // changes resolved from Kubernetes Secrets.
     let reconciliation_mode: pgroles_core::diff::ReconciliationMode =
         resource.spec.reconciliation_mode.into();
-    tracing::info!(%reconciliation_mode, "reconciliation mode");
+    tracing::debug!(%reconciliation_mode, "reconciliation mode");
     if pgroles_core::diff::additive_ignores_absence_assertions(
         &effective_desired,
         reconciliation_mode,
@@ -1575,13 +1594,15 @@ async fn apply_under_lock(
         );
     }
     let diff_started = std::time::Instant::now();
-    let mut changes = policy_changes(
-        &current,
-        &effective_desired,
-        manifest,
-        expanded,
-        reconciliation_mode,
-    );
+    let mut changes = tracing::info_span!("compute_changes").in_scope(|| {
+        policy_changes(
+            &current,
+            &effective_desired,
+            manifest,
+            expanded,
+            reconciliation_mode,
+        )
+    });
 
     conflicts.exclude_changes(&mut changes);
     let plan_warnings = plan_advisory_warnings(
@@ -2846,6 +2867,7 @@ async fn resolve_passwords_from_secrets(
 /// what promotion would produce, and `warn_on_missing` is off — a candidate
 /// has no applied history of its own, so "the Secret disappeared" is not a
 /// statement it can make.
+#[tracing::instrument(name = "resolve_passwords", skip_all)]
 pub(crate) async fn resolve_passwords_for_roles(
     ctx: &OperatorContext,
     resource: &PostgresPolicy,
@@ -3139,6 +3161,7 @@ async fn pin_trusted_generated_secrets(
 /// in `applied_password_source_versions`, so the status records the version the
 /// database was actually set from. Recording the sentinel instead would make
 /// the very next reconcile see a changed source and emit a spurious plan.
+#[tracing::instrument(name = "create_password_secrets", skip_all)]
 async fn materialize_pending_generated_secrets(
     ctx: &OperatorContext,
     resource: &PostgresPolicy,
@@ -3294,6 +3317,7 @@ async fn reconcile_cleanup(
     // means the user no longer wants pgroles to manage these roles — it does
     // NOT mean "revoke everything". This is the safe default.
 
+    crate::telemetry::record_outcome("success", "CleanedUp");
     Ok(Action::await_change())
 }
 

@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use opentelemetry::logs::{LogRecord, Logger, LoggerProvider};
+use opentelemetry::trace::{Tracer, TracerProvider};
 use opentelemetry_proto::tonic::{
     collector::logs::v1::{
         ExportLogsServiceRequest, ExportLogsServiceResponse,
@@ -12,10 +13,16 @@ use opentelemetry_proto::tonic::{
         ExportMetricsServiceRequest, ExportMetricsServiceResponse,
         metrics_service_server::{MetricsService, MetricsServiceServer},
     },
+    collector::trace::v1::{
+        ExportTraceServiceRequest, ExportTraceServiceResponse,
+        trace_service_server::{TraceService, TraceServiceServer},
+    },
     common::v1::any_value::Value,
     resource::v1::Resource,
 };
-use pgroles_operator::observability::{OperatorObservability, init_log_provider_from_env};
+use pgroles_operator::observability::{
+    OperatorObservability, init_log_provider_from_env, init_trace_provider_from_env,
+};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
 
@@ -23,6 +30,7 @@ use tonic::{Request, Response, Status};
 struct Receiver {
     metrics: Arc<Mutex<Vec<ExportMetricsServiceRequest>>>,
     logs: Arc<Mutex<Vec<ExportLogsServiceRequest>>>,
+    traces: Arc<Mutex<Vec<ExportTraceServiceRequest>>>,
 }
 
 #[tonic::async_trait]
@@ -45,6 +53,16 @@ impl LogsService for Receiver {
         Ok(Response::new(ExportLogsServiceResponse::default()))
     }
 }
+#[tonic::async_trait]
+impl TraceService for Receiver {
+    async fn export(
+        &self,
+        request: Request<ExportTraceServiceRequest>,
+    ) -> Result<Response<ExportTraceServiceResponse>, Status> {
+        self.traces.lock().unwrap().push(request.into_inner());
+        Ok(Response::new(ExportTraceServiceResponse::default()))
+    }
+}
 
 // Invoked in isolated subprocesses so env configuration never races other tests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -59,9 +77,14 @@ async fn provider_probe() {
         record.set_body("resource identity probe".into());
         logger.emit(record);
     }
+    let tracer_provider = init_trace_provider_from_env().unwrap();
+    if let Some(provider) = &tracer_provider {
+        provider.tracer("pgroles-test").start("export probe");
+    }
     let observability = OperatorObservability::from_env()
         .unwrap()
-        .with_logger_provider(provider);
+        .with_logger_provider(provider)
+        .with_tracer_provider(tracer_provider);
     observability
         .start_reconcile()
         .record_result("success", "TelemetrySmoke");
@@ -95,19 +118,22 @@ async fn providers_export_consistent_identity_and_respect_signal_opt_in() {
     let server = tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(MetricsServiceServer::new(services.clone()))
-            .add_service(LogsServiceServer::new(services))
+            .add_service(LogsServiceServer::new(services.clone()))
+            .add_service(TraceServiceServer::new(services))
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
             .unwrap();
     });
-    for (mode, expected_metrics, expected_logs) in [
-        ("both", true, true),
-        ("metrics", true, false),
-        ("logs", false, true),
-        ("logs-disabled", true, false),
-        ("metrics-disabled", false, true),
-        ("disabled", false, false),
-        ("unconfigured", false, false),
+    for (mode, expected_metrics, expected_logs, expected_traces) in [
+        ("all", true, true, true),
+        ("metrics", true, false, false),
+        ("logs", false, true, false),
+        ("traces", false, false, true),
+        ("logs-disabled", true, false, true),
+        ("metrics-disabled", false, true, true),
+        ("traces-disabled", true, true, false),
+        ("disabled", false, false, false),
+        ("unconfigured", false, false, false),
     ] {
         let endpoint = endpoint.clone();
         let output = tokio::task::spawn_blocking(move || {
@@ -120,12 +146,14 @@ async fn providers_export_consistent_identity_and_respect_signal_opt_in() {
             command.env("OTEL_RESOURCE_ATTRIBUTES", "service.name=attribute-name,service.instance.id=pod-uid,k8s.namespace.name=operators")
                 .env("OTEL_SERVICE_NAME", "configured-operator");
             match mode {
-                "both" => { command.env("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint); }
+                "all" => { command.env("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint); }
                 "metrics" => { command.env("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", endpoint); }
                 "logs" => { command.env("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", endpoint); }
+                "traces" => { command.env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", endpoint); }
+                "traces-disabled" => { command.env("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint).env("OTEL_TRACES_EXPORTER", "none"); }
                 "logs-disabled" => { command.env("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint).env("OTEL_LOGS_EXPORTER", "none"); }
                 "metrics-disabled" => { command.env("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint).env("OTEL_METRICS_EXPORTER", "none"); }
-                "disabled" => { command.env("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint).env("OTEL_METRICS_EXPORTER", "none").env("OTEL_LOGS_EXPORTER", "none"); }
+                "disabled" => { command.env("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint).env("OTEL_METRICS_EXPORTER", "none").env("OTEL_LOGS_EXPORTER", "none").env("OTEL_TRACES_EXPORTER", "none"); }
                 _ => {}
             }
             command.output().unwrap()
@@ -140,6 +168,8 @@ async fn providers_export_consistent_identity_and_respect_signal_opt_in() {
         let logs = std::mem::take(&mut *receiver.logs.lock().unwrap());
         assert_eq!(!metrics.is_empty(), expected_metrics, "{mode}");
         assert_eq!(!logs.is_empty(), expected_logs, "{mode}");
+        let traces = std::mem::take(&mut *receiver.traces.lock().unwrap());
+        assert_eq!(!traces.is_empty(), expected_traces, "{mode}");
         let sdk_resource = opentelemetry_sdk::Resource::builder_empty()
             .with_detector(Box::new(
                 opentelemetry_sdk::resource::TelemetryResourceDetector,
@@ -173,6 +203,9 @@ async fn providers_export_consistent_identity_and_respect_signal_opt_in() {
                         .any(|metric| metric.name == "pgroles.reconcile.total")
                 );
             }
+        }
+        for resource_spans in traces.iter().flat_map(|batch| &batch.resource_spans) {
+            assert_eq!(attributes(&resource_spans.resource), expected);
         }
         for batch in logs {
             for resource_logs in batch.resource_logs {
