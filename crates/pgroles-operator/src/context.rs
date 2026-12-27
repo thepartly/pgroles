@@ -732,15 +732,17 @@ impl OperatorContext {
             // The host is interpolated into the URL authority unencoded (a
             // hostname's dots and an IPv6 address's colons must survive), so
             // reject the characters that would let a Secret-derived host inject
-            // extra authority, path, or query. The value may be Secret-derived,
-            // so keep it out of the error and log it operator-side.
+            // extra authority, path, or query. The value may be resolved from a
+            // Secret the policy author cannot read, so it is not recorded: debug
+            // logs and spans are exported to collectors whose readers may not
+            // have Secret access. Only the field is named.
             if host
                 .chars()
                 .any(|c| matches!(c, '/' | '@' | '?' | '#' | '\\') || c.is_whitespace())
             {
                 tracing::debug!(
-                    resolved_value = %host,
-                    "connection param host resolved to a value with characters not valid in a connection URL"
+                    field = "host",
+                    "connection param resolved to a value with characters not valid in a connection URL"
                 );
                 return Err(ContextError::InvalidDatabaseUrl {
                     detail:
@@ -756,12 +758,12 @@ impl OperatorContext {
                 .unwrap_or_else(|| "5432".to_string());
             // Parse to a u16 before it goes into the URL: a Secret-derived port
             // could otherwise carry URL-structural characters into the
-            // authority. See InvalidResolvedPort for why the value is logged
-            // operator-side rather than echoed in the error.
+            // authority. See InvalidResolvedPort for why the value is neither
+            // echoed in the error nor logged.
             let port = resolved_port.trim().parse::<u16>().map_err(|_| {
                 tracing::debug!(
-                    resolved_value = %resolved_port,
-                    "connection param port resolved to a value that is not a valid port number"
+                    field = "port",
+                    "connection param resolved to a value that is not a valid port number"
                 );
                 ContextError::InvalidResolvedPort
             })?;
