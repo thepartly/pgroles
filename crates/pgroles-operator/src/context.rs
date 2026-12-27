@@ -641,9 +641,13 @@ impl OperatorContext {
             database_target_from_url(&database_url)
                 .map_err(|detail| ContextError::InvalidDatabaseUrl { detail })?
         } else if let Some(ref params) = connection.params {
+            // Trim the same connection-target identifiers as the connect path
+            // (see resolve_connection_url_with_metadata), so the fingerprint
+            // and the connection agree on the target database.
             let host = self
                 .resolve_param(namespace, &params.host, &params.host_secret)
                 .await?
+                .map(|value| value.trim().to_string())
                 .ok_or_else(|| ContextError::EmptyResolvedValue {
                     field: "host".to_string(),
                 })?;
@@ -656,7 +660,7 @@ impl OperatorContext {
                 .await?
             {
                 Some(value) => {
-                    value.parse::<u16>().map_err(|_| {
+                    value.trim().parse::<u16>().map_err(|_| {
                         // The value may be resolved from a Secret the policy
                         // author cannot read, so it is not recorded: debug logs
                         // and spans are exported to collectors whose readers may
@@ -673,6 +677,7 @@ impl OperatorContext {
             let database = self
                 .resolve_param(namespace, &params.dbname, &params.dbname_secret)
                 .await?
+                .map(|value| value.trim().to_string())
                 .ok_or_else(|| ContextError::EmptyResolvedValue {
                     field: "dbname".to_string(),
                 })?;
@@ -718,9 +723,17 @@ impl OperatorContext {
             })
         } else if let Some(ref params) = connection.params {
             // Params mode — resolve each field and build the URL.
+            //
+            // Host, database and username are trimmed: a Secret created with
+            // `--from-literal` or piped from `echo` carries a trailing newline,
+            // and these identifiers never carry meaningful surrounding
+            // whitespace. Without trimming, the stricter URL building below
+            // would reject a value that worked before. The password is left
+            // untouched — surrounding whitespace there could be significant.
             let host = self
                 .resolve_param(namespace, &params.host, &params.host_secret)
                 .await?
+                .map(|value| value.trim().to_string())
                 .ok_or_else(|| ContextError::EmptyResolvedValue {
                     field: "host".to_string(),
                 })?;
@@ -771,6 +784,7 @@ impl OperatorContext {
             let dbname = self
                 .resolve_param(namespace, &params.dbname, &params.dbname_secret)
                 .await?
+                .map(|value| value.trim().to_string())
                 .ok_or_else(|| ContextError::EmptyResolvedValue {
                     field: "dbname".to_string(),
                 })?;
@@ -783,6 +797,7 @@ impl OperatorContext {
             let username = self
                 .resolve_param(namespace, &params.username, &params.username_secret)
                 .await?
+                .map(|value| value.trim().to_string())
                 .ok_or_else(|| ContextError::EmptyResolvedValue {
                     field: "username".to_string(),
                 })?;
@@ -1670,6 +1685,42 @@ mod tests {
         // And the full classified error that reaches status carries nothing more.
         let classified = classify_pool_connect_error(None, err);
         assert!(!classified.to_string().contains(SENTINEL));
+    }
+
+    #[tokio::test]
+    async fn resolved_target_values_tolerate_a_trailing_newline_from_a_secret() {
+        // A Secret created with `kubectl create secret ... --from-literal` or
+        // `echo value | ...` carries a trailing newline. The host, database and
+        // username are connection-target identifiers that never carry
+        // meaningful surrounding whitespace, so a trailing newline must not
+        // break resolution (it did not on 0.18.0, before the stricter URL
+        // building). The fingerprint and the connect URL must agree, or cleanup
+        // would target a different database.
+        let context = context_with_provider(Arc::new(StubTokenProvider {
+            calls: 0.into(),
+            fail: false,
+        }));
+        let spec: ConnectionSpec = serde_yaml::from_str(
+            "params:\n  host: \"localhost\\n\"\n  port: 5432\n  dbname: \"postgres\\n\"\n  username: \"app\\n\"\n  password: secret\n",
+        )
+        .unwrap();
+
+        let resolved = context
+            .resolve_connection_url_with_metadata("default", &spec)
+            .await
+            .expect("a trailing newline on host/dbname/username must not break resolution");
+        let opts = PgConnectOptions::from_str(&resolved.database_url).unwrap();
+        assert_eq!(opts.get_host(), "localhost");
+        assert_eq!(opts.get_port(), 5432);
+        assert_eq!(opts.get_username(), "app");
+        // No percent-encoded newline survived into the URL authority or path.
+        assert!(!resolved.database_url.contains("%0A"));
+
+        // The fingerprint path must resolve the same identifiers.
+        context
+            .resolve_database_target_fingerprint("default", &spec)
+            .await
+            .expect("fingerprint resolution must tolerate the same trailing newline");
     }
 
     #[test]
