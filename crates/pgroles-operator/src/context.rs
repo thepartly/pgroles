@@ -1540,9 +1540,63 @@ mod tests {
             "expected a redacted SQLSTATE message, got: {redacted}"
         );
 
-        // And the full classified error that reaches status carries nothing more.
+        // And the full classified error that reaches status carries nothing
+        // more, through any rendering a sink might use.
         let classified = classify_pool_connect_error(None, err);
-        assert!(!classified.to_string().contains(SENTINEL));
+        assert!(
+            !classified.to_string().contains(SENTINEL),
+            "Display leaked it"
+        );
+        assert!(
+            !format!("{classified:?}").contains(SENTINEL),
+            "Debug (`{{:?}}`) leaked it"
+        );
+        assert!(
+            !format!("{classified:#}").contains(SENTINEL),
+            "alternate Display (`{{:#}}`) leaked it"
+        );
+        // Walk the error source chain the way a `&dyn Error` log field would.
+        let mut source = std::error::Error::source(&classified);
+        while let Some(err) = source {
+            assert!(
+                !err.to_string().contains(SENTINEL),
+                "an error in the source chain leaked it: {err}"
+            );
+            source = err.source();
+        }
+
+        // Capture what a tracing subscriber actually writes, including the
+        // `&dyn Error` field form that records the source chain.
+        #[derive(Clone)]
+        struct BufWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = BufWriter(sink.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(error = %classified, "reconcile failed");
+            tracing::error!(error = ?classified, "reconcile failed (debug)");
+            tracing::error!(
+                error = &classified as &dyn std::error::Error,
+                "reconcile failed (dyn error)"
+            );
+        });
+        let logged = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logged.contains(SENTINEL),
+            "tracing output leaked the username: {logged}"
+        );
     }
 
     #[test]
