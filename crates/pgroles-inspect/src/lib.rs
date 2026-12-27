@@ -1096,6 +1096,7 @@ pub async fn inspect(pool: &PgPool, config: &InspectConfig) -> Result<RoleGraph,
 /// Read-then-derive over a single config: exactly the shared path
 /// ([`RawInspection`]) with a scope of one, so a caller inspecting one config
 /// and a caller deriving it from a wider snapshot run the same code.
+#[tracing::instrument(name = "inspect_database", skip_all)]
 pub async fn inspect_with_diagnostics(
     pool: &PgPool,
     config: &InspectConfig,

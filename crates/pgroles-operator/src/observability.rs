@@ -17,6 +17,7 @@ use opentelemetry::metrics::{Counter, Histogram, Meter, MeterProvider, UpDownCou
 use opentelemetry_otlp::{MetricExporter, Protocol, WithExportConfig};
 use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+use opentelemetry_sdk::trace::SdkTracerProvider;
 use tokio::net::TcpListener;
 
 const SERVICE_NAME: &str = "pgroles-operator";
@@ -26,6 +27,7 @@ pub struct OperatorObservability {
     ready: Arc<AtomicBool>,
     metrics: Option<Arc<Metrics>>,
     logger_provider: Option<SdkLoggerProvider>,
+    tracer_provider: Option<SdkTracerProvider>,
 }
 
 struct Metrics {
@@ -85,6 +87,7 @@ impl OperatorObservability {
             ready: Arc::new(AtomicBool::new(false)),
             metrics: None,
             logger_provider: None,
+            tracer_provider: None,
         }
     }
 
@@ -93,11 +96,17 @@ impl OperatorObservability {
             ready: Arc::new(AtomicBool::new(false)),
             metrics: init_metrics_from_env()?,
             logger_provider: None,
+            tracer_provider: None,
         })
     }
 
     pub fn with_logger_provider(mut self, provider: Option<SdkLoggerProvider>) -> Self {
         self.logger_provider = provider;
+        self
+    }
+
+    pub fn with_tracer_provider(mut self, provider: Option<SdkTracerProvider>) -> Self {
+        self.tracer_provider = provider;
         self
     }
 
@@ -421,18 +430,24 @@ impl OperatorObservability {
         }
     }
 
+    /// Flush and stop every provider. One that fails does not keep the others
+    /// from flushing; the first failure is returned.
     pub fn shutdown(&self) -> anyhow::Result<()> {
-        if let Some(metrics) = &self.metrics {
-            metrics.provider.shutdown()?;
-        }
-        if let Some(provider) = &self.logger_provider {
-            provider.shutdown()?;
+        let traces = self.tracer_provider.as_ref().map(|p| p.shutdown());
+        let metrics = self.metrics.as_ref().map(|m| m.provider.shutdown());
+        let logs = self.logger_provider.as_ref().map(|p| p.shutdown());
+        for result in [traces, metrics, logs].into_iter().flatten() {
+            result?;
         }
         Ok(())
     }
 }
 
 impl ReconcileGuard {
+    pub fn elapsed(&self) -> Duration {
+        self.started_at.elapsed()
+    }
+
     pub fn record_result(self, result: &str, reason: &str) {
         if let Some(metrics) = &self.metrics {
             metrics.reconcile_total.add(
@@ -533,17 +548,45 @@ fn init_metrics_from_env() -> anyhow::Result<Option<Arc<Metrics>>> {
     Ok(Some(Arc::new(Metrics::new(provider, meter))))
 }
 
-/// Build the OTLP log provider before the global tracing subscriber is
-/// installed. The caller attaches an `OpenTelemetryTracingBridge` layer and
-/// stores the provider in `OperatorObservability` for graceful shutdown.
-pub fn init_log_provider_from_env() -> anyhow::Result<Option<SdkLoggerProvider>> {
-    let logs_exporter = std::env::var("OTEL_LOGS_EXPORTER").ok();
-    if matches!(logs_exporter.as_deref(), Some("none")) {
+/// Whether logs or traces are exported: when an endpoint covers the signal or
+/// its exporter is `otlp`, unless the exporter is `none`.
+fn signal_enabled(exporter_variable: &str, endpoint_variable: &str) -> bool {
+    match std::env::var(exporter_variable).ok().as_deref() {
+        Some("none") => false,
+        Some("otlp") => true,
+        _ => {
+            std::env::var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_some()
+                || std::env::var_os(endpoint_variable).is_some()
+        }
+    }
+}
+
+/// Build the OTLP trace provider before the global tracing subscriber is
+/// installed. The caller passes it to [`crate::telemetry::subscriber`] and
+/// stores it in `OperatorObservability` for graceful shutdown.
+///
+/// The SDK reads the sampler from `OTEL_TRACES_SAMPLER`.
+pub fn init_trace_provider_from_env() -> anyhow::Result<Option<SdkTracerProvider>> {
+    if !signal_enabled("OTEL_TRACES_EXPORTER", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") {
         return Ok(None);
     }
-    let endpoint_configured = std::env::var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_some()
-        || std::env::var_os("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT").is_some();
-    if !endpoint_configured && !matches!(logs_exporter.as_deref(), Some("otlp")) {
+
+    let exporter = opentelemetry_otlp::SpanExporter::builder()
+        .with_tonic()
+        .with_protocol(Protocol::Grpc)
+        .build()?;
+    let provider = SdkTracerProvider::builder()
+        .with_resource(crate::telemetry_resource::operator_resource())
+        .with_batch_exporter(exporter)
+        .build();
+    Ok(Some(provider))
+}
+
+/// Build the OTLP log provider before the global tracing subscriber is
+/// installed. The caller passes it to [`crate::telemetry::subscriber`] and
+/// stores it in `OperatorObservability` for graceful shutdown.
+pub fn init_log_provider_from_env() -> anyhow::Result<Option<SdkLoggerProvider>> {
+    if !signal_enabled("OTEL_LOGS_EXPORTER", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") {
         return Ok(None);
     }
 
@@ -785,6 +828,7 @@ mod tests {
             ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             metrics: Some(Arc::new(Metrics::new(provider.clone(), meter))),
             logger_provider: None,
+            tracer_provider: None,
         };
 
         (observability, provider, exporter)
@@ -853,6 +897,7 @@ mod tests {
                 provider.meter(SERVICE_NAME),
             ))),
             logger_provider: None,
+            tracer_provider: None,
         };
         for watch in WatchKind::ALL {
             observability.record_watch_sync(watch, false);
