@@ -5538,7 +5538,7 @@ mod tests {
     fn retry_classifies_database_connect_as_transient() {
         let error = finalizer::Error::ApplyFailed(ReconcileError::Context(Box::new(
             crate::context::ContextError::DatabaseConnect {
-                source: sqlx::Error::PoolTimedOut,
+                detail: "pool timed out".to_string(),
             },
         )));
         assert_eq!(retry_class(&error), RetryClass::Transient);
@@ -5820,7 +5820,7 @@ mod tests {
         let resource = test_policy("5m", 3);
         let error = finalizer::Error::ApplyFailed(ReconcileError::Context(Box::new(
             crate::context::ContextError::DatabaseConnect {
-                source: sqlx::Error::PoolTimedOut,
+                detail: "pool timed out".to_string(),
             },
         )));
         let action = retry_action(&resource, &error);
