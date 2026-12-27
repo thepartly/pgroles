@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use tokio::sync::{Mutex, RwLock};
+use tracing::Instrument;
 
 use crate::crd::{ConnectionAuth, ConnectionSpec, GcpWorkloadIdentityAuth, SecretKeySelector};
 use crate::observability::OperatorObservability;
@@ -401,10 +402,13 @@ impl Drop for DatabaseLockGuard {
             let key = self.key.clone();
             let locks = Arc::clone(&self.locks);
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    locks.lock().await.remove(&key);
-                    tracing::debug!(database = %key, "released in-memory database lock (deferred)");
-                });
+                handle.spawn(
+                    async move {
+                        locks.lock().await.remove(&key);
+                        tracing::debug!(database = %key, "released in-memory database lock (deferred)");
+                    }
+                    .in_current_span(),
+                );
                 tracing::debug!(
                     database = %self.key,
                     "deferred in-memory database lock release to background task"
@@ -511,7 +515,7 @@ impl OperatorContext {
     pub async fn try_lock_database(&self, database_identity: &str) -> Option<DatabaseLockGuard> {
         let mut locks = self.database_locks.lock().await;
         if locks.contains_key(database_identity) {
-            tracing::info!(
+            tracing::debug!(
                 database = %database_identity,
                 "in-memory database lock contention — another reconcile is in progress"
             );
@@ -763,6 +767,7 @@ impl OperatorContext {
     ///
     /// Resolves the connection URL from the referenced Secret(s),
     /// and caches the resulting pool for reuse.
+    #[tracing::instrument(name = "connect_database", skip_all)]
     pub async fn get_or_create_pool(
         &self,
         namespace: &str,

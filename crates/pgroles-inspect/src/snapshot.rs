@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sqlx::PgPool;
-use tracing::debug;
+use tracing::{Instrument, debug};
 
 use pgroles_core::manifest::{ObjectType, Privilege};
 use pgroles_core::model::{
@@ -101,6 +101,11 @@ pub struct RawInspection {
     grantability: Mutex<Option<Arc<RawGrantability>>>,
 }
 
+/// The span for one phase of a read, named like the phase's duration metric.
+fn phase(name: &'static str) -> tracing::Span {
+    tracing::debug_span!("inspect_phase", phase = name)
+}
+
 impl RawInspection {
     /// Read every row inside `scope`.
     pub async fn read(pool: &PgPool, scope: &InspectConfig) -> Result<Self, InspectError> {
@@ -126,11 +131,15 @@ impl RawInspection {
         }
 
         let started = Instant::now();
-        let routines = crate::routines::RoutineCatalog::read(pool, scope).await?;
+        let routines = crate::routines::RoutineCatalog::read(pool, scope)
+            .instrument(phase("routine_targets"))
+            .await?;
         record("routine_targets", started);
         let resolved_scope = routines.resolve_public_scopes(scope);
         let started = Instant::now();
-        let targets = crate::targets::TargetCatalog::read(pool, scope).await?;
+        let targets = crate::targets::TargetCatalog::read(pool, scope)
+            .instrument(phase("object_targets"))
+            .await?;
         record("object_targets", started);
 
         let role_refs: Vec<&str> = scope.managed_roles.iter().map(String::as_str).collect();
@@ -146,7 +155,9 @@ impl RawInspection {
         );
 
         let started = Instant::now();
-        let roles = fetch_roles(pool, Some(&role_refs)).await?;
+        let roles = fetch_roles(pool, Some(&role_refs))
+            .instrument(phase("roles"))
+            .await?;
         record("roles", started);
 
         let started = Instant::now();
@@ -157,14 +168,18 @@ impl RawInspection {
             .copied()
             .chain(scope.membership_grantors.iter().map(String::as_str))
             .collect();
-        let memberships = fetch_memberships(pool, Some(&membership_scope)).await?;
+        let memberships = fetch_memberships(pool, Some(&membership_scope))
+            .instrument(phase("memberships"))
+            .await?;
         record("memberships", started);
 
         let schemas = if schema_refs.is_empty() {
             Vec::new()
         } else {
             let started = Instant::now();
-            let rows = fetch_schemas(pool, &schema_refs).await?;
+            let rows = fetch_schemas(pool, &schema_refs)
+                .instrument(phase("schemas"))
+                .await?;
             record("schemas", started);
             rows
         };
@@ -197,6 +212,7 @@ impl RawInspection {
                 &wildcard_scopes,
                 &resolved_scope.public_object_scopes,
             )
+            .instrument(phase("object_privileges"))
             .await?;
             record("object_privileges", started);
 
@@ -204,7 +220,9 @@ impl RawInspection {
                 Vec::new()
             } else {
                 let started = Instant::now();
-                let rows = fetch_column_level_grants(pool, &privilege_schema_refs).await?;
+                let rows = fetch_column_level_grants(pool, &privilege_schema_refs)
+                    .instrument(phase("column_level_grants"))
+                    .await?;
                 record("column_level_grants", started);
                 rows
             };
@@ -226,6 +244,7 @@ impl RawInspection {
                     &role_refs,
                     &scope.default_priv_scopes,
                 )
+                .instrument(phase("default_privileges"))
                 .await?;
                 record("default_privileges", started);
                 default_privileges
@@ -233,7 +252,9 @@ impl RawInspection {
 
         let (database_grants, database_inherent_grants) = if scope.include_database_privileges {
             let started = Instant::now();
-            let (grants, inherent) = fetch_database_privileges(pool, &role_refs).await?;
+            let (grants, inherent) = fetch_database_privileges(pool, &role_refs)
+                .instrument(phase("database_privileges"))
+                .await?;
             record("database_privileges", started);
             (grants, inherent)
         } else {
@@ -249,6 +270,7 @@ impl RawInspection {
                 &scope.default_priv_scopes,
                 accounted,
             )
+            .instrument(phase("undeclared_access"))
             .await?;
             record("undeclared_access", started);
             rows
