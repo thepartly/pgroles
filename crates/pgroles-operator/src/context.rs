@@ -38,6 +38,21 @@ pub const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// schema-qualified, so a well-formed policy resolves unchanged.
 pub(crate) const PIN_SEARCH_PATH_SQL: &str = "SET search_path TO pg_catalog, pg_temp";
 
+/// Bound how long a reconcile statement waits to acquire a lock.
+///
+/// A GRANT/REVOKE can block on a row or object lock held by another session;
+/// without a bound the statement waits indefinitely and pins the pooled
+/// connection. With it, a blocked statement fails and the object requeues
+/// instead of stalling.
+const SET_LOCK_TIMEOUT_SQL: &str = "SET lock_timeout = '30s'";
+
+/// Bound how long any single reconcile statement may run.
+///
+/// Generous on purpose: individual GRANT/REVOKE/catalog statements finish in
+/// well under a second, and retirement steps on a large schema are the only
+/// legitimately slow case, so this only trips on a genuinely stuck statement.
+const SET_STATEMENT_TIMEOUT_SQL: &str = "SET statement_timeout = '300s'";
+
 /// The client for the requests reconciles make — gets, lists, patches, status
 /// writes, Events, finalizer updates — and never for watches.
 ///
@@ -683,17 +698,42 @@ impl OperatorContext {
                     field: "host".to_string(),
                 });
             }
+            // The host is interpolated into the URL authority unencoded (a
+            // hostname's dots and an IPv6 address's colons must survive), so
+            // reject the characters that would let a Secret-derived host inject
+            // extra authority, path, or query. The value may be Secret-derived,
+            // so keep it out of the error and log it operator-side.
+            if host
+                .chars()
+                .any(|c| matches!(c, '/' | '@' | '?' | '#' | '\\') || c.is_whitespace())
+            {
+                tracing::debug!(
+                    resolved_value = %host,
+                    "connection param host resolved to a value with characters not valid in a connection URL"
+                );
+                return Err(ContextError::InvalidDatabaseUrl {
+                    detail:
+                        "resolved host contains characters that are not valid in a connection URL"
+                            .to_string(),
+                });
+            }
 
             let port_str = params.port.map(|p| p.to_string());
-            let port = self
+            let resolved_port = self
                 .resolve_param(namespace, &port_str, &params.port_secret)
                 .await?
                 .unwrap_or_else(|| "5432".to_string());
-            if port.trim().is_empty() {
-                return Err(ContextError::EmptyResolvedValue {
-                    field: "port".to_string(),
-                });
-            }
+            // Parse to a u16 before it goes into the URL: a Secret-derived port
+            // could otherwise carry URL-structural characters into the
+            // authority. See InvalidResolvedPort for why the value is logged
+            // operator-side rather than echoed in the error.
+            let port = resolved_port.trim().parse::<u16>().map_err(|_| {
+                tracing::debug!(
+                    resolved_value = %resolved_port,
+                    "connection param port resolved to a value that is not a valid port number"
+                );
+                ContextError::InvalidResolvedPort
+            })?;
 
             let dbname = self
                 .resolve_param(namespace, &params.dbname, &params.dbname_secret)
@@ -740,9 +780,14 @@ impl OperatorContext {
             use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
             let encoded_username = utf8_percent_encode(&username, NON_ALPHANUMERIC).to_string();
             let encoded_password = utf8_percent_encode(&password, NON_ALPHANUMERIC).to_string();
+            // Encode the database name as a path segment for the same reason the
+            // credentials are encoded: it can be Secret-derived and must not be
+            // able to open a query string or extra path on the URL. The URL
+            // parser decodes it back before connecting.
+            let encoded_dbname = utf8_percent_encode(&dbname, NON_ALPHANUMERIC).to_string();
 
             let mut url = format!(
-                "postgresql://{encoded_username}:{encoded_password}@{host}:{port}/{dbname}"
+                "postgresql://{encoded_username}:{encoded_password}@{host}:{port}/{encoded_dbname}"
             );
 
             let ssl_mode = self
@@ -891,6 +936,15 @@ impl OperatorContext {
                     // session's search path and run it with this connection's
                     // privileges; see PIN_SEARCH_PATH_SQL.
                     sqlx::query(PIN_SEARCH_PATH_SQL).execute(&mut *conn).await?;
+                    // Bound lock waits and runaway statements so a held lock or
+                    // a stuck statement requeues the object instead of pinning a
+                    // pooled connection indefinitely.
+                    sqlx::query(SET_LOCK_TIMEOUT_SQL)
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query(SET_STATEMENT_TIMEOUT_SQL)
+                        .execute(&mut *conn)
+                        .await?;
                     Ok(())
                 })
             })
@@ -1172,6 +1226,77 @@ mod tests {
 
     fn token_connection(provider: &str) -> ConnectionSpec {
         serde_yaml::from_str(&format!("params:\n  host: localhost\n  dbname: postgres\n  username: executor\n  auth:\n    type: {provider}\n")).unwrap()
+    }
+
+    fn password_connection(host: &str, dbname: &str) -> ConnectionSpec {
+        serde_yaml::from_str(&format!(
+            "params:\n  host: {host}\n  dbname: {dbname}\n  username: executor\n  password: secretpass\n"
+        ))
+        .unwrap()
+    }
+
+    fn no_token_context() -> OperatorContext {
+        context_with_provider(Arc::new(StubTokenProvider {
+            calls: 0.into(),
+            fail: false,
+        }))
+    }
+
+    #[tokio::test]
+    async fn params_url_rejects_host_with_url_structure() {
+        let context = no_token_context();
+        for host in ["evil.example.com/@real-host", "h o s t", "host?x=1"] {
+            match context
+                .resolve_connection_url_with_metadata("default", &password_connection(host, "app"))
+                .await
+            {
+                Ok(_) => panic!("host {host:?} with URL-structural characters must be rejected"),
+                Err(err) => {
+                    assert!(
+                        matches!(err, ContextError::InvalidDatabaseUrl { .. }),
+                        "expected InvalidDatabaseUrl, got {err:?}"
+                    );
+                    // The resolved host must never appear in the error that
+                    // reaches the policy status (it can be Secret-derived).
+                    assert!(
+                        !err.to_string().contains(host),
+                        "error must not echo the resolved host"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn params_url_encodes_dbname_and_blocks_query_injection() {
+        let context = no_token_context();
+        // A database name that, interpolated raw, would open a query string and
+        // downgrade TLS. Encoding keeps it a single path segment.
+        let resolved = context
+            .resolve_connection_url_with_metadata(
+                "default",
+                &password_connection("db.example.com", "app?sslmode=disable"),
+            )
+            .await
+            .expect("valid host with a special dbname should build a URL");
+        assert!(
+            !resolved.database_url.contains("sslmode=disable"),
+            "dbname must not be able to inject a query parameter: {}",
+            resolved.database_url
+        );
+        let options = PgConnectOptions::from_str(&resolved.database_url).unwrap();
+        assert_eq!(options.get_database(), Some("app?sslmode=disable"));
+
+        // A routine dbname still round-trips unchanged.
+        let resolved = context
+            .resolve_connection_url_with_metadata(
+                "default",
+                &password_connection("db.example.com", "app-db"),
+            )
+            .await
+            .unwrap();
+        let options = PgConnectOptions::from_str(&resolved.database_url).unwrap();
+        assert_eq!(options.get_database(), Some("app-db"));
     }
 
     #[tokio::test]
