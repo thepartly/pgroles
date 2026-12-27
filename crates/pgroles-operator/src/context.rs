@@ -718,20 +718,64 @@ impl OperatorContext {
     /// Reject a resolved host the operator is not configured to connect to.
     ///
     /// Enforces the opt-in [`crate::allowed_hosts::AllowedHosts`] allowlist. The
-    /// host can be Secret-derived, so it stays out of the error that reaches
-    /// policy status and is logged operator-side only.
+    /// host can be resolved from a Secret the policy author cannot read, so it
+    /// stays out of the error that reaches policy status, and is not logged
+    /// either — debug logs and spans are exported to collectors whose readers
+    /// may not have Secret access.
     fn ensure_host_allowed(&self, host: &str) -> Result<(), ContextError> {
         if self.allowed_hosts.is_allowed(host) {
             return Ok(());
         }
         tracing::debug!(
-            resolved_value = %host,
+            field = "host",
             "connection host is not in the operator's allowed-hosts list"
         );
         Err(ContextError::InvalidDatabaseUrl {
             detail: "connection host is not in the operator's configured allowed-hosts list"
                 .to_string(),
         })
+    }
+
+    /// Reject a URL-mode connection target the host allowlist cannot vouch for.
+    ///
+    /// [`database_target_from_url`] reads the URL's *host*, but a PostgreSQL
+    /// connection URL can redirect the actual connection away from that host
+    /// without changing it: `hostaddr` fixes the IP connected to while the host
+    /// is used only for TLS and authentication; a `host` that is a filesystem
+    /// path connects over a Unix socket; and several comma-separated hosts are
+    /// each tried. When an allowlist is in force, any of these would let a
+    /// policy author's Secret reach a target the allowlist never approved, so
+    /// they are refused. With no allowlist the operator is unrestricted and the
+    /// URL is used as before.
+    fn ensure_url_target_allowed(&self, database_url: &str) -> Result<(), ContextError> {
+        let options = PgConnectOptions::from_str(database_url).map_err(|source| {
+            ContextError::InvalidDatabaseUrl {
+                detail: source.to_string(),
+            }
+        })?;
+        let host = options.get_host().to_string();
+        if self.allowed_hosts.is_restricted() {
+            let mut redirect: Option<&str> = None;
+            if options.get_socket().is_some() {
+                redirect = Some("unix-socket");
+            } else if url_query_has_hostaddr(database_url) {
+                redirect = Some("hostaddr");
+            } else if host.contains(',') {
+                redirect = Some("multiple-hosts");
+            }
+            if let Some(reason) = redirect {
+                tracing::debug!(
+                    reason,
+                    "URL-mode connection redirects past the allowed-hosts list"
+                );
+                return Err(ContextError::InvalidDatabaseUrl {
+                    detail:
+                        "connection URL redirects to a target the allowed-hosts list cannot restrict"
+                            .to_string(),
+                });
+            }
+        }
+        self.ensure_host_allowed(&host)
     }
 
     async fn resolve_connection_url_with_metadata(
@@ -748,11 +792,10 @@ impl OperatorContext {
                     connection.effective_secret_key(),
                 )
                 .await?;
-            // Enforce the host allowlist on the URL's host too, so URL-mode
-            // connections cannot reach a host the operator is not allowed to.
-            let (host, _, _) = database_target_from_url(&database_url)
-                .map_err(|detail| ContextError::InvalidDatabaseUrl { detail })?;
-            self.ensure_host_allowed(&host)?;
+            // Enforce the host allowlist on the URL's actual connection target,
+            // so a URL-mode Secret cannot reach a target the operator is not
+            // allowed to, whether by host, hostaddr, Unix socket or multi-host.
+            self.ensure_url_target_allowed(&database_url)?;
             Ok(ResolvedConnectionUrl {
                 database_url,
                 token_expires_at: None,
@@ -1135,6 +1178,19 @@ fn close_unreachable_pool(cached: Option<CachedPool>) {
     });
 }
 
+/// Whether a PostgreSQL connection URL carries a `hostaddr` query parameter,
+/// which fixes the IP the connection is made to regardless of the host.
+fn url_query_has_hostaddr(database_url: &str) -> bool {
+    let Some((_, query)) = database_url.split_once('?') else {
+        return false;
+    };
+    let query = query.split('#').next().unwrap_or(query);
+    query
+        .split(['&', ';'])
+        .filter_map(|pair| pair.split('=').next())
+        .any(|key| key.trim().eq_ignore_ascii_case("hostaddr"))
+}
+
 fn database_target_from_url(database_url: &str) -> Result<(String, u16, String), String> {
     let options = PgConnectOptions::from_str(database_url).map_err(|source| source.to_string())?;
     Ok((
@@ -1437,6 +1493,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn url_mode_allowlist_rejects_targets_that_redirect_past_the_host() {
+        use crate::allowed_hosts::AllowedHosts;
+        let allowed: std::collections::BTreeSet<String> =
+            ["db.allowed".to_string()].into_iter().collect();
+        let restricted = no_token_context().with_allowed_hosts(AllowedHosts::Restricted(allowed));
+
+        // A plain allowed host is accepted.
+        restricted
+            .ensure_url_target_allowed("postgresql://db.allowed:5432/app")
+            .expect("an allowed host must pass");
+
+        // hostaddr fixes the IP connected to while the host stays allowed.
+        for url in [
+            "postgresql://db.allowed:5432/app?hostaddr=10.0.0.5",
+            // Unix socket: get_host() is still db.allowed, but the connection
+            // goes to the socket path.
+            "postgresql://db.allowed:5432/app?host=/var/run/postgresql",
+            // Several hosts, only the first of which is allowed.
+            "postgresql://db.allowed,db.evil:5432/app",
+        ] {
+            let err = restricted
+                .ensure_url_target_allowed(url)
+                .expect_err("a redirecting URL must be rejected when an allowlist is set");
+            assert!(matches!(err, ContextError::InvalidDatabaseUrl { .. }));
+            assert!(
+                !err.to_string().contains("10.0.0.5")
+                    && !err.to_string().contains("/var/run/postgresql")
+                    && !err.to_string().contains("db.evil"),
+                "error must not echo the redirect target: {err}"
+            );
+        }
+
+        // With no allowlist, the operator is unrestricted and the same URLs are
+        // left alone — an upgrade changes nothing until an allowlist is set.
+        let unrestricted = no_token_context();
+        unrestricted
+            .ensure_url_target_allowed("postgresql://anywhere:5432/app?hostaddr=10.0.0.5")
+            .expect("hostaddr is allowed when no allowlist is configured");
+        unrestricted
+            .ensure_url_target_allowed("postgresql://anywhere:5432/app?host=/var/run/postgresql")
+            .expect("a socket is allowed when no allowlist is configured");
     }
 
     #[tokio::test]
