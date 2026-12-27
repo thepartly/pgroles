@@ -2681,9 +2681,8 @@ async fn execute_changes(
 
     for statement in pgroles_core::sql::render_batch_with_context(changes, sql_ctx)? {
         info!(sql = %statement.redacted_sql, "executing");
-        if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(statement.sql.clone()))
-            .execute(transaction.as_mut())
-            .await
+        if let Err(error) =
+            pgroles_inspect::execute_statement(transaction.as_mut(), &statement).await
         {
             anyhow::bail!(
                 "{}",

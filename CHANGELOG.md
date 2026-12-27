@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Every line the operator logs during a reconcile names its object,** in a `reconcile` key, along with its `target` and trace. Before, lines such as `requeue with jitter` or `plan executed successfully` did not say which policy they were for.
 - The operator logs the outcome and duration of each policy reconcile, and which statement failed when an apply is rolled back.
 
+### Security
+
+- **Password verifiers no longer reach the log.** pgroles redacts them in its own log lines, but sqlx also logged the full `ALTER ROLE ... PASSWORD` statement: at `DEBUG`, and at the default level when it took longer than a second, for example while waiting for a lock. This affected the operator, `pgroles apply` and, for the operator, logs exported through OTLP. The logged value was a SCRAM-SHA-256 verifier, not the password itself, but it allows offline guessing. If your logs are widely readable, search them for `SCRAM-SHA-256$` and rotate the passwords you find.
+
 ## [0.18.0] - 2026-12-24
 
 ### Highlights

@@ -85,7 +85,10 @@ lock or for another object's cleanup, which is normal. `reconcile failed` is log
 at `ERROR` with the whole error. A `requeuing` line then gives the delay before the
 next attempt.
 
-`RUST_LOG` sets the level, for example `info,pgroles_operator=debug`.
+`RUST_LOG` sets the level, for example `info,pgroles_operator=debug`. Add
+`sqlx=debug` to log the text and timing of the queries the operator runs. A
+statement that sets a role's password is only ever logged with the password
+replaced by `[REDACTED]`.
 
 ## Traces
 
