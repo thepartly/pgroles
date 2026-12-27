@@ -486,6 +486,9 @@ pub struct OperatorContext {
 
     /// Fetches short-lived provider-backed database passwords.
     token_provider: Arc<dyn ConnectionTokenProvider>,
+
+    /// Hosts the operator is permitted to connect to. Unrestricted by default.
+    allowed_hosts: crate::allowed_hosts::AllowedHosts,
 }
 
 impl OperatorContext {
@@ -509,7 +512,17 @@ impl OperatorContext {
             entitlement_denial_retention: EntitlementDenialRetention::default(),
             database_locks: Arc::new(Mutex::new(HashMap::new())),
             token_provider: Arc::new(DefaultConnectionTokenProvider::default()),
+            allowed_hosts: crate::allowed_hosts::AllowedHosts::default(),
         }
+    }
+
+    /// Restrict which database hosts the operator will connect to — typically
+    /// with the value [`crate::allowed_hosts::AllowedHosts::from_env`] resolves
+    /// at startup. The default is unrestricted.
+    #[must_use]
+    pub fn with_allowed_hosts(mut self, allowed_hosts: crate::allowed_hosts::AllowedHosts) -> Self {
+        self.allowed_hosts = allowed_hosts;
+        self
     }
 
     /// Replace the default plan retention bounds — typically with the
@@ -666,6 +679,25 @@ impl OperatorContext {
         Ok(database_target_fingerprint(&host, port, &database))
     }
 
+    /// Reject a resolved host the operator is not configured to connect to.
+    ///
+    /// Enforces the opt-in [`crate::allowed_hosts::AllowedHosts`] allowlist. The
+    /// host can be Secret-derived, so it stays out of the error that reaches
+    /// policy status and is logged operator-side only.
+    fn ensure_host_allowed(&self, host: &str) -> Result<(), ContextError> {
+        if self.allowed_hosts.is_allowed(host) {
+            return Ok(());
+        }
+        tracing::debug!(
+            resolved_value = %host,
+            "connection host is not in the operator's allowed-hosts list"
+        );
+        Err(ContextError::InvalidDatabaseUrl {
+            detail: "connection host is not in the operator's configured allowed-hosts list"
+                .to_string(),
+        })
+    }
+
     async fn resolve_connection_url_with_metadata(
         &self,
         namespace: &str,
@@ -680,6 +712,11 @@ impl OperatorContext {
                     connection.effective_secret_key(),
                 )
                 .await?;
+            // Enforce the host allowlist on the URL's host too, so URL-mode
+            // connections cannot reach a host the operator is not allowed to.
+            let (host, _, _) = database_target_from_url(&database_url)
+                .map_err(|detail| ContextError::InvalidDatabaseUrl { detail })?;
+            self.ensure_host_allowed(&host)?;
             Ok(ResolvedConnectionUrl {
                 database_url,
                 token_expires_at: None,
@@ -717,6 +754,7 @@ impl OperatorContext {
                             .to_string(),
                 });
             }
+            self.ensure_host_allowed(&host)?;
 
             let port_str = params.port.map(|p| p.to_string());
             let resolved_port = self
@@ -1297,6 +1335,46 @@ mod tests {
             .unwrap();
         let options = PgConnectOptions::from_str(&resolved.database_url).unwrap();
         assert_eq!(options.get_database(), Some("app-db"));
+    }
+
+    #[tokio::test]
+    async fn params_connection_enforces_host_allowlist_when_configured() {
+        use crate::allowed_hosts::AllowedHosts;
+        let allowed: std::collections::BTreeSet<String> =
+            ["db.allowed".to_string()].into_iter().collect();
+        let context = no_token_context().with_allowed_hosts(AllowedHosts::Restricted(allowed));
+
+        // A host on the allowlist connects as usual.
+        let resolved = context
+            .resolve_connection_url_with_metadata(
+                "default",
+                &password_connection("db.allowed", "app"),
+            )
+            .await
+            .expect("allowed host should build a URL");
+        let options = PgConnectOptions::from_str(&resolved.database_url).unwrap();
+        assert_eq!(options.get_host(), "db.allowed");
+
+        // A host that is not on the allowlist is rejected, without echoing it.
+        match context
+            .resolve_connection_url_with_metadata(
+                "default",
+                &password_connection("db.forbidden", "app"),
+            )
+            .await
+        {
+            Ok(_) => panic!("a host off the allowlist must be rejected"),
+            Err(err) => {
+                assert!(
+                    matches!(err, ContextError::InvalidDatabaseUrl { .. }),
+                    "expected InvalidDatabaseUrl, got {err:?}"
+                );
+                assert!(
+                    !err.to_string().contains("db.forbidden"),
+                    "error must not echo the rejected host"
+                );
+            }
+        }
     }
 
     #[tokio::test]

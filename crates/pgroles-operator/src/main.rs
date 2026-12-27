@@ -214,7 +214,8 @@ async fn main() -> anyhow::Result<()> {
             watch_namespace.clone(),
         )
         .with_plan_retention(plan_retention)
-        .with_entitlement_denial_retention(entitlement_denial_retention),
+        .with_entitlement_denial_retention(entitlement_denial_retention)
+        .with_allowed_hosts(pgroles_operator::allowed_hosts::AllowedHosts::from_env()),
     );
 
     // Watch all PostgresPolicy resources across all namespaces.

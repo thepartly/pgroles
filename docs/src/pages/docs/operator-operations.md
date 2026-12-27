@@ -38,6 +38,19 @@ operator:
 
 Use a positive integer for bounded concurrency. `0` restores kube-rs's unbounded behavior and should be reserved for controlled troubleshooting. An invalid value prevents the operator from starting and names `RECONCILE_CONCURRENCY` in the error.
 
+### Restricting which hosts the operator connects to
+
+A `PostgresPolicy` names the database host it reconciles, and in `params` mode with workload-identity `auth` the operator mints a token for that host. By default any host a policy names is allowed, so a policy author who can create policies could point the operator at a host they control. Set `PGROLES_ALLOWED_HOSTS` to a comma-separated allowlist to cap the hosts the operator will ever connect to:
+
+```yaml
+operator:
+  env:
+    - name: PGROLES_ALLOWED_HOSTS
+      value: "db.internal,reader.db.internal"
+```
+
+Matching is an exact, case-insensitive comparison of the resolved host — there is no wildcard or suffix matching. Leaving the variable unset (or empty) keeps the operator unrestricted, so adding it changes nothing until you list hosts. A policy whose resolved host is not on the list fails to reconcile with an invalid-connection error; the rejected host is not written to the policy status and is logged operator-side at debug level only.
+
 ### Measuring expensive policies
 
 Inspection metrics include raw `acl_rows`, final `grants`, and concrete
