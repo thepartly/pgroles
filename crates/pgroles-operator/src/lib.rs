@@ -21,5 +21,6 @@ pub mod reconciler;
 pub mod request_deadline;
 pub mod request_index;
 pub mod request_retention;
+pub mod telemetry;
 
 mod telemetry_resource;

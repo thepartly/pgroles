@@ -63,11 +63,12 @@ operator:
   # -- Additional environment variables for the operator container. This is also
   # where operator-wide settings live, since the operator is configured by
   # environment rather than by flags. Notable variables:
-  # `OTEL_EXPORTER_OTLP_ENDPOINT` enables OTLP metrics and logs, including
-  # structured ephemeral-access audit events; `OTEL_LOGS_EXPORTER=none` disables
-  # the log half when another agent already ships container logs off-cluster;
+  # `OTEL_EXPORTER_OTLP_ENDPOINT` enables OTLP metrics, traces and logs,
+  # including structured ephemeral-access audit events; `OTEL_LOGS_EXPORTER=none`
+  # disables logs when another agent already ships container logs off-cluster,
+  # and `OTEL_TRACES_EXPORTER=none` disables traces;
   # `OTEL_RESOURCE_ATTRIBUTES` overrides default service identity and adds
-  # deployment attributes to both signals; nonempty `OTEL_SERVICE_NAME` takes
+  # deployment attributes to every signal; nonempty `OTEL_SERVICE_NAME` takes
   # precedence over `service.name`; see the Downward API example in `values.yaml`;
   # `EPHEMERAL_ACCESS_MAXIMUM_DURATION` (default `24h`) and
   # `EPHEMERAL_ACCESS_MAX_PENDING_TTL` (default `1h`) are the only cluster-wide
@@ -93,7 +94,9 @@ operator:
     #   value: otlp
     # - name: OTEL_LOGS_EXPORTER
     #   value: otlp
-    # Resource identity is shared by metrics and logs. Define Downward API
+    # - name: OTEL_TRACES_EXPORTER
+    #   value: otlp
+    # Resource identity is shared by metrics, logs and traces. Define Downward API
     # variables before OTEL_RESOURCE_ATTRIBUTES so Kubernetes expands them.
     # - name: POD_NAME
     #   valueFrom:

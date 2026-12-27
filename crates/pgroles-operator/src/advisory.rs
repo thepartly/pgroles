@@ -28,6 +28,7 @@
 
 use sqlx::pool::PoolConnection;
 use sqlx::{Connection, PgConnection, PgPool, Postgres};
+use tracing::Instrument;
 
 /// A held advisory lock that must be explicitly released.
 ///
@@ -194,11 +195,14 @@ impl Drop for AdvisoryLock {
         let detached = conn.detach();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                handle.spawn(async move {
-                    if let Err(err) = detached.close().await {
-                        tracing::warn!(%err, "failed to close a leaked advisory-lock connection");
+                handle.spawn(
+                    async move {
+                        if let Err(err) = detached.close().await {
+                            tracing::warn!(%err, "failed to close a leaked advisory-lock connection");
+                        }
                     }
-                });
+                    .in_current_span(),
+                );
             }
             // No runtime to close politely on (process shutdown): dropping the
             // detached connection closes the socket, which is enough for the
@@ -225,6 +229,7 @@ impl Drop for AdvisoryLock {
 ///
 /// Returns `Ok(Some(AdvisoryLock))` if the lock was acquired, `Ok(None)` if it
 /// is already held by another session, or `Err` on query failure.
+#[tracing::instrument(name = "acquire_advisory_lock", skip_all)]
 pub async fn try_acquire(
     pool: &PgPool,
     database_identity: &str,
@@ -243,7 +248,7 @@ pub async fn try_acquire(
         .await?;
 
     if acquired {
-        tracing::info!(key, database_identity, "acquired advisory lock");
+        tracing::debug!(key, database_identity, "acquired advisory lock");
         return Ok(LockAttempt::Acquired(AdvisoryLock {
             key,
             conn: Some(conn),
@@ -254,7 +259,7 @@ pub async fn try_acquire(
     // visibility. This is best-effort and must never fail the reconcile.
     let holder = describe_lock_holder(&mut conn, key).await;
     match &holder {
-        Some(h) => tracing::info!(
+        Some(h) => tracing::debug!(
             key,
             database_identity,
             holder_pid = h.pid,
@@ -262,7 +267,7 @@ pub async fn try_acquire(
             holder_is_self = h.is_self,
             "advisory lock contention — another session holds the lock"
         ),
-        None => tracing::info!(
+        None => tracing::debug!(
             key,
             database_identity,
             "advisory lock contention — another session holds the lock"

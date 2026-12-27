@@ -12,6 +12,7 @@ use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::runtime::controller::Action;
 use kube::runtime::finalizer::{self, Event as FinalizerEvent};
 use kube::{Api, Resource, ResourceExt};
+use tracing::Instrument;
 
 use crate::context::{ContextError, OperatorContext};
 use crate::crd::{
@@ -103,21 +104,62 @@ pub async fn reconcile_access_policy(
         .namespace()
         .unwrap_or_else(|| "default".to_string());
     let api: Api<EphemeralAccessPolicy> = Api::namespaced(ctx.kube_client.clone(), &namespace);
-    finalizer::finalizer(&api, ACCESS_POLICY_FINALIZER, resource, |event| async {
-        match event {
-            FinalizerEvent::Apply(policy) => reconcile_access_policy_apply(&policy, &ctx).await,
-            FinalizerEvent::Cleanup(policy) => reconcile_access_policy_cleanup(&policy, &ctx).await,
-        }
-    })
+    let span = crate::telemetry::reconcile_span(&*resource);
+    async {
+        let result = finalizer::finalizer(&api, ACCESS_POLICY_FINALIZER, resource, |event| async {
+            match event {
+                FinalizerEvent::Apply(policy) => reconcile_access_policy_apply(&policy, &ctx).await,
+                FinalizerEvent::Cleanup(policy) => {
+                    reconcile_access_policy_cleanup(&policy, &ctx).await
+                }
+            }
+        })
+        .await;
+        log_reconcile_end(&result);
+        result
+    }
+    .instrument(span)
     .await
+}
+
+/// Record an ephemeral reconcile's outcome, and log its error if it failed.
+///
+/// Waiting for a lock or for requests to be revoked is normal operation.
+fn log_reconcile_end(result: &Result<Action, finalizer::Error<EphemeralError>>) {
+    match result {
+        Ok(_) => crate::telemetry::record_outcome("success", "Reconciled"),
+        Err(error) if is_lock_contention(error) => {
+            crate::telemetry::record_outcome("contention", "LockContention");
+            tracing::info!(%error, "reconcile deferred");
+        }
+        Err(error @ finalizer::Error::CleanupFailed(EphemeralError::PendingCleanup(_))) => {
+            crate::telemetry::record_outcome("waiting", "PendingCleanup");
+            tracing::info!(%error, "reconcile deferred");
+        }
+        Err(error) => {
+            crate::telemetry::record_outcome("error", "ReconcileFailed");
+            tracing::error!(%error, "reconcile failed");
+        }
+    }
+}
+
+fn is_lock_contention(error: &finalizer::Error<EphemeralError>) -> bool {
+    matches!(
+        error,
+        finalizer::Error::ApplyFailed(EphemeralError::Reconcile(ReconcileError::LockContention(
+            _,
+            _
+        ))) | finalizer::Error::CleanupFailed(EphemeralError::Reconcile(
+            ReconcileError::LockContention(_, _)
+        ))
+    )
 }
 
 pub fn access_policy_error_policy(
     _resource: Arc<EphemeralAccessPolicy>,
-    error: &finalizer::Error<EphemeralError>,
+    _error: &finalizer::Error<EphemeralError>,
     _ctx: Arc<OperatorContext>,
 ) -> Action {
-    tracing::warn!(%error, "ephemeral access policy reconciliation failed");
     Action::requeue(RETRY_DELAY)
 }
 
@@ -550,47 +592,49 @@ pub async fn reconcile_access_request(
         .namespace()
         .unwrap_or_else(|| "default".to_string());
     let api: Api<EphemeralAccessRequest> = Api::namespaced(ctx.kube_client.clone(), &namespace);
-    finalizer::finalizer(&api, ACCESS_REQUEST_FINALIZER, resource, |event| async {
-        match event {
-            FinalizerEvent::Apply(request) => {
-                match reconcile_access_request_apply(&request, &ctx).await {
-                    Err(error @ EphemeralError::UndeclaredSubject(_)) => {
-                        update_request_validation_error(&request, &ctx, &error.to_string()).await
+    let span = crate::telemetry::reconcile_span(&*resource);
+    async {
+        let result =
+            finalizer::finalizer(&api, ACCESS_REQUEST_FINALIZER, resource, |event| async {
+                match event {
+                    FinalizerEvent::Apply(request) => {
+                        match reconcile_access_request_apply(&request, &ctx).await {
+                            Err(error @ EphemeralError::UndeclaredSubject(_)) => {
+                                update_request_validation_error(&request, &ctx, &error.to_string())
+                                    .await
+                            }
+                            Err(EphemeralError::Invalid(message)) => {
+                                update_request_validation_error(&request, &ctx, &message).await
+                            }
+                            result => result,
+                        }
                     }
-                    Err(EphemeralError::Invalid(message)) => {
-                        update_request_validation_error(&request, &ctx, &message).await
+                    FinalizerEvent::Cleanup(request) => {
+                        reconcile_access_request_cleanup(&request, &ctx).await
                     }
-                    result => result,
                 }
-            }
-            FinalizerEvent::Cleanup(request) => {
-                reconcile_access_request_cleanup(&request, &ctx).await
-            }
-        }
-    })
+            })
+            .await;
+        log_reconcile_end(&result);
+        result
+    }
+    .instrument(span)
     .await
 }
 
 pub fn access_request_error_policy(
-    _resource: Arc<EphemeralAccessRequest>,
+    resource: Arc<EphemeralAccessRequest>,
     error: &finalizer::Error<EphemeralError>,
     _ctx: Arc<OperatorContext>,
 ) -> Action {
-    tracing::warn!(%error, "ephemeral access request reconciliation failed");
-    if matches!(
-        error,
-        finalizer::Error::ApplyFailed(EphemeralError::Reconcile(ReconcileError::LockContention(
-            _,
-            _
-        ))) | finalizer::Error::CleanupFailed(EphemeralError::Reconcile(
-            ReconcileError::LockContention(_, _)
-        ))
-    ) {
+    if is_lock_contention(error) {
         let delay = ephemeral_lock_retry_delay();
-        tracing::debug!(
-            delay_millis = delay.as_millis(),
-            "requeuing ephemeral access after lock contention with jitter"
-        );
+        crate::telemetry::requeue_span(&*resource).in_scope(|| {
+            tracing::debug!(
+                delay_millis = delay.as_millis(),
+                "requeuing ephemeral access after lock contention with jitter"
+            );
+        });
         return Action::requeue(delay);
     }
     Action::requeue(RETRY_DELAY)
@@ -1981,6 +2025,7 @@ pub struct EphemeralOverlay {
 
 /// Merge currently owned ephemeral edges into an ordinary policy's desired
 /// graph. Callers must hold both the in-process and PostgreSQL advisory locks.
+#[tracing::instrument(name = "compose_ephemeral_access", skip_all)]
 pub async fn compose_effective_graph(
     ctx: &OperatorContext,
     pool: &sqlx::PgPool,
@@ -2391,6 +2436,7 @@ struct ScopedDatabase<'a> {
     target_fingerprint: &'a str,
 }
 
+#[tracing::instrument(name = "apply_scoped_memberships", skip_all, fields(operation = ?operation))]
 async fn apply_scoped_memberships_under_lock(
     request: &EphemeralAccessRequest,
     ctx: &OperatorContext,

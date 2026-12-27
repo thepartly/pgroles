@@ -476,6 +476,7 @@ pub async fn load_context(
 /// Returns the plan the reconciler must treat as the policy's current plan, if
 /// this is a promotion carrying an approval. Everything else is reported on
 /// the candidate and leaves the ordinary flow untouched.
+#[tracing::instrument(name = "recognize_promotion", skip_all)]
 pub async fn recognize(
     ctx: &OperatorContext,
     policy: &PostgresPolicy,
