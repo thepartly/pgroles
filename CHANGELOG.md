@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **The operator now exports traces wherever `OTEL_EXPORTER_OTLP_ENDPOINT` is set.** Set `OTEL_TRACES_EXPORTER=none` if your Collector has no traces pipeline.
+- **Some operator log lines changed.** A failed reconcile was logged two to four times and is now one `reconcile failed` line at `ERROR`. Waiting for a database lock, or for temporary access to be revoked, is `reconcile deferred` at `INFO` and no longer an error. The requeue lines are at `INFO` and leave out the error. Check any alert that matches the old lines.
+
+### Added
+
+- **The operator traces each reconcile,** with a span for every phase from connecting to executing the plan. See [Monitoring the operator](https://thepartly.github.io/pgroles/docs/operator-monitoring/).
+- **Every line the operator logs during a reconcile names its object,** in a `reconcile` key, along with its `target` and trace. Before, lines such as `requeue with jitter` or `plan executed successfully` did not say which policy they were for.
+- The operator logs the outcome and duration of each policy reconcile, and which statement failed when an apply is rolled back.
+
 ### Security
 
 - **Pinned `search_path` on every connection pgroles opens.** The operator and CLI run catalog introspection with unqualified operators and helpers; without a pinned `search_path` a role that can create objects in a schema on the session path could plant a look-alike that then ran inside pgroles' privileged session, escalating its own privileges. All connections now pin `pg_catalog, pg_temp` (the operator keeps its optional `SET ROLE`, pinning afterwards). Affects pgroles-operator and pgroles-cli through 0.18.0. (CWE-426)

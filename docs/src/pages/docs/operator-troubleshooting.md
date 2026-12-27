@@ -45,6 +45,9 @@ kubectl logs --namespace pgroles-system \
   --all-containers --tail=200
 ```
 
+Each line names the object it is about, so you can
+[follow one policy](/docs/operator-monitoring#logs).
+
 Adjust `pgroles-system` and the instance label if you used different Helm
 release or namespace names.
 
