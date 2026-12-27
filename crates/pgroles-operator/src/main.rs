@@ -11,13 +11,13 @@ use k8s_openapi::api::core::v1::Secret;
 use kube::runtime::controller::Config as ControllerConfig;
 use kube::runtime::events::{Recorder, Reporter};
 use kube::runtime::reflector::{ObjectRef, Store};
-use kube::runtime::{Controller, WatchStreamExt, predicates, reflector, watcher};
+use kube::runtime::{Controller, WatchStreamExt, controller, predicates, reflector, watcher};
 use kube::{Api, Client, Resource, ResourceExt};
 use pgroles_operator::controller_health::{
     ControllerHealth, ControllerKind, WatchKind, shutdown_signal, supervise,
 };
 use tracing::{info, warn};
-use tracing_subscriber::prelude::*;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use pgroles_operator::concurrency::ReconcileConcurrency;
 use pgroles_operator::context::{OperatorContext, request_client};
@@ -30,7 +30,7 @@ use pgroles_operator::ephemeral::{
     reconcile_access_request,
 };
 use pgroles_operator::observability::{
-    OperatorObservability, init_log_provider_from_env, serve_health,
+    OperatorObservability, init_log_provider_from_env, init_trace_provider_from_env, serve_health,
 };
 use pgroles_operator::plan::PlanRetention;
 use pgroles_operator::reconciler::{error_policy, reconcile};
@@ -52,6 +52,24 @@ where
 {
     Controller::for_stream(trigger, reader)
         .with_config(ControllerConfig::default().concurrency(concurrency.get()))
+}
+
+/// Log an error of the controller itself.
+///
+/// A failed reconcile is left out: it is logged where it happens, inside the
+/// span that names its object.
+fn log_controller_error<E: std::error::Error + 'static>(
+    controller: ControllerKind,
+    error: Option<controller::Error<E, watcher::Error>>,
+) {
+    let controller = controller.label();
+    match error {
+        None | Some(controller::Error::ReconcilerFailed(..)) => {}
+        Some(controller::Error::ObjectNotFound(object)) => {
+            tracing::debug!(controller, %object, "object was deleted before its reconcile started");
+        }
+        Some(error) => tracing::error!(controller, %error, "controller error"),
+    }
 }
 
 /// Hash for plan decision changes — triggers parent policy reconciliation when
@@ -116,20 +134,18 @@ async fn main() -> anyhow::Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Initialize structured stdout logs and, when configured, export the same
-    // events through OTLP. Lifecycle audit events therefore survive outside
+    // events and the spans around them through OTLP. Lifecycle audit events therefore survive outside
     // the cluster without making Kubernetes objects the system of record.
     let logger_provider = init_log_provider_from_env()?;
-    let otel_log_layer = logger_provider
-        .as_ref()
-        .map(opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new);
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with(tracing_subscriber::fmt::layer().json().with_target(false))
-        .with(otel_log_layer)
-        .init();
+    let tracer_provider = init_trace_provider_from_env()?;
+    pgroles_operator::telemetry::subscriber(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        std::io::stdout,
+        logger_provider.as_ref(),
+        tracer_provider.as_ref(),
+    )
+    .init();
 
     info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -143,7 +159,9 @@ async fn main() -> anyhow::Result<()> {
     let client = Client::try_from(kube_config.clone())?;
     let request_client = request_client(kube_config)?;
 
-    let observability = OperatorObservability::from_env()?.with_logger_provider(logger_provider);
+    let observability = OperatorObservability::from_env()?
+        .with_logger_provider(logger_provider)
+        .with_tracer_provider(tracer_provider);
     let http_addr = std::env::var("OPERATOR_HTTP_ADDR")
         .unwrap_or_else(|_| "0.0.0.0:8080".to_string())
         .parse()?;
@@ -376,16 +394,8 @@ async fn main() -> anyhow::Result<()> {
         .run(reconcile, error_policy, ctx.clone())
         .for_each(|result| {
             observability.record_controller_progress(ControllerKind::Policy, result.is_ok());
-            async move {
-                match result {
-                    Ok(action) => {
-                        tracing::debug!(?action, "reconcile completed");
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, "reconcile failed");
-                    }
-                }
-            }
+            log_controller_error(ControllerKind::Policy, result.err());
+            std::future::ready(())
         });
 
     let access_policies: Api<EphemeralAccessPolicy> = match &watch_namespace {
@@ -443,11 +453,8 @@ async fn main() -> anyhow::Result<()> {
     )
     .for_each(|result| {
         observability.record_controller_progress(ControllerKind::AccessPolicy, result.is_ok());
-        async move {
-            if let Err(error) = result {
-                tracing::error!(%error, "ephemeral access policy reconcile failed");
-            }
-        }
+        log_controller_error(ControllerKind::AccessPolicy, result.err());
+        std::future::ready(())
     });
 
     let access_requests: Api<EphemeralAccessRequest> = match &watch_namespace {
@@ -519,11 +526,8 @@ async fn main() -> anyhow::Result<()> {
     .run(reconcile_access_request, access_request_error_policy, ctx)
     .for_each(|result| {
         observability.record_controller_progress(ControllerKind::AccessRequest, result.is_ok());
-        async move {
-            if let Err(error) = result {
-                tracing::error!(%error, "ephemeral access request reconcile failed");
-            }
-        }
+        log_controller_error(ControllerKind::AccessRequest, result.err());
+        std::future::ready(())
     });
 
     let controllers = futures::stream::FuturesUnordered::new();

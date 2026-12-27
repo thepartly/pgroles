@@ -42,6 +42,7 @@ opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 opentelemetry-otlp = { workspace = true }
 opentelemetry-appender-tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true }
 rand = "0.10.4"
 jiff = "0.2.23"
 base64 = "0.23.1"
@@ -78,6 +79,6 @@ proptest = "1.12.0"
 # actually sleeping for it. Not in tokio's "full" feature set.
 tokio = { workspace = true, features = ["test-util"] }
 # Local OTLP receiver verifies the real wire payload for both signal providers.
-opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "metrics", "logs"] }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "metrics", "logs", "trace"] }
 tonic = { version = "0.14", features = ["transport"] }
 tokio-stream = { version = "0.1", features = ["net"] }

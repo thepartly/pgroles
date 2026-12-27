@@ -29,6 +29,9 @@ data:
         logs:
           receivers: [otlp]
           exporters: [debug]
+        traces:
+          receivers: [otlp]
+          exporters: [debug]
 ---
 apiVersion: v1
 kind: Service
