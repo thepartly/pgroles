@@ -5549,7 +5549,7 @@ mod tests {
         let error = finalizer::Error::ApplyFailed(ReconcileError::Context(Box::new(
             crate::context::ContextError::SetRoleFailed {
                 role: "cloudsqlsuperuser".to_string(),
-                source: sqlx::Error::Protocol("permission denied".to_string()),
+                sqlstate: Some("42501".to_string()),
             },
         )));
         assert_eq!(retry_class(&error), RetryClass::Slow);

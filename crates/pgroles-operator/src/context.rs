@@ -39,8 +39,8 @@ pub const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// the object a grant targets is unchanged. A routine signature generated before
 /// the path was pinned can still carry an unqualified `public` argument type
 /// (`area(rvshape, integer)`); the catalog now renders the same type qualified,
-/// so the resolver matches the stored form on argument types with any schema
-/// stripped (see `RoutineCatalog::read`), resolving only on a unique match.
+/// so the resolver retries that one lookup with `public` on the path for a single
+/// `to_regprocedure` statement (see `RoutineCatalog::read`).
 pub(crate) const PIN_SEARCH_PATH_SQL: &str = "SET search_path TO pg_catalog, pg_temp";
 
 /// Bound how long a reconcile statement waits to acquire a lock.
@@ -153,12 +153,19 @@ pub fn build_set_role_stmt(role: &str) -> String {
 /// hook so they can be distinguished from other connect-time errors.
 const SET_ROLE_FAILURE_MARKER: &str = "pgroles:set-role-failed:";
 
-/// Wrap a SET-ROLE failure in [`sqlx::Error::Protocol`] with a marker so
-/// the outer `connect()` error can be classified as
-/// [`ContextError::SetRoleFailed`] instead of a generic database connect
-/// failure.
-fn wrap_set_role_failure(role: &str, source: sqlx::Error) -> sqlx::Error {
-    sqlx::Error::Protocol(format!("{SET_ROLE_FAILURE_MARKER}{role}: {source}"))
+/// Wrap a SET-ROLE failure in [`sqlx::Error::Protocol`] with a marker, carrying
+/// only the SQLSTATE, so the outer `connect()` error can be classified as
+/// [`ContextError::SetRoleFailed`] with that code instead of a generic database
+/// connect failure. The driver's own error text is not carried, so nothing it
+/// quotes can reach status; the role is added back from the pool's SET-ROLE
+/// target during classification.
+fn wrap_set_role_failure(source: &sqlx::Error) -> sqlx::Error {
+    let code = source
+        .as_database_error()
+        .and_then(|db| db.code())
+        .map(|code| code.into_owned())
+        .unwrap_or_default();
+    sqlx::Error::Protocol(format!("{SET_ROLE_FAILURE_MARKER}{code}"))
 }
 
 /// Render a connection-level `sqlx` error without any text that could carry a
@@ -172,16 +179,6 @@ fn wrap_set_role_failure(role: &str, source: sqlx::Error) -> sqlx::Error {
 /// its SQLSTATE and a `Configuration` error (which can echo the built URL, and
 /// so the embedded credentials) to a fixed description. Transport and pool
 /// errors carry no such identifier, so their own text is kept for diagnosis.
-/// A ` (SQLSTATE XXXXX)` suffix for a database error, or an empty string when the
-/// error carries no SQLSTATE. The code is a fixed PostgreSQL error class, so it is
-/// safe to show in a status message; the error's own text is not.
-fn sqlstate_suffix(err: &sqlx::Error) -> String {
-    match err.as_database_error().and_then(|db| db.code()) {
-        Some(code) => format!(" (SQLSTATE {code})"),
-        None => String::new(),
-    }
-}
-
 fn redact_connect_error(err: &sqlx::Error) -> String {
     match err {
         sqlx::Error::Database(db) => match db.code() {
@@ -195,15 +192,25 @@ fn redact_connect_error(err: &sqlx::Error) -> String {
     }
 }
 
+/// A ` (SQLSTATE XXXXX)` suffix for an optional SQLSTATE, or an empty string when
+/// there is none. The code is a fixed PostgreSQL error class, so it is safe to
+/// show in a status message; the error's own text is not.
+fn sqlstate_suffix(sqlstate: &Option<String>) -> String {
+    match sqlstate {
+        Some(code) => format!(" (SQLSTATE {code})"),
+        None => String::new(),
+    }
+}
+
 /// Classify a pool-level connect error, surfacing SET-ROLE hook failures
 /// distinctly from genuine database-connect failures.
 fn classify_pool_connect_error(set_role: Option<&str>, err: sqlx::Error) -> ContextError {
     if let (Some(role), sqlx::Error::Protocol(msg)) = (set_role, &err)
-        && msg.starts_with(SET_ROLE_FAILURE_MARKER)
+        && let Some(code) = msg.strip_prefix(SET_ROLE_FAILURE_MARKER)
     {
         return ContextError::SetRoleFailed {
             role: role.to_string(),
-            source: err,
+            sqlstate: (!code.is_empty()).then(|| code.to_string()),
         };
     }
     ContextError::DatabaseConnect {
@@ -994,7 +1001,7 @@ impl OperatorContext {
                         let stmt = build_set_role_stmt(&role);
                         sqlx::Executor::execute(&mut *conn, sqlx::AssertSqlSafe(stmt))
                             .await
-                            .map_err(|err| wrap_set_role_failure(&role, err))?;
+                            .map_err(|err| wrap_set_role_failure(&err))?;
                     }
                     // Pin search_path last, so neither the role default nor a
                     // SET ROLE can leave an attacker-controlled schema ahead of
@@ -1157,15 +1164,14 @@ pub enum ContextError {
     #[error("failed to connect to database: {detail}")]
     DatabaseConnect { detail: String },
 
-    // The role is not Secret-derived, so it is shown; the SQLSTATE is appended
-    // for diagnosis (it is a fixed PostgreSQL error class, never a Secret value),
-    // while the underlying error text — which could quote more than the SQLSTATE —
-    // is kept out of Display and remains available as the error source.
-    #[error("failed to apply SET ROLE \"{role}\" on pooled connection{}", sqlstate_suffix(.source))]
+    // The role is not Secret-derived, so it is shown; the SQLSTATE (captured
+    // from the SET ROLE failure before it is wrapped for classification) is a
+    // fixed PostgreSQL error class and is appended for diagnosis. The driver's
+    // own error text, which could quote more than the SQLSTATE, is not kept.
+    #[error("failed to apply SET ROLE \"{role}\" on pooled connection{}", sqlstate_suffix(.sqlstate))]
     SetRoleFailed {
         role: String,
-        #[source]
-        source: sqlx::Error,
+        sqlstate: Option<String>,
     },
 
     #[error("connection param \"{field}\" resolved to an empty or whitespace-only value")]
@@ -1639,10 +1645,7 @@ mod tests {
 
     #[test]
     fn classify_pool_connect_error_surfaces_set_role_failure_with_role() {
-        let raw = wrap_set_role_failure(
-            "cloudsqlsuperuser",
-            sqlx::Error::Protocol("permission denied".to_string()),
-        );
+        let raw = wrap_set_role_failure(&sqlx::Error::Protocol("permission denied".to_string()));
         let classified = classify_pool_connect_error(Some("cloudsqlsuperuser"), raw);
         assert!(matches!(
             classified,
@@ -1661,7 +1664,7 @@ mod tests {
     fn classify_pool_connect_error_without_set_role_is_database_connect() {
         // Even a Protocol error with our marker shouldn't be classified as
         // SetRoleFailed when no role was configured for this pool.
-        let raw = wrap_set_role_failure("ghost", sqlx::Error::Protocol("oops".to_string()));
+        let raw = wrap_set_role_failure(&sqlx::Error::Protocol("oops".to_string()));
         let classified = classify_pool_connect_error(None, raw);
         assert!(matches!(classified, ContextError::DatabaseConnect { .. }));
     }
@@ -1691,17 +1694,25 @@ mod tests {
         };
         assert!(e.to_string().contains("SQLSTATE 28P01"));
 
-        // SetRoleFailed shows the role and (when present) the SQLSTATE, but never
-        // the source's own text, which reaches policy status. A Protocol error
-        // carries no SQLSTATE, so the suffix stays empty here.
-        let role_err = ContextError::SetRoleFailed {
+        // SetRoleFailed shows the role and, when present, the SQLSTATE; it never
+        // carries the driver's own error text, which can reach policy status.
+        let with_code = ContextError::SetRoleFailed {
             role: "app".to_string(),
-            source: sqlx::Error::Protocol("LEAK_SENTINEL_VALUE".to_string()),
+            sqlstate: Some("42501".to_string()),
         };
-        let shown = role_err.to_string();
+        let shown = with_code.to_string();
         assert!(shown.contains("SET ROLE \"app\""));
-        assert!(!shown.contains("LEAK_SENTINEL_VALUE"));
-        assert_eq!(sqlstate_suffix(&sqlx::Error::Protocol("x".into())), "");
+        assert!(shown.contains("(SQLSTATE 42501)"));
+        let without_code = ContextError::SetRoleFailed {
+            role: "app".to_string(),
+            sqlstate: None,
+        };
+        assert!(!without_code.to_string().contains("SQLSTATE"));
+        assert_eq!(sqlstate_suffix(&None), "");
+        assert_eq!(
+            sqlstate_suffix(&Some("28P01".to_string())),
+            " (SQLSTATE 28P01)"
+        );
     }
 
     #[tokio::test]
@@ -1839,14 +1850,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolved_target_values_tolerate_a_trailing_newline_from_a_secret() {
-        // A Secret created with `kubectl create secret ... --from-literal` or
-        // `echo value | ...` carries a trailing newline. The host, database and
-        // username are connection-target identifiers that never carry
-        // meaningful surrounding whitespace, so a trailing newline must not
-        // break resolution (it did not on 0.18.0, before the stricter URL
-        // building). The fingerprint and the connect URL must agree, or cleanup
-        // would target a different database.
+    async fn connect_url_tolerates_a_trailing_newline_from_a_secret() {
+        // A Secret value can carry a trailing newline, for example one written
+        // from a file produced by `echo value` (without `-n`). The host,
+        // database and username are connection-target identifiers that never
+        // carry meaningful surrounding whitespace, so the connect path trims
+        // them and a trailing newline must not break resolution (it did not on
+        // 0.18.0, before the stricter URL building). The target fingerprint is
+        // kept untrimmed on purpose; see
+        // resolve_fingerprint_does_not_trim_host_or_database.
         let context = context_with_provider(Arc::new(StubTokenProvider {
             calls: 0.into(),
             fail: false,
@@ -1866,12 +1878,38 @@ mod tests {
         assert_eq!(opts.get_username(), "app");
         // No percent-encoded newline survived into the URL authority or path.
         assert!(!resolved.database_url.contains("%0A"));
+    }
 
-        // The fingerprint path must resolve the same identifiers.
-        context
-            .resolve_database_target_fingerprint("default", &spec)
+    #[tokio::test]
+    #[ignore] // needs a live PostgreSQL (DATABASE_URL)
+    async fn set_role_failure_surfaces_sqlstate_but_not_the_driver_text() {
+        // A real failed SET ROLE carries a SQLSTATE; the classified error shows
+        // it for diagnosis (the role is not Secret-derived) while dropping the
+        // driver's own message.
+        use sqlx::Connection as _;
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let mut conn = sqlx::postgres::PgConnection::connect(&url).await.unwrap();
+        let err = sqlx::query("SET ROLE \"pgroles_no_such_role_xyz\"")
+            .execute(&mut conn)
             .await
-            .expect("fingerprint resolution must tolerate the same trailing newline");
+            .expect_err("SET ROLE to a missing role must fail");
+        assert!(
+            matches!(err, sqlx::Error::Database(_)),
+            "precondition: a real SET ROLE failure is a database error, got: {err:?}"
+        );
+        let classified = classify_pool_connect_error(
+            Some("pgroles_no_such_role_xyz"),
+            wrap_set_role_failure(&err),
+        );
+        let shown = classified.to_string();
+        assert!(
+            shown.contains("(SQLSTATE 22023)"),
+            "expected the captured SQLSTATE, got: {shown}"
+        );
+        assert!(
+            !shown.contains("does not exist"),
+            "the driver's own error text leaked: {shown}"
+        );
     }
 
     #[test]
