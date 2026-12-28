@@ -748,12 +748,13 @@ impl OperatorContext {
         } else if let Some(ref params) = connection.params {
             // Params mode — resolve each field and build the URL.
             //
-            // Host, database and username are trimmed: a Secret created with
-            // `--from-literal` or piped from `echo` carries a trailing newline,
-            // and these identifiers never carry meaningful surrounding
-            // whitespace. Without trimming, the stricter URL building below
-            // would reject a value that worked before. The password is left
-            // untouched — surrounding whitespace there could be significant.
+            // Host, database and username are trimmed: a Secret value can carry
+            // a trailing newline (for example one written from a file produced
+            // by `echo value` without `-n`), and these identifiers never carry
+            // meaningful surrounding whitespace. Without trimming, the stricter
+            // URL building below would reject a value that worked before. The
+            // password is left untouched — surrounding whitespace there could be
+            // significant.
             let host = self
                 .resolve_param(namespace, &params.host, &params.host_secret)
                 .await?
