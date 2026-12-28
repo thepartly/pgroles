@@ -26,6 +26,23 @@ use pgroles_inspect::azure_auth::{AzureTokenSource, WorkloadIdentityConfig};
 /// Longest a reconcile waits on one Kubernetes API request.
 pub const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Pin `search_path` to trusted schemas on every pooled database connection.
+///
+/// Introspection runs catalog queries with unqualified operators and helpers
+/// (for example `proname || '('`). Without a pinned path those resolve through
+/// the session search path, so a database user who can create an object in a
+/// schema on that path (`public` on the pre-PostgreSQL 15 default, or the
+/// database owner) can plant a look-alike — an `||(name, name)` operator, say —
+/// that then runs inside the operator's privileged session. Pinning the path to
+/// `pg_catalog` (with `pg_temp` after it, never before) makes those names
+/// resolve only to the built-ins. Managed objects are named schema-qualified, so
+/// the object a grant targets is unchanged. A routine signature generated before
+/// the path was pinned can still carry an unqualified `public` argument type
+/// (`area(rvshape, integer)`); the catalog now renders the same type qualified,
+/// so the resolver retries that one lookup with `public` on the path for a single
+/// `to_regprocedure` statement (see `RoutineCatalog::read`).
+pub(crate) const PIN_SEARCH_PATH_SQL: &str = "SET search_path TO pg_catalog, pg_temp";
+
 /// The client for the requests reconciles make — gets, lists, patches, status
 /// writes, Events, finalizer updates — and never for watches.
 ///
@@ -121,26 +138,69 @@ pub fn build_set_role_stmt(role: &str) -> String {
 /// hook so they can be distinguished from other connect-time errors.
 const SET_ROLE_FAILURE_MARKER: &str = "pgroles:set-role-failed:";
 
-/// Wrap a SET-ROLE failure in [`sqlx::Error::Protocol`] with a marker so
-/// the outer `connect()` error can be classified as
-/// [`ContextError::SetRoleFailed`] instead of a generic database connect
-/// failure.
-fn wrap_set_role_failure(role: &str, source: sqlx::Error) -> sqlx::Error {
-    sqlx::Error::Protocol(format!("{SET_ROLE_FAILURE_MARKER}{role}: {source}"))
+/// Wrap a SET-ROLE failure in [`sqlx::Error::Protocol`] with a marker, carrying
+/// only the SQLSTATE, so the outer `connect()` error can be classified as
+/// [`ContextError::SetRoleFailed`] with that code instead of a generic database
+/// connect failure. The driver's own error text is not carried, so nothing it
+/// quotes can reach status; the role is added back from the pool's SET-ROLE
+/// target during classification.
+fn wrap_set_role_failure(source: &sqlx::Error) -> sqlx::Error {
+    let code = source
+        .as_database_error()
+        .and_then(|db| db.code())
+        .map(|code| code.into_owned())
+        .unwrap_or_default();
+    sqlx::Error::Protocol(format!("{SET_ROLE_FAILURE_MARKER}{code}"))
+}
+
+/// Render a connection-level `sqlx` error without any text that could carry a
+/// value resolved from a Secret.
+///
+/// A PostgreSQL *database* error quotes the offending identifier verbatim — a
+/// failed login is `password authentication failed for user "<username>"`
+/// (SQLSTATE 28P01/28000) and an unknown database is `database "<dbname>" does
+/// not exist` (3D000). The username and database name can both be resolved from
+/// a Secret the policy author cannot read, so this reduces a database error to
+/// its SQLSTATE and a `Configuration` error (which can echo the built URL, and
+/// so the embedded credentials) to a fixed description. Transport and pool
+/// errors carry no such identifier, so their own text is kept for diagnosis.
+fn redact_connect_error(err: &sqlx::Error) -> String {
+    match err {
+        sqlx::Error::Database(db) => match db.code() {
+            Some(code) => format!("the database rejected the connection (SQLSTATE {code})"),
+            None => "the database rejected the connection".to_string(),
+        },
+        sqlx::Error::Configuration(_) => {
+            "the resolved connection details were not valid".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// A ` (SQLSTATE XXXXX)` suffix for an optional SQLSTATE, or an empty string when
+/// there is none. The code is a fixed PostgreSQL error class, so it is safe to
+/// show in a status message; the error's own text is not.
+fn sqlstate_suffix(sqlstate: &Option<String>) -> String {
+    match sqlstate {
+        Some(code) => format!(" (SQLSTATE {code})"),
+        None => String::new(),
+    }
 }
 
 /// Classify a pool-level connect error, surfacing SET-ROLE hook failures
 /// distinctly from genuine database-connect failures.
 fn classify_pool_connect_error(set_role: Option<&str>, err: sqlx::Error) -> ContextError {
     if let (Some(role), sqlx::Error::Protocol(msg)) = (set_role, &err)
-        && msg.starts_with(SET_ROLE_FAILURE_MARKER)
+        && let Some(code) = msg.strip_prefix(SET_ROLE_FAILURE_MARKER)
     {
         return ContextError::SetRoleFailed {
             role: role.to_string(),
-            source: err,
+            sqlstate: (!code.is_empty()).then(|| code.to_string()),
         };
     }
-    ContextError::DatabaseConnect { source: err }
+    ContextError::DatabaseConnect {
+        detail: redact_connect_error(&err),
+    }
 }
 
 trait ConnectionTokenProvider: Send + Sync {
@@ -602,11 +662,17 @@ impl OperatorContext {
                 .await?
             {
                 Some(value) => {
-                    value
-                        .parse::<u16>()
-                        .map_err(|_| ContextError::InvalidResolvedPort {
-                            value: value.clone(),
-                        })?
+                    value.parse::<u16>().map_err(|_| {
+                        // The value may be resolved from a Secret the policy
+                        // author cannot read, so it is not recorded: debug logs
+                        // and spans are exported to collectors whose readers may
+                        // not have Secret access. Only the field is named.
+                        tracing::debug!(
+                            field = "port",
+                            "connection param resolved to a non-numeric value"
+                        );
+                        ContextError::InvalidResolvedPort
+                    })?
                 }
                 None => 5432,
             };
@@ -744,7 +810,15 @@ impl OperatorContext {
                 // Validate sslMode at runtime — CRD validation only catches
                 // literal values; a secret ref could resolve to anything.
                 if !crate::crd::VALID_SSL_MODES.contains(&ssl_mode.as_str()) {
-                    return Err(ContextError::InvalidResolvedSslMode { value: ssl_mode });
+                    // The value may be resolved from a Secret the policy author
+                    // cannot read, so it is not recorded: debug logs and spans
+                    // are exported to collectors whose readers may not have
+                    // Secret access. Only the field is named.
+                    tracing::debug!(
+                        field = "sslMode",
+                        "connection param resolved to an invalid value"
+                    );
+                    return Err(ContextError::InvalidResolvedSslMode);
                 }
                 url.push_str("?sslmode=");
                 url.push_str(&ssl_mode);
@@ -862,8 +936,15 @@ impl OperatorContext {
                         let stmt = build_set_role_stmt(&role);
                         sqlx::Executor::execute(&mut *conn, sqlx::AssertSqlSafe(stmt))
                             .await
-                            .map_err(|err| wrap_set_role_failure(&role, err))?;
+                            .map_err(|err| wrap_set_role_failure(&err))?;
                     }
+                    // Pin search_path last, so neither the role default nor a
+                    // SET ROLE can leave an attacker-controlled schema ahead of
+                    // pg_catalog. Without it, catalog queries that use
+                    // unqualified operators resolve a planted look-alike in the
+                    // session's search path and run it with this connection's
+                    // privileges; see PIN_SEARCH_PATH_SQL.
+                    sqlx::query(PIN_SEARCH_PATH_SQL).execute(&mut *conn).await?;
                     Ok(())
                 })
             })
@@ -1002,11 +1083,22 @@ pub enum ContextError {
     #[error("Secret \"{name}\" does not contain key \"{key}\"")]
     SecretMissing { name: String, key: String },
 
-    #[error("failed to connect to database: {source}")]
-    DatabaseConnect { source: sqlx::Error },
+    // `detail` is pre-redacted by `redact_connect_error`: a raw database
+    // connect error quotes the failing username or database name, either of
+    // which may be resolved from a Secret the policy author cannot read, and
+    // this Display reaches policy status, Events and logs.
+    #[error("failed to connect to database: {detail}")]
+    DatabaseConnect { detail: String },
 
-    #[error("failed to apply SET ROLE \"{role}\" on pooled connection: {source}")]
-    SetRoleFailed { role: String, source: sqlx::Error },
+    // The role is not Secret-derived, so it is shown; the SQLSTATE (captured
+    // from the SET ROLE failure before it is wrapped for classification) is a
+    // fixed PostgreSQL error class and is appended for diagnosis. The driver's
+    // own error text, which could quote more than the SQLSTATE, is not kept.
+    #[error("failed to apply SET ROLE \"{role}\" on pooled connection{}", sqlstate_suffix(.sqlstate))]
+    SetRoleFailed {
+        role: String,
+        sqlstate: Option<String>,
+    },
 
     #[error("connection param \"{field}\" resolved to an empty or whitespace-only value")]
     EmptyResolvedValue { field: String },
@@ -1014,13 +1106,20 @@ pub enum ContextError {
     #[error("connection URL is invalid: {detail}")]
     InvalidDatabaseUrl { detail: String },
 
-    #[error("connection port resolved to invalid value \"{value}\"")]
-    InvalidResolvedPort { value: String },
+    // `value` is Secret-derived: the author of a PostgresPolicy chooses which
+    // Secret and key a connection param reads from, but the operator — not the
+    // author — holds `get` on Secrets. The Display must not echo it, or an
+    // author without Secret access could read any Secret in the namespace back
+    // out of the policy status. The value is not logged at the call site either:
+    // debug logs and spans are exported to collectors whose readers may not have
+    // Secret access, so the call site names only the field.
+    #[error("connection port resolved to a value that is not a valid port number")]
+    InvalidResolvedPort,
 
     #[error(
-        "connection param sslMode resolved to invalid value \"{value}\" (expected one of: disable, allow, prefer, require, verify-ca, verify-full)"
+        "connection param sslMode resolved to an invalid value (expected one of: disable, allow, prefer, require, verify-ca, verify-full)"
     )]
-    InvalidResolvedSslMode { value: String },
+    InvalidResolvedSslMode,
 
     #[error("failed to fetch GCP auth token from {endpoint}: {source}")]
     GcpAuthHttp {
@@ -1361,10 +1460,7 @@ mod tests {
 
     #[test]
     fn classify_pool_connect_error_surfaces_set_role_failure_with_role() {
-        let raw = wrap_set_role_failure(
-            "cloudsqlsuperuser",
-            sqlx::Error::Protocol("permission denied".to_string()),
-        );
+        let raw = wrap_set_role_failure(&sqlx::Error::Protocol("permission denied".to_string()));
         let classified = classify_pool_connect_error(Some("cloudsqlsuperuser"), raw);
         assert!(matches!(
             classified,
@@ -1383,9 +1479,221 @@ mod tests {
     fn classify_pool_connect_error_without_set_role_is_database_connect() {
         // Even a Protocol error with our marker shouldn't be classified as
         // SetRoleFailed when no role was configured for this pool.
-        let raw = wrap_set_role_failure("ghost", sqlx::Error::Protocol("oops".to_string()));
+        let raw = wrap_set_role_failure(&sqlx::Error::Protocol("oops".to_string()));
         let classified = classify_pool_connect_error(None, raw);
         assert!(matches!(classified, ContextError::DatabaseConnect { .. }));
+    }
+
+    #[test]
+    fn redact_connect_error_keeps_transport_text_but_not_configuration_text() {
+        // A transport error names no Secret-derived identifier, so its own text
+        // is kept for diagnosis.
+        let io = sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        ));
+        assert!(redact_connect_error(&io).contains("refused"));
+
+        // A configuration error can echo the built URL, and so the embedded
+        // credentials, and is reduced to a fixed description.
+        let cfg = sqlx::Error::Configuration("postgresql://u:leak_pw@h/db".into());
+        let redacted = redact_connect_error(&cfg);
+        assert!(!redacted.contains("leak_pw"));
+    }
+
+    #[test]
+    fn connect_error_displays_do_not_echo_their_source() {
+        // DatabaseConnect's detail is pre-redacted; Display shows only it.
+        let e = ContextError::DatabaseConnect {
+            detail: "the database rejected the connection (SQLSTATE 28P01)".to_string(),
+        };
+        assert!(e.to_string().contains("SQLSTATE 28P01"));
+
+        // SetRoleFailed shows the role and, when present, the SQLSTATE; it never
+        // carries the driver's own error text, which can reach policy status.
+        let with_code = ContextError::SetRoleFailed {
+            role: "app".to_string(),
+            sqlstate: Some("42501".to_string()),
+        };
+        let shown = with_code.to_string();
+        assert!(shown.contains("SET ROLE \"app\""));
+        assert!(shown.contains("(SQLSTATE 42501)"));
+        let without_code = ContextError::SetRoleFailed {
+            role: "app".to_string(),
+            sqlstate: None,
+        };
+        assert!(!without_code.to_string().contains("SQLSTATE"));
+        assert_eq!(sqlstate_suffix(&None), "");
+        assert_eq!(
+            sqlstate_suffix(&Some("28P01".to_string())),
+            " (SQLSTATE 28P01)"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore] // needs a live PostgreSQL (DATABASE_URL)
+    async fn connect_failure_does_not_echo_secret_derived_identifiers() {
+        // A username or database name can be resolved from a Secret the policy
+        // author cannot read; PostgreSQL's own connect error quotes it verbatim
+        // (28P01 / 3D000). The classified error that reaches policy status must
+        // carry only the SQLSTATE. A direct connection is used so the real
+        // database error surfaces rather than being masked by the pool's
+        // acquire-timeout retry, which is what `get_or_create_pool` would do.
+        use sqlx::Connection as _;
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL for live DB test");
+        const SENTINEL: &str = "f4leaksentineluser";
+        let options = PgConnectOptions::from_str(&url)
+            .unwrap()
+            .username(SENTINEL)
+            .password("wrongpassword");
+        let err = sqlx::postgres::PgConnection::connect_with(&options)
+            .await
+            .expect_err("authentication with an unknown user must fail");
+        assert!(
+            matches!(err, sqlx::Error::Database(_)),
+            "expected a PostgreSQL database error that quotes the username, got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains(SENTINEL),
+            "precondition: the raw error should quote the username"
+        );
+
+        let redacted = redact_connect_error(&err);
+        assert!(
+            !redacted.contains(SENTINEL),
+            "redacted connect error leaked the Secret-derivable username: {redacted}"
+        );
+        assert!(
+            redacted.contains("SQLSTATE"),
+            "expected a redacted SQLSTATE message, got: {redacted}"
+        );
+
+        // And the full classified error that reaches status carries nothing
+        // more, through any rendering a sink might use.
+        let classified = classify_pool_connect_error(None, err);
+        assert!(
+            !classified.to_string().contains(SENTINEL),
+            "Display leaked it"
+        );
+        assert!(
+            !format!("{classified:?}").contains(SENTINEL),
+            "Debug (`{{:?}}`) leaked it"
+        );
+        assert!(
+            !format!("{classified:#}").contains(SENTINEL),
+            "alternate Display (`{{:#}}`) leaked it"
+        );
+        // Walk the error source chain the way a `&dyn Error` log field would.
+        let mut source = std::error::Error::source(&classified);
+        while let Some(err) = source {
+            assert!(
+                !err.to_string().contains(SENTINEL),
+                "an error in the source chain leaked it: {err}"
+            );
+            source = err.source();
+        }
+
+        // Capture what a tracing subscriber actually writes, including the
+        // `&dyn Error` field form that records the source chain.
+        #[derive(Clone)]
+        struct BufWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = BufWriter(sink.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(error = %classified, "reconcile failed");
+            tracing::error!(error = ?classified, "reconcile failed (debug)");
+            tracing::error!(
+                error = &classified as &dyn std::error::Error,
+                "reconcile failed (dyn error)"
+            );
+        });
+        let logged = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logged.contains(SENTINEL),
+            "tracing output leaked the username: {logged}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore] // needs a live PostgreSQL (DATABASE_URL)
+    async fn pool_path_connect_failure_is_redacted_in_status() {
+        // The real reconcile connect path: a username resolved from a Secret
+        // is wrong, so PostgreSQL answers 28P01 quoting it. That SQLSTATE is
+        // non-transient, so sqlx returns the database error directly (it is not
+        // retried into a `PoolTimedOut`), and its Display is what reaches
+        // `status.conditions`. On an unpatched build this would read
+        // `... password authentication failed for user "POOLSENTINEL"`; here it
+        // must carry only the SQLSTATE.
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let opts = PgConnectOptions::from_str(&url).unwrap();
+        let spec: crate::crd::ConnectionSpec = serde_yaml::from_str(&format!(
+            "params:\n  host: {}\n  port: {}\n  dbname: postgres\n  username: POOLSENTINEL\n  password: wrongpw\n",
+            opts.get_host(),
+            opts.get_port()
+        ))
+        .unwrap();
+        let ctx = context_with_provider(Arc::new(StubTokenProvider {
+            calls: 0.into(),
+            fail: false,
+        }));
+        let err = ctx
+            .get_or_create_pool("default", &spec)
+            .await
+            .expect_err("bad credentials must fail");
+        let message = err.to_string();
+        assert!(
+            !message.contains("POOLSENTINEL"),
+            "pool-path connect error leaked the Secret-derivable username: {message}"
+        );
+        assert!(
+            message.contains("SQLSTATE"),
+            "expected a redacted SQLSTATE message, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore] // needs a live PostgreSQL (DATABASE_URL)
+    async fn set_role_failure_surfaces_sqlstate_but_not_the_driver_text() {
+        // A real failed SET ROLE carries a SQLSTATE; the classified error shows
+        // it for diagnosis (the role is not Secret-derived) while dropping the
+        // driver's own message.
+        use sqlx::Connection as _;
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let mut conn = sqlx::postgres::PgConnection::connect(&url).await.unwrap();
+        let err = sqlx::query("SET ROLE \"pgroles_no_such_role_xyz\"")
+            .execute(&mut conn)
+            .await
+            .expect_err("SET ROLE to a missing role must fail");
+        assert!(
+            matches!(err, sqlx::Error::Database(_)),
+            "precondition: a real SET ROLE failure is a database error, got: {err:?}"
+        );
+        let classified = classify_pool_connect_error(
+            Some("pgroles_no_such_role_xyz"),
+            wrap_set_role_failure(&err),
+        );
+        let shown = classified.to_string();
+        assert!(
+            shown.contains("(SQLSTATE 22023)"),
+            "expected the captured SQLSTATE, got: {shown}"
+        );
+        assert!(
+            !shown.contains("does not exist"),
+            "the driver's own error text leaked: {shown}"
+        );
     }
 
     #[test]
