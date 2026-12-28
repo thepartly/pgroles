@@ -465,8 +465,8 @@ what prevents overlapping inspect/diff/apply transactions.
 
 The log line `ignoring a reconcile lock held by a session that is not a pgroles
 peer` means an unrelated login holds the lock. It does not block the operator,
-but find out what that login is doing. If it is another pgroles operator, give
-the two a [shared identity](/docs/operator-architecture#per-database-serialization).
+but find out what that login is doing. If it is another pgroles operator, make
+both [act as the same role](/docs/operator-architecture#per-database-serialization).
 
 ## Deletion is stuck
 

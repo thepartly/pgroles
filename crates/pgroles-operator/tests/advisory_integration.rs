@@ -442,3 +442,85 @@ async fn one_process_excludes_itself_across_unrelated_logins() {
         .release()
         .await;
 }
+
+/// The same, while both kinds keep taking turns: an older operator can let go of
+/// the canonical key at any point in the new one's acquire.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn older_operators_and_this_one_never_overlap_under_churn() {
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use std::str::FromStr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::time::{Duration, Instant};
+
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let admin = PgPool::connect(&database_url()).await.expect("admin");
+    run(&admin, ROLES_SQL).await;
+
+    let inside = Arc::new(AtomicUsize::new(0));
+    let overlaps = Arc::new(AtomicUsize::new(0));
+    let turns = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+    let stop = Instant::now() + Duration::from_secs(12);
+    let mut tasks = Vec::new();
+    for i in 0..5 {
+        let old = i == 0;
+        let (inside, overlaps, turns) = (
+            inside.clone(),
+            overlaps.clone(),
+            turns[usize::from(old)].clone(),
+        );
+        let options = PgConnectOptions::from_str(&database_url())
+            .unwrap()
+            .username("lk_exec")
+            .password("pw");
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        tasks.push(tokio::spawn(async move {
+            let work = async || {
+                if inside.fetch_add(1, SeqCst) != 0 {
+                    overlaps.fetch_add(1, SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(rand::random_range(5..60))).await;
+                inside.fetch_sub(1, SeqCst);
+                turns.fetch_add(1, SeqCst);
+            };
+            while Instant::now() < stop {
+                if old {
+                    let mut session = pool.acquire().await.unwrap();
+                    let got: bool = sqlx::query_scalar(CANONICAL_LOCK)
+                        .fetch_one(&mut *session)
+                        .await
+                        .unwrap();
+                    if got {
+                        work().await;
+                        sqlx::query("SELECT pg_advisory_unlock_all()")
+                            .execute(&mut *session)
+                            .await
+                            .unwrap();
+                    }
+                } else if let Some(lock) = advisory::try_acquire(&pool, "new")
+                    .await
+                    .unwrap()
+                    .acquired()
+                {
+                    work().await;
+                    lock.release().await;
+                }
+                tokio::time::sleep(Duration::from_millis(rand::random_range(5..80))).await;
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.expect("worker");
+    }
+    let turns = turns.map(|t| t.load(SeqCst));
+    assert!(
+        turns.iter().all(|&t| t > 10),
+        "both kinds must make progress: {turns:?}"
+    );
+    assert_eq!(overlaps.load(SeqCst), 0, "turns taken: {turns:?}");
+}

@@ -9,11 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
-- **Separate operators that manage one database must share a database identity.** With unrelated logins they no longer exclude each other. Use the same login, or grant one executor role to each login and set it as `connection.params.setRole`. A single operator needs no change.
+- **Every operator process that manages a database must act as the same role there.** Otherwise they may not exclude each other. This affects separate installs that share a database and Deployments patched to run several replicas. Use the same login, or set the same `connection.params.setRole` on every policy for the database. A single replica needs no change. See [Upgrading the operator](https://thepartly.github.io/pgroles/docs/operator-upgrades/).
 
 ### Security
 
-- **The reconcile lock now yields only to other pgroles sessions.** The operator checks which login holds the lock, waits only for sessions that share its database identity, and logs a warning about any other holder.
+- **The reconcile lock now yields only to other pgroles sessions.** The operator checks which login holds the lock, waits only for sessions that can act as its database role, and logs a warning about any other holder.
 
 ## [0.18.1] - 2026-12-28
 

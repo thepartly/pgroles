@@ -129,7 +129,9 @@ PostgreSQL lets any login take an advisory lock, so the operator checks who hold
 
 It ignores any other holder and logs a warning naming it.
 
-Separate operators that manage one database must therefore share an identity to exclude each other. Connect them with the same login, or grant one executor role to each login and set it as `connection.params.setRole`.
+Every operator process that manages a database must therefore act as the same role there. That includes replicas of one Deployment, separate installs, and an old and a new install during a migration. Either connect them all with the same login, or set the same `connection.params.setRole` on all of them. Other combinations can exclude in one direction only: an operator that logs in as a superuser does not wait for one that uses an ordinary login.
+
+Any login that can `SET ROLE` to that role can hold up reconciles. Use a role dedicated to pgroles, not one that application logins belong to.
 
 This is the core safety boundary for production use. It ensures one database target has one active inspect/diff/apply cycle at a time.
 

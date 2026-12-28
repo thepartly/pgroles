@@ -14,17 +14,20 @@
 //! sessions that both announce, the later one to announce must see the earlier.
 //! Reversing the steps lets both see nothing and both proceed.
 //!
-//! A peer is a session that acts as the same database role as this one: the same
-//! login, a login that can `SET ROLE` to the role this session is using, or
-//! another connection of this process. Superusers can `SET ROLE` to anything,
-//! so they count too. Two processes that use unrelated logins for one database
-//! are not peers and do not exclude each other.
+//! A peer is a session with the same login, a session whose login can `SET ROLE`
+//! to the role this session is using, or another connection of this process.
+//!
+//! Being a peer can be one-way: a superuser counts for an ordinary login, but not
+//! the other way round. Making it symmetric would let a weaker login stall a
+//! stronger operator. Two processes are sure to exclude each other only when they
+//! use the same login or both `SET ROLE` to the same role.
 //!
 //! The canonical key `hashtextextended('pgroles-reconcile:' ||
-//! current_database(), 0)` is the whole lock in releases up to 0.18. It is still
-//! taken when free, so an older operator waits for this one, and a peer holding
-//! it is honoured, so this one waits for an older operator. A non-peer holding
-//! it is ignored.
+//! current_database(), 0)` is the whole lock in releases up to 0.18. This session
+//! takes it as well, so an older operator waits for this one, and honours a peer
+//! holding it, so this one waits for an older operator. It goes ahead without the
+//! key only while a non-peer holds it. If that holder lets go before this session
+//! finishes, an older operator can start alongside it.
 //!
 //! `pg_locks.database` scopes both locks to the connected database, whatever
 //! name or address the client reached it by.
@@ -76,9 +79,8 @@ pub struct AdvisoryLock {
 pub enum LockAttempt {
     /// The lock was acquired; the caller must release it.
     Acquired(AdvisoryLock),
-    /// Another session holds the lock. `holder` describes it when the
-    /// operator's role can read the relevant catalogs, and is `None` otherwise
-    /// (the describe is best-effort and never fails a reconcile).
+    /// A peer holds the lock. `holder` is `None` when the peer let go just as
+    /// this attempt gave up.
     Contended { holder: Option<LockHolder> },
 }
 
@@ -133,7 +135,8 @@ pub(crate) fn sanitize_identifier(raw: &str) -> String {
 ///
 /// `classid`/`objid` hold the two halves of an advisory key as unsigned values,
 /// so the bigint key is masked to match. The `CASE` skips the membership test
-/// for a login that was dropped while connected.
+/// for a login that was dropped while connected. Before PostgreSQL 16, which
+/// introduced the `SET` option, any member could `SET ROLE`.
 const HOLDERS_SQL: &str = "\
     WITH me AS ( \
         SELECT d.oid AS db, \
@@ -142,7 +145,7 @@ const HOLDERS_SQL: &str = "\
                (SELECT oid FROM pg_roles WHERE rolname = current_user) AS acting \
         FROM pg_database d WHERE d.datname = current_database() \
     ), holders AS ( \
-        SELECT l.pid, a.usename::text AS role, a.usesysid, \
+        SELECT l.pid, a.usename::text AS role, a.usesysid, l.objsubid = 1 AS canonical, \
                a.usesysid = me.login \
                  OR EXISTS (SELECT FROM unnest($2::int4[], $3::int4[]) AS own(pid, nonce) \
                             WHERE own.pid = l.pid AND l.objsubid = 2 \
@@ -157,27 +160,34 @@ const HOLDERS_SQL: &str = "\
         JOIN pg_stat_activity a ON a.pid = l.pid \
         WHERE l.pid <> pg_backend_pid() \
     ) \
-    SELECT DISTINCT ON (pid) pid, role, is_self, \
-           is_self OR CASE WHEN EXISTS (SELECT FROM pg_roles r WHERE r.oid = usesysid) \
-                           THEN pg_has_role(usesysid, acting, 'SET') ELSE false END AS is_peer \
-    FROM holders ORDER BY pid, is_self DESC";
+    SELECT pid, role, bool_or(is_self), \
+           bool_or(is_self) OR CASE WHEN EXISTS (SELECT FROM pg_roles r WHERE r.oid = usesysid) \
+                                    THEN pg_has_role(usesysid, acting, \
+                                         CASE WHEN current_setting('server_version_num')::int \
+                                                   >= 160000 THEN 'SET' ELSE 'MEMBER' END) \
+                                    ELSE false END, \
+           bool_or(canonical) \
+    FROM holders GROUP BY pid, role, usesysid, acting ORDER BY pid";
 
 /// The other sessions holding either lock, split by whether they count.
 struct Holders {
     peers: Vec<LockHolder>,
     ignored: Vec<LockHolder>,
+    /// Whether one of the ignored holders has the canonical key.
+    canonical_ignored: bool,
 }
 
 async fn read_holders(conn: &mut PgConnection) -> Result<Holders, sqlx::Error> {
     let (own_pids, own_nonces): (Vec<i32>, Vec<i32>) = own_announcements().iter().copied().unzip();
-    let rows: Vec<(i32, Option<String>, bool, bool)> = sqlx::query_as(HOLDERS_SQL)
+    let rows: Vec<(i32, Option<String>, bool, bool, bool)> = sqlx::query_as(HOLDERS_SQL)
         .bind(ANNOUNCE_CLASS)
         .bind(own_pids)
         .bind(own_nonces)
         .fetch_all(conn)
         .await?;
     let (mut peers, mut ignored) = (Vec::new(), Vec::new());
-    for (pid, role, is_self, is_peer) in rows {
+    let mut canonical_ignored = false;
+    for (pid, role, is_self, is_peer, canonical) in rows {
         let holder = LockHolder {
             pid,
             role: role.map(|r| sanitize_identifier(&r)),
@@ -186,10 +196,15 @@ async fn read_holders(conn: &mut PgConnection) -> Result<Holders, sqlx::Error> {
         if is_peer {
             peers.push(holder);
         } else {
+            canonical_ignored |= canonical;
             ignored.push(holder);
         }
     }
-    Ok(Holders { peers, ignored })
+    Ok(Holders {
+        peers,
+        ignored,
+        canonical_ignored,
+    })
 }
 
 fn own_announcements() -> std::sync::MutexGuard<'static, HashSet<(i32, i32)>> {
@@ -306,9 +321,14 @@ pub async fn try_acquire(
     };
     lock.announce().await?;
 
+    let mut canonical = false;
     for check in 0..=TIE_BREAK_CHECKS {
+        // Tried on every pass, because an older operator that held the key on
+        // the last one may have let go. Proceeding without it is only safe while
+        // someone who does not count keeps it from older operators too.
+        canonical = canonical || lock.try_canonical().await?;
         holders = read_holders(lock.session()).await?;
-        if holders.peers.is_empty() {
+        if holders.peers.is_empty() && (canonical || holders.canonical_ignored) {
             if !holders.ignored.is_empty() {
                 let holder = &holders.ignored[0];
                 tracing::warn!(
@@ -331,18 +351,17 @@ pub async fn try_acquire(
     Ok(contended(holders, database_identity))
 }
 
+/// `holder` is `None` when the last peer let go just as this session gave up.
 fn contended(mut holders: Holders, database_identity: &str) -> LockAttempt {
-    let holder = holders.peers.swap_remove(0);
+    let holder = holders.peers.pop();
     tracing::debug!(
         database_identity,
-        holder_pid = holder.pid,
-        holder_role = holder.role.as_deref().unwrap_or("<unknown>"),
-        holder_is_self = holder.is_self,
+        holder_pid = holder.as_ref().map(|h| h.pid),
+        holder_role = holder.as_ref().and_then(|h| h.role.as_deref()),
+        holder_is_self = holder.as_ref().map(|h| h.is_self),
         "advisory lock contention — a peer session holds the lock"
     );
-    LockAttempt::Contended {
-        holder: Some(holder),
-    }
+    LockAttempt::Contended { holder }
 }
 
 impl AdvisoryLock {
@@ -352,7 +371,7 @@ impl AdvisoryLock {
             .expect("the connection is only taken when the lock ends")
     }
 
-    /// Take an announcement lock, and the canonical key if it is free.
+    /// Take an announcement lock.
     async fn announce(&mut self) -> Result<(), sqlx::Error> {
         loop {
             let nonce = rand::rng().random::<i32>();
@@ -367,13 +386,17 @@ impl AdvisoryLock {
             }
         }
         own_announcements().insert((self.pid, self.nonce));
-        sqlx::query(
+        Ok(())
+    }
+
+    /// Take the canonical key if it is free.
+    async fn try_canonical(&mut self) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
             "SELECT pg_try_advisory_lock(\
                  hashtextextended('pgroles-reconcile:' || current_database(), 0))",
         )
-        .execute(self.session())
-        .await?;
-        Ok(())
+        .fetch_one(self.session())
+        .await
     }
 }
 
