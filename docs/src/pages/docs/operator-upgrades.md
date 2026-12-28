@@ -45,6 +45,20 @@ helm upgrade pgroles-operator oci://ghcr.io/thepartly/charts/pgroles-operator \
   --version "$VERSION" --namespace pgroles-system --values values.yaml --wait
 ```
 
+## Moving from 0.18.0 to 0.18.1
+
+A security and observability patch. There are no CRD or API changes, so upgrade
+the operator image in place (and the CLI, if you run `pgroles apply`).
+
+Review these:
+
+- **The operator now exports traces wherever `OTEL_EXPORTER_OTLP_ENDPOINT` is set.** Set `OTEL_TRACES_EXPORTER=none` if your Collector has no traces pipeline. With the chart's default `RUST_LOG`, traces include the SQL pgroles runs, with passwords redacted.
+- **Some operator log lines changed.** A failed reconcile is now one `reconcile failed` line at `ERROR`; waiting on a lock or on temporary-access revocation is `reconcile deferred` at `INFO`. Update any alert that matched the old lines. The operator also raises a `ReconcileLockContention` Warning Event when its advisory lock stays unavailable for over a minute.
+- **`search_path` is pinned on every connection.** A routine grant generated before this change that names a `public` argument type without its schema (`area(rvshape, integer)`) still resolves; a type from a schema the retry path does not include (for example `extensions`) must be named with its schema.
+- **Password verifiers no longer reach the driver's statement log.** If logs from 0.18.0 or earlier are widely readable, search them for `SCRAM-SHA-256$` and rotate the passwords you find.
+
+There are no new fields, so a downgrade needs nothing undone.
+
 ## Moving from 0.17 to 0.18
 
 Upgrade in this order: CRDs, then the operator, then the reference admission

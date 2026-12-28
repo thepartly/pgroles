@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-28
+
 ### Upgrade notes
 
 - **The operator now exports traces wherever `OTEL_EXPORTER_OTLP_ENDPOINT` is set.** Set `OTEL_TRACES_EXPORTER=none` if your Collector has no traces pipeline. With the Helm chart's default `RUST_LOG`, traces include the SQL pgroles runs, with passwords redacted.
@@ -26,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Password verifiers no longer reach the log.** pgroles redacts them in its own log lines, but sqlx also logged the full `ALTER ROLE ... PASSWORD` statement: at `DEBUG`, and at the default level when it took longer than a second, for example while waiting for a lock. This affected the operator, `pgroles apply` and, for the operator, logs exported through OTLP. The logged value was a SCRAM-SHA-256 verifier, not the password itself, but it allows offline guessing. If your logs are widely readable, search them for `SCRAM-SHA-256$` and rotate the passwords you find.
 - **Built the operator's connection URL from validated parts.** When a connection is given as individual params, the resolved host is rejected if it contains characters that are not valid in a URL authority, the port is parsed as a number, and the username and database name are percent-encoded. The connect path trims a host, database name or username resolved from a Secret, so a value with a trailing newline still connects. The target fingerprint that binds temporary access to its database is left untrimmed, matching earlier releases, so a grant resolved before this change still matches its target and is revoked at expiry.
 - **Bounded operator database work with `lock_timeout` and `statement_timeout`.** The operator sets `lock_timeout` (30s) and `statement_timeout` (300s) on every connection, so a single statement blocked on a lock can no longer stall a policy's reconcile indefinitely.
+- **The generated wildcard `REVOKE` SQL is safe to run under any PostgreSQL client.** pgroles wraps a wildcard `REVOKE ... ON ALL` in a PL/pgSQL `DO` block; the dollar-quote tag for that block is now chosen so it cannot occur in the block body, keeping schema and role names contained within their string literals rather than able to terminate the block. Emitted SQL and approval digests are unchanged for names that do not contain the tag. Affects pgroles-core through 0.18.0. (CWE-116)
 
 ## [0.18.0] - 2026-12-24
 
