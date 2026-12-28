@@ -489,6 +489,7 @@ pub async fn reconcile(
     );
 
     let span = crate::telemetry::reconcile_span(&*resource);
+    let step = FinalizerStep::of(&resource);
     async {
         let result = finalizer::finalizer(&api, FINALIZER, resource, |event| async {
             match event {
@@ -497,13 +498,66 @@ pub async fn reconcile(
             }
         })
         .await;
-        if let Err(error) = &result {
-            log_reconcile_failure(error);
+        match (&result, step) {
+            (Err(error), _) => {
+                let (outcome, reason) = failure_outcome(error);
+                crate::telemetry::record_outcome(outcome, reason);
+                log_reconcile_failure(error);
+            }
+            // `reconcile_apply` recorded its own outcome.
+            (Ok(_), FinalizerStep::Apply) => {}
+            (Ok(_), FinalizerStep::Add) => {
+                crate::telemetry::record_outcome("success", "FinalizerAdded");
+            }
+            (Ok(_), FinalizerStep::Cleanup) => {
+                crate::telemetry::record_outcome("success", "CleanedUp");
+            }
         }
         result
     }
     .instrument(span)
     .await
+}
+
+/// What [`finalizer::finalizer`] does with a policy in its current state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinalizerStep {
+    /// Adds the finalizer; the resulting watch event starts the first apply.
+    Add,
+    Apply,
+    Cleanup,
+}
+
+impl FinalizerStep {
+    fn of(resource: &PostgresPolicy) -> Self {
+        if resource.metadata.deletion_timestamp.is_some() {
+            Self::Cleanup
+        } else if resource.finalizers().iter().any(|name| name == FINALIZER) {
+            Self::Apply
+        } else {
+            Self::Add
+        }
+    }
+}
+
+/// The outcome and reason a failed reconcile records on its span.
+fn failure_outcome(error: &finalizer::Error<ReconcileError>) -> (&'static str, &'static str) {
+    match error {
+        finalizer::Error::ApplyFailed(ReconcileError::LockContention(_, _)) => (
+            ReconcileOutcome::LockContention.result(),
+            ReconcileOutcome::LockContention.reason(),
+        ),
+        finalizer::Error::CleanupFailed(ReconcileError::PendingEphemeralAccessCleanup(_)) => {
+            ("waiting", "PendingCleanup")
+        }
+        finalizer::Error::ApplyFailed(error) | finalizer::Error::CleanupFailed(error) => {
+            ("error", error.reason())
+        }
+        finalizer::Error::AddFinalizer(_)
+        | finalizer::Error::RemoveFinalizer(_)
+        | finalizer::Error::UnnamedObject
+        | finalizer::Error::InvalidFinalizer => ("error", "FinalizerFailed"),
+    }
 }
 
 /// The one place a failed reconcile's error is logged.
@@ -888,7 +942,6 @@ async fn reconcile_apply(
             // Re-raise without setting Degraded status to avoid false alarms.
             ctx.observability.record_lock_contention();
             let outcome = ReconcileOutcome::LockContention;
-            crate::telemetry::record_outcome(outcome.result(), outcome.reason());
             reconcile_guard.record_result(outcome.result(), outcome.reason());
             Err(ReconcileError::LockContention(db, reason))
         }
@@ -914,7 +967,6 @@ async fn reconcile_apply(
                 | "ExecutorAuthority" => ctx.observability.record_apply_result("error"),
                 _ => {}
             }
-            crate::telemetry::record_outcome("error", error_reason);
             reconcile_guard.record_result("error", error_reason);
             // The attempt is acknowledged in the same write as the failure,
             // so a reader that sees the acknowledgement sees this outcome.
@@ -3317,7 +3369,6 @@ async fn reconcile_cleanup(
     // means the user no longer wants pgroles to manage these roles — it does
     // NOT mean "revoke everything". This is the safe default.
 
-    crate::telemetry::record_outcome("success", "CleanedUp");
     Ok(Action::await_change())
 }
 
@@ -5413,6 +5464,100 @@ mod tests {
         assert_eq!(
             slow_retry_delay(&resource),
             Duration::from_secs(DEFAULT_REQUEUE_SECS)
+        );
+    }
+
+    #[test]
+    fn failure_outcome_keeps_waiting_apart_from_failing() {
+        let contention =
+            finalizer::Error::ApplyFailed(ReconcileError::LockContention("db".into(), "x".into()));
+        assert_eq!(
+            failure_outcome(&contention),
+            ("contention", "LockContention")
+        );
+        let pending =
+            finalizer::Error::CleanupFailed(ReconcileError::PendingEphemeralAccessCleanup(1));
+        assert_eq!(failure_outcome(&pending), ("waiting", "PendingCleanup"));
+        let failed = finalizer::Error::ApplyFailed(ReconcileError::NoNamespace);
+        assert_eq!(
+            failure_outcome(&failed),
+            ("error", ReconcileError::NoNamespace.reason())
+        );
+    }
+
+    /// The `outcome` and `reason` on the span of one reconcile of `policy`,
+    /// with a Kubernetes API that refuses connections.
+    async fn recorded_outcome(policy: PostgresPolicy) -> Vec<(String, String)> {
+        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client =
+            kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
+                .unwrap();
+        let recorder = kube::runtime::events::Recorder::new(
+            client.clone(),
+            kube::runtime::events::Reporter {
+                controller: "test".into(),
+                instance: None,
+            },
+        );
+        let ctx = OperatorContext::new_with_runtime_config(
+            client,
+            crate::observability::OperatorObservability::disabled(),
+            recorder,
+            Default::default(),
+            None,
+        );
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = crate::telemetry::subscriber(
+            tracing_subscriber::EnvFilter::new("info"),
+            std::io::sink,
+            None,
+            Some(&provider),
+        );
+        {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            reconcile(Arc::new(policy), Arc::new(ctx))
+                .await
+                .unwrap_err();
+        }
+        let spans = exporter.get_finished_spans().unwrap();
+        let span = spans.iter().find(|span| span.name == "reconcile").unwrap();
+        span.attributes
+            .iter()
+            .filter(|kv| ["outcome", "reason"].contains(&kv.key.as_str()))
+            .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_failure_outside_apply_records_its_outcome_once() {
+        let expected = |reason: &str| {
+            vec![
+                ("outcome".to_string(), "error".to_string()),
+                ("reason".to_string(), reason.to_string()),
+            ]
+        };
+
+        let mut new = Arc::unwrap_or_clone(test_policy("5m", 0));
+        new.metadata.namespace = Some("shop".into());
+        assert_eq!(
+            recorded_outcome(new.clone()).await,
+            expected("FinalizerFailed")
+        );
+
+        let mut deleted = new;
+        deleted.metadata.finalizers = Some(vec![FINALIZER.into()]);
+        deleted.metadata.deletion_timestamp =
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                k8s_openapi::jiff::Timestamp::now(),
+            ));
+        assert_eq!(
+            recorded_outcome(deleted).await,
+            expected("KubernetesApiError")
         );
     }
 
