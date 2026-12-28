@@ -5,8 +5,8 @@ description: >-
   Define roles, memberships, grants, and default privileges in YAML
   and let the operator converge your database to the desired state.
 type: application
-version: 0.18.1
-appVersion: "0.18.1"
+version: 0.18.2
+appVersion: "0.18.2"
 icon: https://raw.githubusercontent.com/thepartly/pgroles/main/docs/public/logo.svg
 sources:
   - https://github.com/thepartly/pgroles
@@ -17,15 +17,7 @@ maintainers:
 annotations:
   artifacthub.io/changes: |
     - kind: security
-      description: 'The operator and CLI pin search_path on every connection, so a catalog query can no longer run an attacker-planted look-alike with pgroles'' privileges.'
-    - kind: security
-      description: 'Secret-derived connection values (host, database, username, sslMode) and database connection errors no longer reach policy status, Events or logs.'
-    - kind: security
-      description: 'Password verifiers are kept out of the database driver statement log, where a slow ALTER ROLE ... PASSWORD could otherwise expose a role''s SCRAM verifier.'
-    - kind: security
-      description: 'The generated wildcard REVOKE SQL chooses a collision-safe dollar-quote tag, so schema and role names cannot alter the surrounding statement.'
-    - kind: added
-      description: 'The operator traces each reconcile and raises a Warning Event when its advisory lock stays unavailable for over a minute, naming the current holder.'
+      description: 'The operator logs no longer quote parts of a connection URL when it is invalid or has a parameter the database driver does not recognise.'
   artifacthub.io/category: database
   artifacthub.io/operator: "true"
   artifacthub.io/prerelease: "false"

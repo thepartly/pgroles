@@ -2234,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "pgroles-cli"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -2264,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "pgroles-core"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "base64 0.23.1",
  "hmac",
@@ -2281,7 +2281,7 @@ dependencies = [
 
 [[package]]
 name = "pgroles-inspect"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "pgroles-core",
  "rand 0.10.4",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "pgroles-operator"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2344,7 +2344,7 @@ dependencies = [
 
 [[package]]
 name = "pgroles-wasm"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "console_error_panic_hook",
  "pgroles-core",

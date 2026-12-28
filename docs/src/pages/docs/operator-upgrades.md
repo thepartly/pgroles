@@ -45,6 +45,16 @@ helm upgrade pgroles-operator oci://ghcr.io/thepartly/charts/pgroles-operator \
   --version "$VERSION" --namespace pgroles-system --values values.yaml --wait
 ```
 
+## Moving from 0.18.1 to 0.18.2
+
+A security patch for the operator's logs. Upgrade the operator image in place;
+there are no CRD or API changes. See the
+[changelog](https://github.com/thepartly/pgroles/blob/main/CHANGELOG.md).
+
+The log line for an unrecognised connection URL parameter no longer names the
+parameter. If you see `connection URL has a parameter that is not recognised and
+is ignored`, check the URL in that policy's Secret.
+
 ## Moving from 0.18.0 to 0.18.1
 
 A security and observability patch. There are no CRD or API changes, so upgrade
