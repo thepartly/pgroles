@@ -1599,6 +1599,43 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[ignore] // needs a live PostgreSQL (DATABASE_URL)
+    async fn pool_path_connect_failure_is_redacted_in_status() {
+        // The real reconcile connect path: a username resolved from a Secret
+        // is wrong, so PostgreSQL answers 28P01 quoting it. That SQLSTATE is
+        // non-transient, so sqlx returns the database error directly (it is not
+        // retried into a `PoolTimedOut`), and its Display is what reaches
+        // `status.conditions`. On an unpatched build this would read
+        // `... password authentication failed for user "POOLSENTINEL"`; here it
+        // must carry only the SQLSTATE.
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let opts = PgConnectOptions::from_str(&url).unwrap();
+        let spec: crate::crd::ConnectionSpec = serde_yaml::from_str(&format!(
+            "params:\n  host: {}\n  port: {}\n  dbname: postgres\n  username: POOLSENTINEL\n  password: wrongpw\n",
+            opts.get_host(),
+            opts.get_port()
+        ))
+        .unwrap();
+        let ctx = context_with_provider(Arc::new(StubTokenProvider {
+            calls: 0.into(),
+            fail: false,
+        }));
+        let err = ctx
+            .get_or_create_pool("default", &spec)
+            .await
+            .expect_err("bad credentials must fail");
+        let message = err.to_string();
+        assert!(
+            !message.contains("POOLSENTINEL"),
+            "pool-path connect error leaked the Secret-derivable username: {message}"
+        );
+        assert!(
+            message.contains("SQLSTATE"),
+            "expected a redacted SQLSTATE message, got: {message}"
+        );
+    }
+
     #[test]
     fn build_set_role_stmt_doubles_embedded_quote() {
         // CRD validation rejects identifiers containing `"`. This test pins
