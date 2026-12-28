@@ -1227,8 +1227,8 @@ async fn resolve_target<'a>(
             )
         })?;
     let advisory_lock = match crate::advisory::try_acquire(&pool, identity.as_str()).await {
-        Ok(Some(lock)) => Some(lock),
-        Ok(None) => {
+        Ok(crate::advisory::LockAttempt::Acquired(lock)) => Some(lock),
+        Ok(crate::advisory::LockAttempt::Contended { .. }) => {
             return Err(ReconcileError::LockContention(
                 identity.as_str().to_string(),
                 "candidate target override advisory lock held by another session — this is also \

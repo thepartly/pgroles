@@ -505,6 +505,10 @@ pub struct OperatorContext {
     /// PostgreSQL advisory locks (see [`crate::advisory`]).
     database_locks: Arc<Mutex<HashMap<String, ()>>>,
 
+    /// Per-database timers for how long the reconcile advisory lock has stayed
+    /// held by another session, used to surface prolonged contention.
+    lock_contention: Arc<crate::lock_contention::LockContentionTracker>,
+
     /// Shared health/metrics state.
     pub observability: OperatorObservability,
 
@@ -544,8 +548,27 @@ impl OperatorContext {
             plan_retention: PlanRetention::default(),
             entitlement_denial_retention: EntitlementDenialRetention::default(),
             database_locks: Arc::new(Mutex::new(HashMap::new())),
+            lock_contention: Arc::new(crate::lock_contention::LockContentionTracker::default()),
             token_provider: Arc::new(DefaultConnectionTokenProvider::default()),
         }
+    }
+
+    /// Record a contended reconcile-lock acquire for `database` by a session
+    /// that is not the operator's own, and report whether such contention has
+    /// now been continuous past the surfacing threshold.
+    pub fn note_lock_contention(&self, database: &str) -> bool {
+        self.lock_contention.observe(
+            database,
+            std::time::Instant::now(),
+            crate::lock_contention::LOCK_CONTENTION_EVENT_THRESHOLD,
+            crate::lock_contention::LOCK_CONTENTION_STALE_GAP,
+        )
+    }
+
+    /// Clear a database's reconcile-lock contention timer, after a successful
+    /// acquire or when the lock is held by one of the operator's own sessions.
+    pub fn clear_lock_contention(&self, database: &str) {
+        self.lock_contention.clear(database);
     }
 
     /// Replace the default plan retention bounds — typically with the

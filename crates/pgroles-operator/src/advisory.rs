@@ -27,7 +27,7 @@
 //! execute on that same underlying database session.
 
 use sqlx::pool::PoolConnection;
-use sqlx::{Connection, PgPool, Postgres};
+use sqlx::{Connection, PgConnection, PgPool, Postgres};
 use tracing::Instrument;
 
 /// A held advisory lock that must be explicitly released.
@@ -40,6 +40,104 @@ pub struct AdvisoryLock {
     /// `None` once [`AdvisoryLock::release`] has taken the connection, which
     /// is what tells [`Drop`] there is nothing left to make safe.
     conn: Option<PoolConnection<Postgres>>,
+}
+
+/// The outcome of [`try_acquire`]: either the lock, or contention together with
+/// a best-effort description of whoever currently holds it.
+pub enum LockAttempt {
+    /// The lock was acquired; the caller must release it.
+    Acquired(AdvisoryLock),
+    /// Another session holds the lock. `holder` describes it when the
+    /// operator's role can read the relevant catalogs, and is `None` otherwise
+    /// (the describe is best-effort and never fails a reconcile).
+    Contended { holder: Option<LockHolder> },
+}
+
+impl LockAttempt {
+    /// The acquired lock, if any; `None` on contention. For callers that only
+    /// need whether the lock was taken and do not surface the holder.
+    pub fn acquired(self) -> Option<AdvisoryLock> {
+        match self {
+            LockAttempt::Acquired(lock) => Some(lock),
+            LockAttempt::Contended { .. } => None,
+        }
+    }
+}
+
+/// A best-effort, operator-facing description of the session that holds the
+/// reconcile advisory lock.
+///
+/// Only identifying, non-sensitive fields are kept, and all are visible to any
+/// role (unlike the holder's activity timing, which is not used here — see
+/// [`crate::lock_contention`]). `role` is a caller-chosen catalog value, so it
+/// is passed through [`sanitize_identifier`] before use. `application_name` is
+/// deliberately omitted: it is free text fully controlled by the holder and
+/// adds nothing over `pid` and `role`.
+pub struct LockHolder {
+    pub pid: i32,
+    pub role: Option<String>,
+    /// Whether the holder connected as the operator's own login role — a
+    /// sibling operator replica rather than a foreign session. A sibling's
+    /// hold is trusted progress, not a stuck lock.
+    pub is_self: bool,
+}
+
+/// Reduce caller-controlled catalog text (a role name) to a short, printable,
+/// single-line form that is safe to place in a log field or a Kubernetes
+/// Event. Role names and `application_name` can carry newlines and control
+/// bytes, so control characters become `?` and the result is length-capped.
+pub(crate) fn sanitize_identifier(raw: &str) -> String {
+    const MAX_LEN: usize = 64;
+    let mut out: String = raw
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .take(MAX_LEN)
+        .collect();
+    if raw.chars().count() > MAX_LEN {
+        out.push('…');
+    }
+    out
+}
+
+/// Describe the session holding the reconcile advisory lock keyed by `key`, on
+/// the given connection.
+///
+/// Best-effort: returns `None` on any query error or when no granted holder is
+/// found, so it can never fail a reconcile. The `classid`/`objid` columns hold
+/// the high and low 32 bits of the bigint key; masking the (arithmetic) shift
+/// recovers them as unsigned values that match `pg_locks` regardless of the
+/// key's sign. `pid`, the holder's `role` and whether it is the operator's own
+/// login role are all visible to any role, so the description does not depend
+/// on being able to read the holder's activity.
+async fn describe_lock_holder(conn: &mut PgConnection, key: i64) -> Option<LockHolder> {
+    let query = "SELECT l.pid, \
+                        a.usename AS role, \
+                        (a.usename = session_user) AS is_self \
+                 FROM pg_locks l \
+                 LEFT JOIN pg_stat_activity a ON a.pid = l.pid \
+                 WHERE l.locktype = 'advisory' \
+                   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                   AND l.classid::bigint = (($1 >> 32) & 4294967295) \
+                   AND l.objid::bigint = ($1 & 4294967295) \
+                   AND l.objsubid = 1 \
+                   AND l.granted \
+                 LIMIT 1";
+    match sqlx::query_as::<_, (i32, Option<String>, Option<bool>)>(query)
+        .bind(key)
+        .fetch_optional(conn)
+        .await
+    {
+        Ok(Some((pid, role, is_self))) => Some(LockHolder {
+            pid,
+            role: role.map(|r| sanitize_identifier(&r)),
+            is_self: is_self.unwrap_or(false),
+        }),
+        Ok(None) => None,
+        Err(err) => {
+            tracing::debug!(key, %err, "could not describe advisory lock holder");
+            None
+        }
+    }
 }
 
 impl AdvisoryLock {
@@ -136,7 +234,7 @@ impl Drop for AdvisoryLock {
 pub async fn try_acquire(
     pool: &PgPool,
     database_identity: &str,
-) -> Result<Option<AdvisoryLock>, sqlx::Error> {
+) -> Result<LockAttempt, sqlx::Error> {
     let mut conn = pool.acquire().await?;
 
     let key: i64 = sqlx::query_scalar(
@@ -152,17 +250,56 @@ pub async fn try_acquire(
 
     if acquired {
         tracing::debug!(key, database_identity, "acquired advisory lock");
-        Ok(Some(AdvisoryLock {
+        return Ok(LockAttempt::Acquired(AdvisoryLock {
             key,
             conn: Some(conn),
-        }))
-    } else {
-        tracing::debug!(
+        }));
+    }
+
+    // Contended: describe the current holder on this same connection for
+    // visibility. This is best-effort and must never fail the reconcile.
+    let holder = describe_lock_holder(&mut conn, key).await;
+    match &holder {
+        Some(h) => tracing::debug!(
+            key,
+            database_identity,
+            holder_pid = h.pid,
+            holder_role = h.role.as_deref().unwrap_or("<unknown>"),
+            holder_is_self = h.is_self,
+            "advisory lock contention — another session holds the lock"
+        ),
+        None => tracing::debug!(
             key,
             database_identity,
             "advisory lock contention — another session holds the lock"
+        ),
+    }
+    // `conn` is returned to the pool on drop — no lock was acquired.
+    Ok(LockAttempt::Contended { holder })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_identifier_strips_control_characters() {
+        // A plain role name is unchanged.
+        assert_eq!(sanitize_identifier("app_reader"), "app_reader");
+        // Newlines and control bytes — which a login can put in its own role
+        // name or application_name — become `?`, keeping the field single-line.
+        assert_eq!(
+            sanitize_identifier("evil\u{1}app\nSECOND-LINE"),
+            "evil?app?SECOND-LINE"
         );
-        // `conn` is returned to the pool on drop — no lock was acquired.
-        Ok(None)
+    }
+
+    #[test]
+    fn sanitize_identifier_is_length_capped() {
+        let long = "a".repeat(200);
+        let out = sanitize_identifier(&long);
+        // 64 kept characters plus the truncation marker.
+        assert_eq!(out.chars().count(), 65);
+        assert!(out.ends_with('…'));
     }
 }

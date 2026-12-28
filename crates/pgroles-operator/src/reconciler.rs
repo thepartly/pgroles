@@ -1121,6 +1121,51 @@ fn mark_reconcile_failure_status(
     }
 }
 
+/// Surface a reconcile advisory lock that has stayed unavailable to the
+/// operator, as a Warning Event on the policy.
+///
+/// Lock contention has no status representation (it is routine during
+/// multi-replica operation), so a `kubectl describe` Event is how an operator
+/// sees that a reconcile is blocked on a lock someone else is holding. The
+/// contention is timed as the lock being continuously unavailable, which can
+/// span a change of holder, so the note attributes the duration to the lock
+/// and names only the current holder. It is stable-worded — the holder's pid
+/// and role but not the live duration — so repeated observations aggregate into
+/// one Event instead of a stream. Best-effort: a failure to publish is logged,
+/// not propagated.
+async fn emit_lock_contention_event(
+    ctx: &OperatorContext,
+    resource: &PostgresPolicy,
+    database: &str,
+    holder: Option<&crate::advisory::LockHolder>,
+) {
+    let held_by = match holder {
+        Some(h) => format!(
+            "pid {}, role {}",
+            h.pid,
+            h.role.as_deref().unwrap_or("unknown")
+        ),
+        None => "another session".to_string(),
+    };
+    let note = format!(
+        "The reconcile advisory lock for {database} has been unavailable for over \
+         {threshold}s; this policy's reconcile is blocked until it is released. It is \
+         currently held by {held_by}.",
+        threshold = crate::lock_contention::LOCK_CONTENTION_EVENT_THRESHOLD.as_secs(),
+    );
+    if let Err(err) = crate::events::publish_policy_warning(
+        &ctx.event_recorder,
+        resource,
+        "ReconcileLockContention",
+        "AcquireAdvisoryLock",
+        note,
+    )
+    .await
+    {
+        tracing::warn!(%err, "failed to publish lock-contention Event");
+    }
+}
+
 async fn reconcile_apply_inner(
     resource: &PostgresPolicy,
     ctx: &OperatorContext,
@@ -1328,12 +1373,33 @@ async fn reconcile_apply_inner(
 
     // 6. Acquire PostgreSQL advisory lock for cross-replica safety.
     let advisory_lock = match crate::advisory::try_acquire(&pool, identity.as_str()).await {
-        Ok(Some(lock)) => lock,
-        Ok(None) => {
-            return Err(ReconcileError::LockContention(
-                identity.as_str().to_string(),
-                "PostgreSQL advisory lock held by another session".to_string(),
-            ));
+        Ok(crate::advisory::LockAttempt::Acquired(lock)) => {
+            // Progress on this database: any prior contention run has ended.
+            ctx.clear_lock_contention(identity.as_str());
+            lock
+        }
+        Ok(crate::advisory::LockAttempt::Contended { holder }) => {
+            // Contention is routine during multi-replica operation, so it is not
+            // raised to status. Time it on the operator's own clock and surface
+            // a Warning Event once the lock has been continuously held past the
+            // threshold by a session that is not one of our own replicas.
+            let db = identity.as_str();
+            if holder.as_ref().is_some_and(|h| h.is_self) {
+                // Held by one of the operator's own sessions (a sibling
+                // replica's reconcile): trusted progress, not a stuck lock.
+                ctx.clear_lock_contention(db);
+            } else if ctx.note_lock_contention(db) {
+                emit_lock_contention_event(ctx, resource, db, holder.as_ref()).await;
+            }
+            let reason = match &holder {
+                Some(h) => format!(
+                    "PostgreSQL advisory lock held by another session (pid {}, role {})",
+                    h.pid,
+                    h.role.as_deref().unwrap_or("unknown"),
+                ),
+                None => "PostgreSQL advisory lock held by another session".to_string(),
+            };
+            return Err(ReconcileError::LockContention(db.to_string(), reason));
         }
         Err(err) => {
             return Err(ReconcileError::SqlExec(err));
