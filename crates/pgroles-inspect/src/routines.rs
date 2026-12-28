@@ -7,6 +7,7 @@ use sqlx::PgPool;
 use crate::{InspectConfig, InspectError, RoutineResolutionFailure};
 
 const SQLSTATE_SYNTAX_ERROR: &str = "42601";
+const SQLSTATE_UNDEFINED_OBJECT: &str = "42704";
 
 #[derive(Default)]
 pub(crate) struct RoutineCatalog {
@@ -75,15 +76,50 @@ impl RoutineCatalog {
                 .get(&(schema.clone(), routine_base_name(name).to_string()))
                 .map(|found| found.iter().cloned().collect())
                 .unwrap_or_default();
+            // A signature the pinned lookup cannot resolve is retried with
+            // `public` on the path. PostgreSQL 16 reports that as a NULL result
+            // (`Ok(None)`); 15 instead raises undefined_object (42704) when a
+            // bare `public` argument type cannot be resolved under the pinned
+            // path. Both route into the same retry.
+            let retry = matches!(&resolved, Ok(None))
+                || matches!(&resolved, Err(error) if is_undefined_object(error));
             let failure = match resolved {
                 Ok(Some(canonical)) => {
                     aliases.insert(key, canonical);
                     continue;
                 }
-                Ok(None) if !name.ends_with(')') && !candidates.is_empty() => {
-                    RoutineResolutionFailure::Ambiguous
+                _ if retry => {
+                    // A routine signature generated before the operator pinned
+                    // search_path renders a `public` argument type without its
+                    // schema (`area(rvshape, integer)`), uses a built-in alias
+                    // such as `int`, or names an overload by its bare public type;
+                    // the pinned catalog renders the same type qualified, so the
+                    // first lookup cannot resolve the stored form. Retry the
+                    // lookup once with `public` on the path for that single
+                    // statement (see resolve_with_public_on_path). An error from
+                    // the retry itself (for example a genuinely undefined type)
+                    // surfaces below.
+                    match resolve_with_public_on_path(pool, schema, name).await {
+                        Ok(Some(canonical)) => {
+                            aliases.insert(key, canonical);
+                            continue;
+                        }
+                        Ok(None) if !name.ends_with(')') && !candidates.is_empty() => {
+                            RoutineResolutionFailure::Ambiguous
+                        }
+                        Ok(None) => RoutineResolutionFailure::Missing,
+                        Err(error) if is_syntax_error(&error) => {
+                            RoutineResolutionFailure::Unparseable
+                        }
+                        Err(source) => {
+                            return Err(InspectError::RoutineTarget {
+                                schema: schema.clone(),
+                                name: name.clone(),
+                                source,
+                            });
+                        }
+                    }
                 }
-                Ok(None) => RoutineResolutionFailure::Missing,
                 Err(error) if is_syntax_error(&error) => RoutineResolutionFailure::Unparseable,
                 Err(source) => {
                     return Err(InspectError::RoutineTarget {
@@ -92,6 +128,7 @@ impl RoutineCatalog {
                         source,
                     });
                 }
+                Ok(None) => unreachable!("Ok(None) routes into the retry above"),
             };
             unresolved.insert(
                 key,
@@ -181,10 +218,69 @@ impl RoutineCatalog {
     }
 }
 
+/// Resolve a routine signature the pinned search_path cannot, by retrying the
+/// lookup with `public` on the path for a single statement.
+///
+/// This recovers a signature generated before the path was pinned, where a
+/// `public` argument type was written without its schema (`area(rvshape, integer)`),
+/// a built-in alias such as `int` was used, or an overload was named by its bare
+/// public type. The retry runs in a transaction: `SET LOCAL search_path TO
+/// pg_catalog, public, pg_temp` keeps the change to that transaction, and only
+/// `pg_catalog.to_regprocedure` on a bound literal runs under it — no user-defined
+/// operators, and pg_catalog is first — so a planted look-alike has nothing to
+/// hook into. The canonical name for the resolved routine is then read back under
+/// the pinned path, so it matches the aliases built above. A database whose own
+/// default path adds another schema (for example `extensions`) is not consulted;
+/// a type from such a schema must still be named with its schema.
+async fn resolve_with_public_on_path(
+    pool: &PgPool,
+    schema: &str,
+    name: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    // Only a full signature (ending in `)`) has argument types to re-resolve.
+    // A bare name is handled by the caller as missing-or-ambiguous. Skipping it
+    // here also avoids PostgreSQL 15, where `to_regprocedure` on a name with no
+    // argument list raises a syntax error instead of returning NULL as 16 does.
+    if !name.ends_with(')') {
+        return Ok(None);
+    }
+    let qualified = qualified_function_name(schema, name);
+    let mut transaction = pool.begin().await?;
+    sqlx::query("SET LOCAL search_path TO pg_catalog, public, pg_temp")
+        .execute(&mut *transaction)
+        .await?;
+    let oid: Option<i64> = sqlx::query_scalar("SELECT pg_catalog.to_regprocedure($1)::oid::bigint")
+        .bind(&qualified)
+        .fetch_one(&mut *transaction)
+        .await?;
+    transaction.rollback().await?;
+    let Some(oid) = oid else {
+        return Ok(None);
+    };
+    sqlx::query_scalar(
+        r#"
+        SELECT p.proname || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')'
+        FROM pg_catalog.pg_proc p
+        WHERE p.oid = $1
+        "#,
+    )
+    .bind(oid)
+    .fetch_optional(pool)
+    .await
+}
+
 fn is_syntax_error(error: &sqlx::Error) -> bool {
     error
         .as_database_error()
         .and_then(|error| error.code())
         .as_deref()
         == Some(SQLSTATE_SYNTAX_ERROR)
+}
+
+fn is_undefined_object(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .as_deref()
+        == Some(SQLSTATE_UNDEFINED_OBJECT)
 }

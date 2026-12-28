@@ -2405,6 +2405,7 @@ async fn apply_scoped_memberships(
     let advisory_lock = crate::advisory::try_acquire(&pool, identity.as_str())
         .await
         .map_err(ReconcileError::from)?
+        .acquired()
         .ok_or_else(|| {
             ReconcileError::LockContention(
                 identity.as_str().to_string(),

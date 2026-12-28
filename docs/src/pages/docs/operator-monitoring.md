@@ -110,8 +110,10 @@ Each reconcile is one trace. Under its `reconcile` span, which records the objec
 `RUST_LOG` applies to spans too. These are `INFO` spans, so a level of `warn` turns
 off traces and the `reconcile` key. Add `pgroles_inspect=debug` for a span per
 inspection query group, and `kube_client=debug` for a span per Kubernetes API
-request. Log lines written inside a span are attached to it as events, so at `debug`
-a trace includes the redacted SQL. The query log of the database driver, `sqlx`, is
+request. Log lines written inside a span are attached to it as events. The Helm chart
+sets `pgroles_operator=debug`, so by default a trace includes the SQL pgroles runs,
+with role, schema and object names but with passwords redacted. Set `RUST_LOG=info` to
+leave it out; a statement that fails is still included. The query log of the database driver, `sqlx`, is
 left out of traces.
 
 `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` choose which traces are
