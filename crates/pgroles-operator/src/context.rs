@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -11,10 +10,11 @@ use kube::runtime::events::Recorder;
 use serde::{Deserialize, Serialize};
 
 use sha2::{Digest, Sha256};
-use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use sqlx::postgres::{PgPool, PgPoolOptions};
 use tokio::sync::{Mutex, RwLock};
 use tracing::Instrument;
 
+use crate::connection_url::parse_connection_url;
 use crate::crd::{ConnectionAuth, ConnectionSpec, GcpWorkloadIdentityAuth, SecretKeySelector};
 use crate::observability::OperatorObservability;
 use crate::plan::PlanRetention;
@@ -1016,6 +1016,11 @@ impl OperatorContext {
         // Create pool with explicit sizing. Reconciliation holds one dedicated
         // connection for PostgreSQL advisory locking and needs additional pool
         // capacity for inspection/apply queries.
+        let connect_options = parse_connection_url(&resolved.database_url).map_err(|error| {
+            ContextError::DatabaseConnect {
+                detail: error.to_string(),
+            }
+        })?;
         let set_role = resolved.set_role.clone();
         let pool = pool_options()
             .after_connect(move |conn, _meta| {
@@ -1046,7 +1051,7 @@ impl OperatorContext {
                     Ok(())
                 })
             })
-            .connect(&resolved.database_url)
+            .connect_with(connect_options)
             .await
             .map_err(|err| classify_pool_connect_error(resolved.set_role.as_deref(), err))?;
 
@@ -1146,7 +1151,7 @@ fn close_unreachable_pool(cached: Option<CachedPool>) {
 }
 
 fn database_target_from_url(database_url: &str) -> Result<(String, u16, String), String> {
-    let options = PgConnectOptions::from_str(database_url).map_err(|source| source.to_string())?;
+    let options = parse_connection_url(database_url).map_err(|error| error.to_string())?;
     Ok((
         options.get_host().to_ascii_lowercase(),
         options.get_port(),
@@ -1284,6 +1289,8 @@ mod tests {
     }
 
     use super::*;
+    use sqlx::postgres::PgConnectOptions;
+    use std::str::FromStr;
 
     struct StubTokenProvider {
         calls: std::sync::atomic::AtomicUsize,
