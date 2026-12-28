@@ -19,6 +19,7 @@ use pgroles_operator::controller_health::{
 use tracing::{info, warn};
 use tracing_subscriber::util::SubscriberInitExt;
 
+use pgroles_operator::allowed_hosts::AllowedHosts;
 use pgroles_operator::concurrency::ReconcileConcurrency;
 use pgroles_operator::context::{OperatorContext, request_client};
 use pgroles_operator::crd::{
@@ -222,6 +223,11 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    let allowed_hosts = AllowedHosts::from_env()?;
+    if let AllowedHosts::Restricted(hosts) = &allowed_hosts {
+        info!(?hosts, "database connections are restricted to these hosts");
+    }
+
     // Create the shared operator context.
     let ctx = Arc::new(
         OperatorContext::new_with_runtime_config(
@@ -232,7 +238,8 @@ async fn main() -> anyhow::Result<()> {
             watch_namespace.clone(),
         )
         .with_plan_retention(plan_retention)
-        .with_entitlement_denial_retention(entitlement_denial_retention),
+        .with_entitlement_denial_retention(entitlement_denial_retention)
+        .with_allowed_hosts(allowed_hosts),
     );
 
     // Watch all PostgresPolicy resources across all namespaces.

@@ -784,6 +784,7 @@ fn retry_class_for_reconcile_error(error: &ReconcileError) -> RetryClass {
             ContextError::SetRoleFailed { .. } => RetryClass::Slow,
             ContextError::EmptyResolvedValue { .. }
             | ContextError::InvalidDatabaseUrl { .. }
+            | ContextError::HostNotAllowed
             | ContextError::InvalidResolvedPort
             | ContextError::InvalidResolvedSslMode => RetryClass::Slow,
         },
@@ -4116,6 +4117,7 @@ impl ReconcileError {
                     "InvalidConnectionParams"
                 }
                 ContextError::InvalidResolvedSslMode => "InvalidConnectionParams",
+                ContextError::HostNotAllowed => "HostNotAllowed",
             },
             ReconcileError::Inspect(error) => match error {
                 pgroles_inspect::InspectError::ConflictingRoutineRules { .. } => "ValidationFailed",
@@ -5930,6 +5932,16 @@ mod tests {
             crate::context::ContextError::InvalidResolvedSslMode,
         )));
         assert_eq!(retry_class(&error), RetryClass::Slow);
+    }
+
+    #[test]
+    fn host_not_allowed_has_its_own_reason_and_retries_slowly() {
+        let error = ReconcileError::Context(Box::new(crate::context::ContextError::HostNotAllowed));
+        assert_eq!(error.reason(), "HostNotAllowed");
+        assert_eq!(
+            retry_class(&finalizer::Error::ApplyFailed(error)),
+            RetryClass::Slow
+        );
     }
 
     #[test]
