@@ -655,13 +655,17 @@ impl OperatorContext {
             database_target_from_url(&database_url)
                 .map_err(|detail| ContextError::InvalidDatabaseUrl { detail })?
         } else if let Some(ref params) = connection.params {
-            // Trim the same connection-target identifiers as the connect path
-            // (see resolve_connection_url_with_metadata), so the fingerprint
-            // and the connection agree on the target database.
+            // The fingerprint is a stable identity for the target, compared
+            // against the value stored when a grant was resolved. Unlike the
+            // connect path (see resolve_connection_url_with_metadata), it does
+            // NOT trim the resolved host and database. Trimming would change the
+            // fingerprint of a grant resolved by an earlier release, so a
+            // pre-existing temporary grant whose Secret held trailing whitespace
+            // would fail its "same target" check and never be revoked at expiry.
+            // Whitespace-only values are still rejected below.
             let host = self
                 .resolve_param(namespace, &params.host, &params.host_secret)
                 .await?
-                .map(|value| value.trim().to_string())
                 .ok_or_else(|| ContextError::EmptyResolvedValue {
                     field: "host".to_string(),
                 })?;
@@ -691,7 +695,6 @@ impl OperatorContext {
             let database = self
                 .resolve_param(namespace, &params.dbname, &params.dbname_secret)
                 .await?
-                .map(|value| value.trim().to_string())
                 .ok_or_else(|| ContextError::EmptyResolvedValue {
                     field: "dbname".to_string(),
                 })?;
@@ -1583,6 +1586,46 @@ mod tests {
         assert_ne!(
             original,
             database_target_fingerprint("other.example", 5432, "inventory")
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_fingerprint_does_not_trim_host_or_database() {
+        // An earlier release did not trim resolved connection identifiers before
+        // fingerprinting the target. The fingerprint must stay byte-identical to
+        // that, so a temporary grant resolved by that release — for example from
+        // a Secret whose value ends in a trailing newline — still matches its
+        // target at expiry and is revoked. Trimming here would collapse the
+        // newline, change the fingerprint, and silently orphan the grant.
+        let context = no_token_context();
+
+        let mut with_newline = password_connection("db.example", "inventory");
+        if let Some(params) = with_newline.params.as_mut() {
+            params.host = Some("db.example\n".to_string());
+            params.dbname = Some("inventory\n".to_string());
+        }
+
+        let fingerprint_with_newline = context
+            .resolve_database_target_fingerprint("default", &with_newline)
+            .await
+            .expect("fingerprint with trailing newline");
+        let fingerprint_trimmed = context
+            .resolve_database_target_fingerprint(
+                "default",
+                &password_connection("db.example", "inventory"),
+            )
+            .await
+            .expect("fingerprint without newline");
+
+        assert_ne!(
+            fingerprint_with_newline, fingerprint_trimmed,
+            "the fingerprint must distinguish an untrimmed value, not collapse it"
+        );
+        // It equals the fingerprint computed straight from the untrimmed values
+        // (host lower-cased), i.e. exactly what the earlier release stored.
+        assert_eq!(
+            fingerprint_with_newline,
+            database_target_fingerprint("db.example\n", 5432, "inventory\n")
         );
     }
 
