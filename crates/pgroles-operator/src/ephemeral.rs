@@ -2402,7 +2402,7 @@ async fn apply_scoped_memberships(
                 "in-process lock held by another reconcile".to_string(),
             )
         })?;
-    let advisory_lock = crate::advisory::try_acquire(&pool, identity.as_str())
+    let mut advisory_lock = crate::advisory::try_acquire(&pool, identity.as_str())
         .await
         .map_err(ReconcileError::from)?
         .acquired()
@@ -2421,6 +2421,7 @@ async fn apply_scoped_memberships(
         &target,
         ScopedDatabase {
             pool: &pool,
+            lock: &mut advisory_lock,
             lock_identity: identity.as_str(),
             target_fingerprint: &target_database_fingerprint,
         },
@@ -2432,6 +2433,7 @@ async fn apply_scoped_memberships(
 
 struct ScopedDatabase<'a> {
     pool: &'a sqlx::PgPool,
+    lock: &'a mut crate::advisory::AdvisoryLock,
     lock_identity: &'a str,
     target_fingerprint: &'a str,
 }
@@ -2706,6 +2708,7 @@ async fn apply_scoped_memberships_under_lock(
                 ));
             }
         }
+        database.lock.ensure_peer().await?;
         tx.commit().await?;
         Ok(count)
     }

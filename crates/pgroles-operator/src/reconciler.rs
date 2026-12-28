@@ -189,6 +189,12 @@ pub enum ReconcileError {
     #[error("lock contention on database \"{0}\": {1}")]
     LockContention(String, String),
 
+    #[error(
+        "the operator's login can no longer SET ROLE to the role it is using, so other operators \
+         have stopped waiting for it; the transaction was rolled back"
+    )]
+    LockStandingLost,
+
     #[error("Secret \"{secret}\" key \"{key}\" for role \"{role}\" password is empty")]
     EmptyPasswordSecret {
         role: String,
@@ -731,6 +737,7 @@ fn retry_class_for_reconcile_error(error: &ReconcileError) -> RetryClass {
             }
         }
         ReconcileError::LockContention(_, _) => RetryClass::LockContention,
+        ReconcileError::LockStandingLost => RetryClass::Transient,
         // The watch resyncs on its own, so this clears without operator action.
         ReconcileError::RequestIndexNotReady(_) => RetryClass::Transient,
         ReconcileError::PlanNameCollision(_) => RetryClass::Transient,
@@ -1374,7 +1381,7 @@ async fn reconcile_apply_inner(
     };
 
     // 6. Acquire PostgreSQL advisory lock for cross-replica safety.
-    let advisory_lock = match crate::advisory::try_acquire(&pool, identity.as_str()).await {
+    let mut advisory_lock = match crate::advisory::try_acquire(&pool, identity.as_str()).await {
         Ok(crate::advisory::LockAttempt::Acquired(lock)) => {
             // Progress on this database: any prior contention run has ended.
             ctx.clear_lock_contention(identity.as_str());
@@ -1414,6 +1421,7 @@ async fn reconcile_apply_inner(
         resource,
         ctx,
         &pool,
+        &mut advisory_lock,
         &manifest,
         &expanded,
         &desired,
@@ -1534,6 +1542,7 @@ async fn apply_under_lock(
     resource: &PostgresPolicy,
     ctx: &OperatorContext,
     pool: &sqlx::PgPool,
+    lock: &mut crate::advisory::AdvisoryLock,
     manifest: &pgroles_core::manifest::PolicyManifest,
     expanded: &pgroles_core::manifest::ExpandedManifest,
     desired: &pgroles_core::model::RoleGraph,
@@ -2119,8 +2128,15 @@ async fn apply_under_lock(
                     return Err(err);
                 }
 
-                match crate::plan::execute_plan(&ctx.kube_client, &plan, pool, &sql_ctx, &changes)
-                    .await
+                match crate::plan::execute_plan(
+                    &ctx.kube_client,
+                    &plan,
+                    pool,
+                    lock,
+                    &sql_ctx,
+                    &changes,
+                )
+                .await
                 {
                     Ok(()) => {
                         emit_plan_event(ctx, resource, &plan, PlanEventType::ApplySucceeded).await;
@@ -2558,6 +2574,7 @@ async fn apply_under_lock(
                             &ctx.kube_client,
                             &plan,
                             pool,
+                            lock,
                             &sql_ctx,
                             &changes,
                         )
@@ -4101,6 +4118,7 @@ impl ReconcileError {
             ReconcileError::ExecutorAuthority(_) => "ExecutorAuthority",
             ReconcileError::PlanDenied(_) => "PlanDenied",
             ReconcileError::LockContention(_, _) => "LockContention",
+            ReconcileError::LockStandingLost => "LockStandingLost",
             ReconcileError::RequestIndexNotReady(_) => "RequestIndexNotReady",
             ReconcileError::Context(context) => match context.as_ref() {
                 ContextError::SecretFetch { .. } => "SecretFetchFailed",

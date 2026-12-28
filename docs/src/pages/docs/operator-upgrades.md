@@ -47,7 +47,7 @@ helm upgrade pgroles-operator oci://ghcr.io/thepartly/charts/pgroles-operator \
 
 ## Moving from 0.18.2 to the next release
 
-- **Every operator process that manages a database must act as the same role there.** The reconcile lock now ignores sessions that are not pgroles, and it recognises pgroles by its database role. Check this if you run separate installs against one database, or patched the Deployment to run several replicas. Use the same login everywhere, or set the same `connection.params.setRole` on every policy for the database. A single replica needs no change, whichever logins its policies use.
+- **Every operator process that manages a database must act as the same role there.** The reconcile lock now ignores sessions that are not pgroles, and it recognises pgroles by its database role. Check this if you run separate installs against one database, or patched the Deployment to run several replicas. Use the same login everywhere, or set the same `connection.params.setRole` on every policy for the database. A single replica needs no change, whichever logins its policies use. When you rotate logins, remove the old one from the role only after every operator has moved to the new one.
 - **Use a dedicated role for `setRole`.** Any login that can `SET ROLE` to it can hold up reconciles, so application logins should not be members.
 - **Do not run the old and new versions side by side.** They normally wait for each other when they act as the same role, but not in every case. The chart's `Recreate` strategy already stops the old operator first.
 

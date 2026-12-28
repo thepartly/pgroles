@@ -22,6 +22,12 @@
 //! stronger operator. Two processes are sure to exclude each other only when they
 //! use the same login or both `SET ROLE` to the same role.
 //!
+//! A session keeps the role it is using after its login loses the right to it, but
+//! stops being a peer. The holder therefore checks its own standing with
+//! [`AdvisoryLock::ensure_peer`] just before it commits, and rolls back if a
+//! session that uses the role by right could have started without it. What is left
+//! is the moment between that check and the commit.
+//!
 //! The canonical key `hashtextextended('pgroles-reconcile:' ||
 //! current_database(), 0)` is the whole lock in releases up to 0.18. This session
 //! takes it as well, so an older operator waits for this one, and honours a peer
@@ -43,6 +49,8 @@ use rand::RngExt;
 use sqlx::pool::PoolConnection;
 use sqlx::{Connection, PgConnection, PgPool, Postgres};
 use tracing::Instrument;
+
+use crate::reconciler::ReconcileError;
 
 /// First key of the announcement locks: `pgro` in ASCII.
 const ANNOUNCE_CLASS: i32 = 0x7067_726f;
@@ -243,7 +251,7 @@ impl AdvisoryLock {
         // Until this succeeds `self.conn` stays set, so a failure or a cancelled
         // release falls through to `Drop`, which closes the session instead of
         // returning it to the pool with locks held.
-        match sqlx::query("SELECT pg_advisory_unlock_all()")
+        match sqlx::raw_sql("SELECT pg_advisory_unlock_all(); RESET idle_session_timeout")
             .execute(&mut **conn)
             .await
         {
@@ -322,11 +330,6 @@ pub async fn try_acquire(
         return Ok(contended(holders, database_identity));
     }
 
-    // A database's owner can set this timeout, and the lock's connection is idle
-    // for the whole reconcile.
-    sqlx::query("SET idle_session_timeout = 0")
-        .execute(&mut *conn)
-        .await?;
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *conn)
         .await?;
@@ -338,6 +341,11 @@ pub async fn try_acquire(
         nonce: 0,
         conn: Some(conn),
     };
+    // A database's owner can set this timeout, and the lock's connection is idle
+    // for most of the reconcile. `release` puts it back.
+    sqlx::query("SET idle_session_timeout = 0")
+        .execute(lock.session())
+        .await?;
     lock.announce().await?;
 
     let mut canonical = false;
@@ -390,6 +398,27 @@ fn contended(mut holders: Holders, database_identity: &str) -> LockAttempt {
 }
 
 impl AdvisoryLock {
+    /// Fail unless other operators still have to wait for this lock.
+    ///
+    /// Call it as the last step before committing. It runs on the lock's own
+    /// connection, so it also fails if that connection, and the lock with it, has
+    /// gone. Being outside the caller's transaction, it does not see a membership
+    /// change that transaction is about to make, which may be the operator's own.
+    pub async fn ensure_peer(&mut self) -> Result<(), ReconcileError> {
+        let is_peer: bool = sqlx::query_scalar(
+            "SELECT pg_has_role(session_user, current_user, \
+                 CASE WHEN current_setting('server_version_num')::int >= 160000 \
+                      THEN 'SET' ELSE 'MEMBER' END)",
+        )
+        .fetch_one(self.session())
+        .await?;
+        if is_peer {
+            Ok(())
+        } else {
+            Err(ReconcileError::LockStandingLost)
+        }
+    }
+
     fn session(&mut self) -> &mut PgConnection {
         self.conn
             .as_mut()
