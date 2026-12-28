@@ -13,7 +13,7 @@ use sqlx::postgres::PgConnectOptions;
 /// from its own workload identity. The allowlist lets whoever runs the operator
 /// decide which hosts can receive one, whichever policy asks.
 ///
-/// Matching is an exact, case-insensitive comparison. There is no wildcard or
+/// Names are compared exactly, ignoring case, and IP addresses by value. There is no wildcard or
 /// suffix matching, which is easy to widen by accident.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum AllowedHosts {
@@ -51,7 +51,7 @@ impl AllowedHosts {
             // would otherwise only show up as policies that cannot connect.
             let is_name = host
                 .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
             if !is_name && host.parse::<IpAddr>().is_err() {
                 return Err(AllowedHostsConfigError::NotAHost {
                     variable: Self::ENV,
@@ -87,12 +87,17 @@ impl AllowedHosts {
     }
 }
 
-/// Lowercase, and without the brackets a URL puts around an IPv6 address.
+/// One spelling for each host: names in lowercase, and IP addresses in their
+/// canonical form, without the brackets a URL puts around IPv6.
 fn normalize(host: &str) -> String {
-    host.strip_prefix('[')
+    let host = host
+        .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host)
-        .to_ascii_lowercase()
+        .unwrap_or(host);
+    match host.parse::<IpAddr>() {
+        Ok(address) => address.to_canonical().to_string(),
+        Err(_) => host.to_ascii_lowercase(),
+    }
 }
 
 /// Whether the parsed options carry a `hostaddr`. The driver has no accessor
@@ -115,7 +120,7 @@ pub enum AllowedHostsConfigError {
     #[error("{variable} is set but names no host; unset it to allow every host")]
     Empty { variable: &'static str },
     #[error(
-        "{variable} entry {entry:?} is not a host name or IP address; ports and wildcards are not supported"
+        "{variable} entry {entry:?} is not an ASCII host name or IP address; ports and wildcards are not supported"
     )]
     NotAHost {
         variable: &'static str,
@@ -156,6 +161,7 @@ mod tests {
             "*.internal",
             "db.internal, postgres://other",
             "db one",
+            "münchen.internal",
         ] {
             assert!(
                 matches!(
@@ -195,8 +201,10 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_matches_with_or_without_brackets() {
-        for allowed in ["fd00::7", "[FD00::7]"] {
+    fn ip_addresses_match_however_they_are_written() {
+        assert!(permits("::ffff:10.0.0.7", "postgres://u@10.0.0.7/app"));
+        assert!(permits("10.0.0.7", "postgres://u@[::ffff:10.0.0.7]/app"));
+        for allowed in ["fd00::7", "[FD00::7]", "FD00::0007", "fd00:0:0:0:0:0:0:7"] {
             assert!(permits(allowed, "postgres://u@[fd00::7]:5432/app"));
             assert!(!permits(allowed, "postgres://u@[fd00::8]:5432/app"));
         }

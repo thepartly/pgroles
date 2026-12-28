@@ -1223,7 +1223,7 @@ pub enum ContextError {
     // The host can come from a Secret the policy author cannot read, so it is
     // not named.
     #[error(
-        "the connection's host is not in the operator's allowed hosts, or the connection URL sets hostaddr or a Unix socket"
+        "the connection's host is not in the operator's allowed hosts, or the connection uses a Unix socket or hostaddr (from its URL, or PGHOSTADDR on the operator)"
     )]
     HostNotAllowed,
 
