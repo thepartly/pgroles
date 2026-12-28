@@ -118,6 +118,9 @@ operator:
     #   value: 24h
     # - name: EPHEMERAL_ACCESS_MAX_PENDING_TTL
     #   value: 1h
+    # Hosts policies may connect to. Unset allows every host.
+    # - name: PGROLES_ALLOWED_HOSTS
+    #   value: "db.internal,reader.db.internal"
     # - name: RECONCILE_CONCURRENCY
     #   value: "1"
     # - name: PLAN_RETENTION_APPLIED

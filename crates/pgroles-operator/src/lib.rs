@@ -4,8 +4,10 @@
 //! grants, default privileges, and memberships against live databases.
 
 pub mod advisory;
+pub mod allowed_hosts;
 pub mod candidate;
 pub mod concurrency;
+mod connection_url;
 pub mod context;
 pub mod controller_health;
 pub mod crd;

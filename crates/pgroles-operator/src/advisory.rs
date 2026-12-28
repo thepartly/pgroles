@@ -142,8 +142,8 @@ pub(crate) fn sanitize_identifier(raw: &str) -> String {
 /// row is left out instead: that session connected or left between the two reads
 /// and may be a peer, so the caller has to look again.
 ///
-/// Before PostgreSQL 16, which
-/// introduced the `SET` option, any member could `SET ROLE`.
+/// Before PostgreSQL 16, which introduced the `SET` option, any member could
+/// `SET ROLE`.
 const HOLDERS_SQL: &str = "\
     WITH me AS ( \
         SELECT d.oid AS db, \
