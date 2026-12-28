@@ -35,8 +35,12 @@ pub const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// database owner) can plant a look-alike — an `||(name, name)` operator, say —
 /// that then runs inside the operator's privileged session. Pinning the path to
 /// `pg_catalog` (with `pg_temp` after it, never before) makes those names
-/// resolve only to the built-ins. Managed objects are always named
-/// schema-qualified, so a well-formed policy resolves unchanged.
+/// resolve only to the built-ins. Managed objects are named schema-qualified, so
+/// the object a grant targets is unchanged. A routine signature generated before
+/// the path was pinned can still carry an unqualified `public` argument type
+/// (`area(rvshape, integer)`); the catalog now renders the same type qualified,
+/// so the resolver matches the stored form on argument types with any schema
+/// stripped (see `RoutineCatalog::read`), resolving only on a unique match.
 pub(crate) const PIN_SEARCH_PATH_SQL: &str = "SET search_path TO pg_catalog, pg_temp";
 
 /// Bound how long a reconcile statement waits to acquire a lock.
@@ -168,6 +172,16 @@ fn wrap_set_role_failure(role: &str, source: sqlx::Error) -> sqlx::Error {
 /// its SQLSTATE and a `Configuration` error (which can echo the built URL, and
 /// so the embedded credentials) to a fixed description. Transport and pool
 /// errors carry no such identifier, so their own text is kept for diagnosis.
+/// A ` (SQLSTATE XXXXX)` suffix for a database error, or an empty string when the
+/// error carries no SQLSTATE. The code is a fixed PostgreSQL error class, so it is
+/// safe to show in a status message; the error's own text is not.
+fn sqlstate_suffix(err: &sqlx::Error) -> String {
+    match err.as_database_error().and_then(|db| db.code()) {
+        Some(code) => format!(" (SQLSTATE {code})"),
+        None => String::new(),
+    }
+}
+
 fn redact_connect_error(err: &sqlx::Error) -> String {
     match err {
         sqlx::Error::Database(db) => match db.code() {
@@ -1140,10 +1154,11 @@ pub enum ContextError {
     #[error("failed to connect to database: {detail}")]
     DatabaseConnect { detail: String },
 
-    // The underlying error quotes the role being set and so is kept out of
-    // Display (it reaches policy status); it remains available as the error
-    // source for operator-side diagnosis.
-    #[error("failed to apply SET ROLE \"{role}\" on pooled connection")]
+    // The role is not Secret-derived, so it is shown; the SQLSTATE is appended
+    // for diagnosis (it is a fixed PostgreSQL error class, never a Secret value),
+    // while the underlying error text — which could quote more than the SQLSTATE —
+    // is kept out of Display and remains available as the error source.
+    #[error("failed to apply SET ROLE \"{role}\" on pooled connection{}", sqlstate_suffix(.source))]
     SetRoleFailed {
         role: String,
         #[source]
@@ -1633,8 +1648,9 @@ mod tests {
         };
         assert!(e.to_string().contains("SQLSTATE 28P01"));
 
-        // SetRoleFailed keeps its source for diagnosis but never in Display,
-        // which reaches policy status.
+        // SetRoleFailed shows the role and (when present) the SQLSTATE, but never
+        // the source's own text, which reaches policy status. A Protocol error
+        // carries no SQLSTATE, so the suffix stays empty here.
         let role_err = ContextError::SetRoleFailed {
             role: "app".to_string(),
             source: sqlx::Error::Protocol("LEAK_SENTINEL_VALUE".to_string()),
@@ -1642,6 +1658,7 @@ mod tests {
         let shown = role_err.to_string();
         assert!(shown.contains("SET ROLE \"app\""));
         assert!(!shown.contains("LEAK_SENTINEL_VALUE"));
+        assert_eq!(sqlstate_suffix(&sqlx::Error::Protocol("x".into())), "");
     }
 
     #[tokio::test]
@@ -1682,9 +1699,100 @@ mod tests {
             "expected a redacted SQLSTATE message, got: {redacted}"
         );
 
-        // And the full classified error that reaches status carries nothing more.
+        // And the full classified error that reaches status carries nothing
+        // more, through any rendering a sink might use.
         let classified = classify_pool_connect_error(None, err);
-        assert!(!classified.to_string().contains(SENTINEL));
+        assert!(
+            !classified.to_string().contains(SENTINEL),
+            "Display leaked it"
+        );
+        assert!(
+            !format!("{classified:?}").contains(SENTINEL),
+            "Debug (`{{:?}}`) leaked it"
+        );
+        assert!(
+            !format!("{classified:#}").contains(SENTINEL),
+            "alternate Display (`{{:#}}`) leaked it"
+        );
+        // Walk the error source chain the way a `&dyn Error` log field would.
+        let mut source = std::error::Error::source(&classified);
+        while let Some(err) = source {
+            assert!(
+                !err.to_string().contains(SENTINEL),
+                "an error in the source chain leaked it: {err}"
+            );
+            source = err.source();
+        }
+
+        // Capture what a tracing subscriber actually writes, including the
+        // `&dyn Error` field form that records the source chain.
+        #[derive(Clone)]
+        struct BufWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = BufWriter(sink.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(error = %classified, "reconcile failed");
+            tracing::error!(error = ?classified, "reconcile failed (debug)");
+            tracing::error!(
+                error = &classified as &dyn std::error::Error,
+                "reconcile failed (dyn error)"
+            );
+        });
+        let logged = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logged.contains(SENTINEL),
+            "tracing output leaked the username: {logged}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore] // needs a live PostgreSQL (DATABASE_URL)
+    async fn pool_path_connect_failure_is_redacted_in_status() {
+        // The real reconcile connect path: a username resolved from a Secret
+        // is wrong, so PostgreSQL answers 28P01 quoting it. That SQLSTATE is
+        // non-transient, so sqlx returns the database error directly (it is not
+        // retried into a `PoolTimedOut`), and its Display is what reaches
+        // `status.conditions`. On an unpatched build this would read
+        // `... password authentication failed for user "POOLSENTINEL"`; here it
+        // must carry only the SQLSTATE.
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let opts = PgConnectOptions::from_str(&url).unwrap();
+        let spec: crate::crd::ConnectionSpec = serde_yaml::from_str(&format!(
+            "params:\n  host: {}\n  port: {}\n  dbname: postgres\n  username: POOLSENTINEL\n  password: wrongpw\n",
+            opts.get_host(),
+            opts.get_port()
+        ))
+        .unwrap();
+        let ctx = context_with_provider(Arc::new(StubTokenProvider {
+            calls: 0.into(),
+            fail: false,
+        }));
+        let err = ctx
+            .get_or_create_pool("default", &spec)
+            .await
+            .expect_err("bad credentials must fail");
+        let message = err.to_string();
+        assert!(
+            !message.contains("POOLSENTINEL"),
+            "pool-path connect error leaked the Secret-derivable username: {message}"
+        );
+        assert!(
+            message.contains("SQLSTATE"),
+            "expected a redacted SQLSTATE message, got: {message}"
+        );
     }
 
     #[tokio::test]
