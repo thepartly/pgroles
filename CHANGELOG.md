@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
-- **The operator now exports traces wherever `OTEL_EXPORTER_OTLP_ENDPOINT` is set.** Set `OTEL_TRACES_EXPORTER=none` if your Collector has no traces pipeline.
+- **The operator now exports traces wherever `OTEL_EXPORTER_OTLP_ENDPOINT` is set.** Set `OTEL_TRACES_EXPORTER=none` if your Collector has no traces pipeline. With the Helm chart's default `RUST_LOG`, traces include the SQL pgroles runs, with passwords redacted.
 - **Some operator log lines changed.** A failed reconcile was logged two to four times and is now one `reconcile failed` line at `ERROR`. Waiting for a database lock, or for temporary access to be revoked, is `reconcile deferred` at `INFO` and no longer an error. The requeue lines are at `INFO` and leave out the error. Check any alert that matches the old lines.
 
 ### Added
