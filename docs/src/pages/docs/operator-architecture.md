@@ -119,7 +119,17 @@ Detection has three limits:
 Reconciliation is serialized per database target in two layers:
 
 1. in-process locking to prevent concurrent reconciles in one operator replica
-2. PostgreSQL advisory locking to prevent concurrent reconciles across replicas. The key is computed on the server from `current_database()`, so every policy reaching the database contends on it, whichever Secret or namespace it connects through
+2. PostgreSQL advisory locking to prevent concurrent reconciles across replicas. The lock belongs to the connected database, whichever address or Secret a policy reaches it through
+
+PostgreSQL lets any login take an advisory lock, so the operator checks who holds it. It waits for a session that:
+
+- uses the same login
+- uses a login that can `SET ROLE` to the role the operator acts as, which includes superusers
+- belongs to the same operator process
+
+It ignores any other holder and logs a warning naming it.
+
+Separate operators that manage one database must therefore share an identity to exclude each other. Connect them with the same login, or grant one executor role to each login and set it as `connection.params.setRole`.
 
 This is the core safety boundary for production use. It ensures one database target has one active inspect/diff/apply cycle at a time.
 

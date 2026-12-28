@@ -45,6 +45,11 @@ helm upgrade pgroles-operator oci://ghcr.io/thepartly/charts/pgroles-operator \
   --version "$VERSION" --namespace pgroles-system --values values.yaml --wait
 ```
 
+## Moving from 0.18.1 to the next release
+
+- **Operators that share a database must share a database identity.** The reconcile lock now ignores sessions that are not pgroles. If separate operators manage one database with unrelated logins, they no longer exclude each other. Use the same login for both, or grant one executor role to each and set it as `connection.params.setRole`. A single operator needs no change, whichever logins its policies use.
+- **An older operator and this one still wait for each other** during a rollout, provided they share an identity.
+
 ## Moving from 0.18.0 to 0.18.1
 
 A security and observability patch. There are no CRD or API changes, so upgrade

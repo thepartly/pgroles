@@ -105,8 +105,8 @@ recorded edge with RESTRICT. pgroles never adds CASCADE or escalates privileges.
 SQL execution remains transactional, and an authority path consumed by an earlier
 reduction cannot authorize a later operation. External catalog writers do not
 honor pgroles's advisory lock: a change after the final preflight remains a race,
-especially because GRANT can upsert a newly appearing tuple. Coordinate those
-writers with the same lock or quiesce them during apply.
+especially because GRANT can upsert a newly appearing tuple. Quiesce those
+writers during apply.
 
 ## Convergent behavior
 

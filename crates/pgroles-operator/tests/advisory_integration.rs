@@ -1,4 +1,4 @@
-//! Integration test for the canonical (server-side) advisory lock key.
+//! Integration tests for the per-database reconcile lock.
 //!
 //! Run with a live PostgreSQL:
 //!
@@ -201,68 +201,244 @@ async fn contention_describes_the_holder() {
     held.release().await;
 }
 
-/// A holder connected as a *different* role is not flagged as the operator's
-/// own session, so the reconciler would time it toward a contention Event
-/// rather than treating it as a sibling replica's progress.
+/// A peer that logged in as someone else, here a superuser, holds the lock but is
+/// not flagged as the operator's own session, so the reconciler times it toward
+/// a contention Event rather than treating it as a sibling replica's progress.
 #[tokio::test]
 #[ignore]
-async fn contention_from_a_foreign_role_is_not_flagged_self() {
-    use sqlx::postgres::PgConnectOptions;
-    use std::str::FromStr;
-
+async fn a_peer_with_another_login_is_not_flagged_self() {
     let _serial = ONE_AT_A_TIME.lock().await;
+    let admin = PgPool::connect(&database_url()).await.expect("admin");
+    run(&admin, ROLES_SQL).await;
+    let mut session = admin.acquire().await.expect("superuser session");
+    sqlx::query(CANONICAL_LOCK)
+        .execute(&mut *session)
+        .await
+        .expect("superuser lock");
 
-    let admin = PgPool::connect(&database_url())
-        .await
-        .expect("failed to connect the admin pool");
-    sqlx::query("DROP ROLE IF EXISTS pgroles_lock_intruder")
-        .execute(&admin)
-        .await
-        .expect("drop role");
-    sqlx::query("CREATE ROLE pgroles_lock_intruder LOGIN PASSWORD 'intruderpw'")
-        .execute(&admin)
-        .await
-        .expect("create role");
-
-    // The holder takes the lock as the default (admin) role.
-    let holder = advisory::try_acquire(&admin, "ns/holder/KEY")
-        .await
-        .expect("advisory acquire must not error")
-        .acquired()
-        .expect("first acquire must succeed");
-
-    // The observer connects as the foreign role and contends.
-    let intruder_opts = PgConnectOptions::from_str(&database_url())
-        .expect("parse DATABASE_URL")
-        .username("pgroles_lock_intruder")
-        .password("intruderpw");
-    let intruder = PgPool::connect_with(intruder_opts)
-        .await
-        .expect("failed to connect the intruder pool");
-
-    match advisory::try_acquire(&intruder, "ns/intruder/KEY")
+    let operator = pool_as("lk_exec").await;
+    match advisory::try_acquire(&operator, "ns/operator/KEY")
         .await
         .expect("advisory acquire must not error")
     {
         advisory::LockAttempt::Contended {
             holder: Some(found),
         } => {
-            assert!(found.pid > 0, "the holder's pid should be identified");
-            assert!(
-                !found.is_self,
-                "a holder connected as a different role must not be flagged as self"
-            );
+            assert_eq!(found.role.as_deref(), Some("postgres"));
+            assert!(!found.is_self);
         }
-        advisory::LockAttempt::Contended { holder: None } => {
-            panic!("expected a holder description for the contended lock")
-        }
-        advisory::LockAttempt::Acquired(_) => panic!("observer must not acquire a held lock"),
+        _ => panic!("a superuser holding the canonical key is a peer"),
     }
+}
 
-    holder.release().await;
-    drop(intruder);
-    sqlx::query("DROP ROLE IF EXISTS pgroles_lock_intruder")
-        .execute(&admin)
+async fn pool_as(user: &str) -> PgPool {
+    use sqlx::postgres::PgConnectOptions;
+    use std::str::FromStr;
+    let options = PgConnectOptions::from_str(&database_url())
+        .expect("parse DATABASE_URL")
+        .username(user)
+        .password("pw");
+    PgPool::connect_with(options)
         .await
-        .expect("cleanup role");
+        .expect("connect as role")
+}
+
+async fn run(pool: &PgPool, sql: &'static str) {
+    sqlx::raw_sql(sql).execute(pool).await.expect(sql);
+}
+
+const CANONICAL_LOCK: &str = "SELECT pg_try_advisory_lock(\
+    hashtextextended('pgroles-reconcile:' || current_database(), 0))";
+
+const ROLES_SQL: &str = "
+    DROP ROLE IF EXISTS lk_login; DROP ROLE IF EXISTS lk_other; DROP ROLE IF EXISTS lk_mallory;
+    DROP ROLE IF EXISTS lk_exec;
+    CREATE ROLE lk_exec LOGIN CREATEROLE PASSWORD 'pw';
+    CREATE ROLE lk_login LOGIN PASSWORD 'pw'; GRANT lk_exec TO lk_login;
+    CREATE ROLE lk_other LOGIN CREATEROLE PASSWORD 'pw';
+    CREATE ROLE lk_mallory LOGIN PASSWORD 'pw'; GRANT lk_mallory TO lk_exec WITH ADMIN OPTION;";
+
+/// A login that is not a peer cannot stop a reconcile, whichever locks it
+/// holds, including after its role is dropped underneath it.
+#[tokio::test]
+#[ignore]
+async fn a_foreign_login_cannot_block_the_lock() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let admin = PgPool::connect(&database_url()).await.expect("admin");
+    run(&admin, ROLES_SQL).await;
+    let operator = pool_as("lk_exec").await;
+
+    for user in ["lk_mallory", "lk_other"] {
+        let hostile = pool_as(user).await;
+        let mut session = hostile.acquire().await.expect("hostile session");
+        let held: bool = sqlx::query_scalar(CANONICAL_LOCK)
+            .fetch_one(&mut *session)
+            .await
+            .expect("hostile lock");
+        assert!(
+            held,
+            "precondition: the hostile login holds the canonical key"
+        );
+        sqlx::query("SELECT pg_advisory_lock(1885827695, g) FROM generate_series(1, 200) g")
+            .execute(&mut *session)
+            .await
+            .expect("hostile announcements");
+
+        let lock = advisory::try_acquire(&operator, "ns/operator/KEY")
+            .await
+            .expect("acquire")
+            .acquired()
+            .expect("a non-peer must be ignored");
+        // The lock still excludes a real peer while the hostile login holds on.
+        assert!(
+            advisory::try_acquire(&operator, "ns/peer/KEY")
+                .await
+                .expect("acquire")
+                .acquired()
+                .is_none()
+        );
+        lock.release().await;
+
+        if user == "lk_mallory" {
+            run(&admin, "DROP ROLE lk_mallory").await;
+            advisory::try_acquire(&operator, "ns/operator/KEY")
+                .await
+                .expect("a dropped login must not make the check fail")
+                .acquired()
+                .expect("a dropped login must be ignored")
+                .release()
+                .await;
+        }
+    }
+}
+
+/// Peers exclude each other even when a hostile login keeps the canonical key
+/// from both, through one login, through `SET ROLE`, and under heavy churn.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn peers_never_overlap_under_attack() {
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use std::str::FromStr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::time::{Duration, Instant};
+
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let admin = PgPool::connect(&database_url()).await.expect("admin");
+    run(&admin, ROLES_SQL).await;
+    let hostile = pool_as("lk_mallory").await;
+    let mut session = hostile.acquire().await.expect("hostile session");
+    sqlx::query(CANONICAL_LOCK)
+        .execute(&mut *session)
+        .await
+        .expect("hostile lock");
+
+    let inside = Arc::new(AtomicUsize::new(0));
+    let acquired = Arc::new(AtomicUsize::new(0));
+    let stop = Instant::now() + Duration::from_secs(8);
+    let mut tasks = Vec::new();
+    for i in 0..6 {
+        let (inside, acquired) = (inside.clone(), acquired.clone());
+        let user = if i % 2 == 0 { "lk_exec" } else { "lk_login" };
+        let options = PgConnectOptions::from_str(&database_url())
+            .unwrap()
+            .username(user)
+            .password("pw")
+            .options([("role", "lk_exec")]);
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        tasks.push(tokio::spawn(async move {
+            while Instant::now() < stop {
+                if let Some(lock) = advisory::try_acquire(&pool, "ns/x/KEY")
+                    .await
+                    .unwrap()
+                    .acquired()
+                {
+                    assert_eq!(inside.fetch_add(1, SeqCst), 0, "two peers hold the lock");
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                    inside.fetch_sub(1, SeqCst);
+                    acquired.fetch_add(1, SeqCst);
+                    lock.release().await;
+                }
+                tokio::time::sleep(Duration::from_millis(rand::random_range(5..40))).await;
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.expect("worker");
+    }
+    println!("acquired {} times", acquired.load(SeqCst));
+    assert!(
+        acquired.load(SeqCst) > 20,
+        "peers must keep making progress"
+    );
+}
+
+/// An operator from before this protocol only knows the canonical key.
+#[tokio::test]
+#[ignore]
+async fn older_operators_and_this_one_exclude_each_other() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let admin = PgPool::connect(&database_url()).await.expect("admin");
+    run(&admin, ROLES_SQL).await;
+    let (new, old) = (pool_as("lk_exec").await, pool_as("lk_exec").await);
+    let mut old_session = old.acquire().await.expect("old session");
+
+    let lock = advisory::try_acquire(&new, "new")
+        .await
+        .unwrap()
+        .acquired()
+        .expect("free");
+    let old_got: bool = sqlx::query_scalar(CANONICAL_LOCK)
+        .fetch_one(&mut *old_session)
+        .await
+        .unwrap();
+    assert!(!old_got, "the old operator must wait for the new one");
+    lock.release().await;
+    let old_got: bool = sqlx::query_scalar(CANONICAL_LOCK)
+        .fetch_one(&mut *old_session)
+        .await
+        .unwrap();
+    assert!(old_got);
+    assert!(
+        advisory::try_acquire(&new, "new")
+            .await
+            .unwrap()
+            .acquired()
+            .is_none(),
+        "the new operator must wait for the old one"
+    );
+}
+
+/// Two unrelated logins used by one operator process still exclude each other.
+#[tokio::test]
+#[ignore]
+async fn one_process_excludes_itself_across_unrelated_logins() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let admin = PgPool::connect(&database_url()).await.expect("admin");
+    run(&admin, ROLES_SQL).await;
+    let (a, b) = (pool_as("lk_exec").await, pool_as("lk_other").await);
+    let lock = advisory::try_acquire(&a, "a")
+        .await
+        .unwrap()
+        .acquired()
+        .expect("free");
+    assert!(
+        advisory::try_acquire(&b, "b")
+            .await
+            .unwrap()
+            .acquired()
+            .is_none()
+    );
+    lock.release().await;
+    advisory::try_acquire(&b, "b")
+        .await
+        .unwrap()
+        .acquired()
+        .expect("free again")
+        .release()
+        .await;
 }

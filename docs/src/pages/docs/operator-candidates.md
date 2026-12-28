@@ -509,8 +509,8 @@ explicit about it:
 
 - **Credentials and connection settings come from the override**, not the
   parent. The referenced Secret must carry credentials for the destination.
-- **Locking follows the target.** The advisory lock key is derived
-  server-side from the connected database itself (`current_database()`), so
+- **Locking follows the target.** The advisory lock belongs to the
+  connected database itself, so
   differently-named Secrets or aliases of the same database contend on the
   same lock. An override that merely aliases the parent's own database is
   detected and shares the parent's lock hold; a genuinely different database

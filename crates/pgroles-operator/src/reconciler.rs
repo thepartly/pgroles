@@ -9,7 +9,8 @@
 //! 1. **In-process lock** — [`OperatorContext::try_lock_database`] prevents
 //!    concurrent reconciles within the same operator replica.
 //! 2. **PostgreSQL advisory lock** — [`crate::advisory::try_acquire`] prevents
-//!    concurrent operations across multiple operator replicas.
+//!    concurrent operations across operator processes that share a database
+//!    identity.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

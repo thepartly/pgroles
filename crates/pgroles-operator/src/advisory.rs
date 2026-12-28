@@ -1,34 +1,62 @@
 //! PostgreSQL advisory locking for cross-replica reconciliation safety.
 //!
-//! Uses `pg_try_advisory_lock` / `pg_advisory_unlock` to prevent concurrent
-//! inspect/diff/apply cycles against the same database, even when multiple
-//! operator replicas are running.
+//! PostgreSQL lets any login take any advisory lock, so holding one proves
+//! nothing about who holds it. What a session cannot choose is the login it
+//! authenticated as, which `pg_stat_activity` shows to every role. The lock is
+//! therefore a two-step protocol in which only *peers* count:
 //!
-//! The lock key is computed **server-side**, on the very connection that will
-//! take the lock:
+//! 1. **Announce.** Take an advisory lock on `(ANNOUNCE_CLASS, nonce)`, where
+//!    the nonce is random, so no one can occupy it in advance.
+//! 2. **Check.** Read `pg_locks` for other announcements and yield to any held
+//!    by a peer. Announcements by anyone else are ignored.
 //!
-//! ```sql
-//! SELECT hashtextextended('pgroles-reconcile:' || current_database(), 0)
-//! ```
+//! Announcing strictly before checking is what makes this exclusive: of two
+//! sessions that both announce, the later one to announce must see the earlier.
+//! Reversing the steps lets both see nothing and both proceed.
 //!
-//! Server-side keying is what makes the key canonical. A client-side key
-//! derived from how the operator *names* a database (Secret coordinates,
-//! hostnames, connection strings) would give the same physical database a
-//! different key for every alias — two Secrets pointing at one database, a
-//! CNAME versus the raw host, a pooler in front of the server — and each
-//! alias would sail past the others' locks. `current_database()` is evaluated
-//! by the server itself, so any two sessions connected to the same database
-//! compute the same key regardless of the client-side path that got them
-//! there, and they contend on the same lock.
+//! A peer is a session that acts as the same database role as this one: the same
+//! login, a login that can `SET ROLE` to the role this session is using, or
+//! another connection of this process. Superusers can `SET ROLE` to anything,
+//! so they count too. Two processes that use unrelated logins for one database
+//! are not peers and do not exclude each other.
 //!
-//! Session-level advisory locks are bound to the connection that acquired
-//! them, so this module checks out a dedicated [`PoolConnection`] and holds it
-//! for the lifetime of the lock. Key computation, acquire, and release all
-//! execute on that same underlying database session.
+//! The canonical key `hashtextextended('pgroles-reconcile:' ||
+//! current_database(), 0)` is the whole lock in releases up to 0.18. It is still
+//! taken when free, so an older operator waits for this one, and a peer holding
+//! it is honoured, so this one waits for an older operator. A non-peer holding
+//! it is ignored.
+//!
+//! `pg_locks.database` scopes both locks to the connected database, whatever
+//! name or address the client reached it by.
+//!
+//! Session-level advisory locks belong to the connection that took them, so the
+//! lock keeps a dedicated [`PoolConnection`] for its lifetime.
 
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+
+use rand::RngExt;
 use sqlx::pool::PoolConnection;
 use sqlx::{Connection, PgConnection, PgPool, Postgres};
 use tracing::Instrument;
+
+/// First key of the announcement locks: `pgro` in ASCII.
+const ANNOUNCE_CLASS: i32 = 0x7067_726f;
+
+/// How often to look again when a peer announced at the same moment, and how
+/// long to wait between looks. The session with the lowest pid waits and the
+/// others withdraw, so simultaneous attempts do not all fail.
+const TIE_BREAK_CHECKS: u32 = 5;
+const TIE_BREAK_WAIT: Duration = Duration::from_millis(20);
+
+/// Announcements held by this process, as `(backend pid, nonce)`.
+///
+/// One operator can reach a database through Secrets with unrelated logins.
+/// PostgreSQL cannot tell that those sessions belong together, so the process
+/// recognises its own. The pid is part of the entry because nonces are readable
+/// in `pg_locks`, and another login could copy one.
+static OWN_ANNOUNCEMENTS: LazyLock<Mutex<HashSet<(i32, i32)>>> = LazyLock::new(Default::default);
 
 /// A held advisory lock that must be explicitly released.
 ///
@@ -36,7 +64,8 @@ use tracing::Instrument;
 /// always run on the same PostgreSQL session (advisory locks are
 /// session-scoped).
 pub struct AdvisoryLock {
-    key: i64,
+    pid: i32,
+    nonce: i32,
     /// `None` once [`AdvisoryLock::release`] has taken the connection, which
     /// is what tells [`Drop`] there is nothing left to make safe.
     conn: Option<PoolConnection<Postgres>>,
@@ -99,75 +128,100 @@ pub(crate) fn sanitize_identifier(raw: &str) -> String {
     out
 }
 
-/// Describe the session holding the reconcile advisory lock keyed by `key`, on
-/// the given connection.
+/// Every other session holding an announcement or the canonical key, and whether
+/// it is a peer.
 ///
-/// Best-effort: returns `None` on any query error or when no granted holder is
-/// found, so it can never fail a reconcile. The `classid`/`objid` columns hold
-/// the high and low 32 bits of the bigint key; masking the (arithmetic) shift
-/// recovers them as unsigned values that match `pg_locks` regardless of the
-/// key's sign. `pid`, the holder's `role` and whether it is the operator's own
-/// login role are all visible to any role, so the description does not depend
-/// on being able to read the holder's activity.
-async fn describe_lock_holder(conn: &mut PgConnection, key: i64) -> Option<LockHolder> {
-    let query = "SELECT l.pid, \
-                        a.usename AS role, \
-                        (a.usename = session_user) AS is_self \
-                 FROM pg_locks l \
-                 LEFT JOIN pg_stat_activity a ON a.pid = l.pid \
-                 WHERE l.locktype = 'advisory' \
-                   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-                   AND l.classid::bigint = (($1 >> 32) & 4294967295) \
-                   AND l.objid::bigint = ($1 & 4294967295) \
-                   AND l.objsubid = 1 \
-                   AND l.granted \
-                 LIMIT 1";
-    match sqlx::query_as::<_, (i32, Option<String>, Option<bool>)>(query)
-        .bind(key)
-        .fetch_optional(conn)
-        .await
-    {
-        Ok(Some((pid, role, is_self))) => Some(LockHolder {
+/// `classid`/`objid` hold the two halves of an advisory key as unsigned values,
+/// so the bigint key is masked to match. The `CASE` skips the membership test
+/// for a login that was dropped while connected.
+const HOLDERS_SQL: &str = "\
+    WITH me AS ( \
+        SELECT d.oid AS db, \
+               hashtextextended('pgroles-reconcile:' || current_database(), 0) AS key, \
+               (SELECT oid FROM pg_roles WHERE rolname = session_user) AS login, \
+               (SELECT oid FROM pg_roles WHERE rolname = current_user) AS acting \
+        FROM pg_database d WHERE d.datname = current_database() \
+    ), holders AS ( \
+        SELECT l.pid, a.usename::text AS role, a.usesysid, \
+               a.usesysid = me.login \
+                 OR EXISTS (SELECT FROM unnest($2::int4[], $3::int4[]) AS own(pid, nonce) \
+                            WHERE own.pid = l.pid AND l.objsubid = 2 \
+                              AND l.objid::bigint = (own.nonce::bigint & 4294967295)) AS is_self, \
+               me.acting \
+        FROM me \
+        JOIN pg_locks l ON l.locktype = 'advisory' AND l.granted AND l.database = me.db \
+         AND ((l.objsubid = 2 AND l.classid::bigint = $1::bigint) \
+              OR (l.objsubid = 1 \
+                  AND l.classid::bigint = ((me.key >> 32) & 4294967295) \
+                  AND l.objid::bigint = (me.key & 4294967295))) \
+        JOIN pg_stat_activity a ON a.pid = l.pid \
+        WHERE l.pid <> pg_backend_pid() \
+    ) \
+    SELECT DISTINCT ON (pid) pid, role, is_self, \
+           is_self OR CASE WHEN EXISTS (SELECT FROM pg_roles r WHERE r.oid = usesysid) \
+                           THEN pg_has_role(usesysid, acting, 'SET') ELSE false END AS is_peer \
+    FROM holders ORDER BY pid, is_self DESC";
+
+/// The other sessions holding either lock, split by whether they count.
+struct Holders {
+    peers: Vec<LockHolder>,
+    ignored: Vec<LockHolder>,
+}
+
+async fn read_holders(conn: &mut PgConnection) -> Result<Holders, sqlx::Error> {
+    let (own_pids, own_nonces): (Vec<i32>, Vec<i32>) = own_announcements().iter().copied().unzip();
+    let rows: Vec<(i32, Option<String>, bool, bool)> = sqlx::query_as(HOLDERS_SQL)
+        .bind(ANNOUNCE_CLASS)
+        .bind(own_pids)
+        .bind(own_nonces)
+        .fetch_all(conn)
+        .await?;
+    let (mut peers, mut ignored) = (Vec::new(), Vec::new());
+    for (pid, role, is_self, is_peer) in rows {
+        let holder = LockHolder {
             pid,
             role: role.map(|r| sanitize_identifier(&r)),
-            is_self: is_self.unwrap_or(false),
-        }),
-        Ok(None) => None,
-        Err(err) => {
-            tracing::debug!(key, %err, "could not describe advisory lock holder");
-            None
+            is_self,
+        };
+        if is_peer {
+            peers.push(holder);
+        } else {
+            ignored.push(holder);
         }
     }
+    Ok(Holders { peers, ignored })
+}
+
+fn own_announcements() -> std::sync::MutexGuard<'static, HashSet<(i32, i32)>> {
+    OWN_ANNOUNCEMENTS
+        .lock()
+        .expect("announcement registry poisoned")
 }
 
 impl AdvisoryLock {
-    /// Release the advisory lock. Logs a warning on failure.
+    /// Release both locks. Logs a warning on failure.
     ///
-    /// The unlock runs on the same connection that acquired the lock, ensuring
-    /// `pg_advisory_unlock` targets the correct session.
+    /// The unlock runs on the connection that took them.
     pub async fn release(mut self) {
-        let Some(mut conn) = self.conn.take() else {
+        let Some(conn) = self.conn.as_mut() else {
             return;
         };
-        match sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
-            .bind(self.key)
-            .fetch_one(&mut *conn)
+        // Until this succeeds `self.conn` stays set, so a failure or a cancelled
+        // release falls through to `Drop`, which closes the session instead of
+        // returning it to the pool with locks held.
+        match sqlx::query("SELECT pg_advisory_unlock_all()")
+            .execute(&mut **conn)
             .await
         {
-            Ok(true) => {
-                tracing::debug!(key = self.key, "released advisory lock");
-            }
-            Ok(false) => {
-                tracing::warn!(
-                    key = self.key,
-                    "advisory unlock returned false (lock was not held)"
-                );
+            Ok(_) => {
+                self.conn = None;
+                own_announcements().remove(&(self.pid, self.nonce));
+                tracing::debug!(pid = self.pid, "released advisory lock");
             }
             Err(err) => {
-                tracing::warn!(key = self.key, %err, "failed to release advisory lock");
+                tracing::warn!(pid = self.pid, %err, "failed to release advisory lock");
             }
         }
-        // `conn` is returned to the pool here, with the lock released.
     }
 }
 
@@ -188,8 +242,9 @@ impl Drop for AdvisoryLock {
         let Some(conn) = self.conn.take() else {
             return;
         };
+        own_announcements().remove(&(self.pid, self.nonce));
         tracing::warn!(
-            key = self.key,
+            pid = self.pid,
             "advisory lock dropped without release — closing its connection so PostgreSQL frees \
              the session lock instead of returning a locked session to the pool"
         );
@@ -213,23 +268,11 @@ impl Drop for AdvisoryLock {
     }
 }
 
-/// Attempt to acquire a session-level advisory lock on the connected database.
+/// Attempt to acquire the reconcile lock on the connected database, without
+/// waiting for a peer to finish.
 ///
-/// Checks out a dedicated connection from the pool, computes the canonical
-/// lock key **on that connection** via
-/// `hashtextextended('pgroles-reconcile:' || current_database(), 0)`
-/// (`hashtextextended` exists since PostgreSQL 11; the project requires 16+;
-/// negative keys are fine for `pg_try_advisory_lock`), and then executes
-/// `pg_try_advisory_lock` on the same connection. If the lock is acquired, the
-/// connection is kept inside the returned [`AdvisoryLock`] so that both
-/// acquire and release run on the same session.
-///
-/// `database_identity` is logging context only — the key derives entirely from
-/// the server's own `current_database()`, so differently-named identities that
-/// reach the same database contend on the same key.
-///
-/// Returns `Ok(Some(AdvisoryLock))` if the lock was acquired, `Ok(None)` if it
-/// is already held by another session, or `Err` on query failure.
+/// `database_identity` is logging context only: the server's own
+/// `current_database()` decides what is locked.
 #[tracing::instrument(name = "acquire_advisory_lock", skip_all)]
 pub async fn try_acquire(
     pool: &PgPool,
@@ -237,45 +280,101 @@ pub async fn try_acquire(
 ) -> Result<LockAttempt, sqlx::Error> {
     let mut conn = pool.acquire().await?;
 
-    let key: i64 = sqlx::query_scalar(
-        "SELECT hashtextextended('pgroles-reconcile:' || current_database(), 0)",
-    )
-    .fetch_one(&mut *conn)
-    .await?;
+    // Looking first keeps a waiting session from announcing, and so from
+    // disturbing the tie-break of sessions that already have. It is only an
+    // optimisation; the check after announcing is the one that counts.
+    let mut holders = read_holders(&mut conn).await?;
+    if !holders.peers.is_empty() {
+        return Ok(contended(holders, database_identity));
+    }
 
-    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(key)
+    // A database's owner can set this timeout, and the lock's connection is idle
+    // for the whole reconcile.
+    sqlx::query("SET idle_session_timeout = 0")
+        .execute(&mut *conn)
+        .await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *conn)
         .await?;
 
-    if acquired {
-        tracing::debug!(key, database_identity, "acquired advisory lock");
-        return Ok(LockAttempt::Acquired(AdvisoryLock {
-            key,
-            conn: Some(conn),
-        }));
+    // Built before anything is locked, so that an error or a cancelled reconcile
+    // from here on closes the session rather than pooling it with locks held.
+    let mut lock = AdvisoryLock {
+        pid,
+        nonce: 0,
+        conn: Some(conn),
+    };
+    lock.announce().await?;
+
+    for check in 0..=TIE_BREAK_CHECKS {
+        holders = read_holders(lock.session()).await?;
+        if holders.peers.is_empty() {
+            if !holders.ignored.is_empty() {
+                let holder = &holders.ignored[0];
+                tracing::warn!(
+                    database_identity,
+                    holders = holders.ignored.len(),
+                    holder_pid = holder.pid,
+                    holder_role = holder.role.as_deref().unwrap_or("<unknown>"),
+                    "ignoring a reconcile lock held by a session that is not a pgroles peer"
+                );
+            }
+            tracing::debug!(pid, database_identity, "acquired advisory lock");
+            return Ok(LockAttempt::Acquired(lock));
+        }
+        if check == TIE_BREAK_CHECKS || holders.peers.iter().any(|h| h.pid < pid) {
+            break;
+        }
+        tokio::time::sleep(TIE_BREAK_WAIT).await;
+    }
+    lock.release().await;
+    Ok(contended(holders, database_identity))
+}
+
+fn contended(mut holders: Holders, database_identity: &str) -> LockAttempt {
+    let holder = holders.peers.swap_remove(0);
+    tracing::debug!(
+        database_identity,
+        holder_pid = holder.pid,
+        holder_role = holder.role.as_deref().unwrap_or("<unknown>"),
+        holder_is_self = holder.is_self,
+        "advisory lock contention — a peer session holds the lock"
+    );
+    LockAttempt::Contended {
+        holder: Some(holder),
+    }
+}
+
+impl AdvisoryLock {
+    fn session(&mut self) -> &mut PgConnection {
+        self.conn
+            .as_mut()
+            .expect("the connection is only taken when the lock ends")
     }
 
-    // Contended: describe the current holder on this same connection for
-    // visibility. This is best-effort and must never fail the reconcile.
-    let holder = describe_lock_holder(&mut conn, key).await;
-    match &holder {
-        Some(h) => tracing::debug!(
-            key,
-            database_identity,
-            holder_pid = h.pid,
-            holder_role = h.role.as_deref().unwrap_or("<unknown>"),
-            holder_is_self = h.is_self,
-            "advisory lock contention — another session holds the lock"
-        ),
-        None => tracing::debug!(
-            key,
-            database_identity,
-            "advisory lock contention — another session holds the lock"
-        ),
+    /// Take an announcement lock, and the canonical key if it is free.
+    async fn announce(&mut self) -> Result<(), sqlx::Error> {
+        loop {
+            let nonce = rand::rng().random::<i32>();
+            let taken: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1, $2)")
+                .bind(ANNOUNCE_CLASS)
+                .bind(nonce)
+                .fetch_one(self.session())
+                .await?;
+            if taken {
+                self.nonce = nonce;
+                break;
+            }
+        }
+        own_announcements().insert((self.pid, self.nonce));
+        sqlx::query(
+            "SELECT pg_try_advisory_lock(\
+                 hashtextextended('pgroles-reconcile:' || current_database(), 0))",
+        )
+        .execute(self.session())
+        .await?;
+        Ok(())
     }
-    // `conn` is returned to the pool on drop — no lock was acquired.
-    Ok(LockAttempt::Contended { holder })
 }
 
 #[cfg(test)]
