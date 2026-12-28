@@ -39,12 +39,18 @@ use std::time::{Duration, Instant};
 pub const LOCK_CONTENTION_EVENT_THRESHOLD: Duration = Duration::from_secs(60);
 
 /// The longest gap between contended acquires that still counts as one
-/// continuous run. A contended reconcile requeues within about 30s (see
-/// `LOCK_CONTENTION_BASE_SECS` + `LOCK_CONTENTION_JITTER_SECS` in
-/// [`crate::reconciler`]), so continuous contention re-observes at least that
-/// often. A longer gap means the operator stopped attempting, so the lock was
-/// not demonstrably contended in between and the run is treated as stale.
-pub const LOCK_CONTENTION_STALE_GAP: Duration = Duration::from_secs(45);
+/// continuous run. A contended reconcile requeues within about 30s, but with
+/// `RECONCILE_CONCURRENCY` low the retry then queues behind other policies'
+/// reconciles, so on a busy operator contended observations for one database
+/// can arrive well over a retry interval apart. The gap is therefore generous:
+/// a successful acquire already clears the timer, so the gap only matters when
+/// the operator stops attempting entirely (a policy deleted or suspended
+/// mid-contention). Set too tight, it would restart the run on every slow retry
+/// and a lock held the whole time might never reach the threshold — a missed
+/// Event. The cost of a generous gap is that two contended attempts a few
+/// minutes apart can fire the Event even if the lock was briefly free between
+/// them; for a Warning Event that is the safer mistake.
+pub const LOCK_CONTENTION_STALE_GAP: Duration = Duration::from_secs(300);
 
 /// Per-database contention timers, shared across reconciles.
 ///
@@ -118,9 +124,8 @@ mod tests {
         assert!(!tracker.observe("db", Instant::now(), T, GAP));
     }
 
-    // A realistic contended-reconcile cadence: within GAP, so the run stays
-    // continuous. Two observations a whole threshold apart would instead look
-    // like a gap and restart the run.
+    // A contended-reconcile cadence well within GAP, so the run stays
+    // continuous.
     const STEP: Duration = Duration::from_secs(30);
 
     #[test]
@@ -131,6 +136,19 @@ mod tests {
         assert!(!tracker.observe("db", t0 + STEP, T, GAP));
         assert!(tracker.observe("db", t0 + STEP * 2, T, GAP)); // 60s >= T
         assert!(tracker.observe("db", t0 + STEP * 3, T, GAP));
+    }
+
+    #[test]
+    fn spaced_retries_on_a_busy_operator_still_fire() {
+        // With RECONCILE_CONCURRENCY low, a contended retry can queue behind
+        // other reconciles and land well over a retry interval later. As long
+        // as the gap stays under GAP the run is continuous and still fires, so
+        // a lock held the whole time is not missed.
+        let tracker = LockContentionTracker::default();
+        let t0 = Instant::now();
+        let spaced = Duration::from_secs(90);
+        assert!(!tracker.observe("db", t0, T, GAP));
+        assert!(tracker.observe("db", t0 + spaced, T, GAP)); // 90s apart, 90 < GAP, 90 >= T
     }
 
     #[test]
