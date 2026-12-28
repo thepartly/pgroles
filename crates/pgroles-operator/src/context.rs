@@ -43,6 +43,21 @@ pub const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// `to_regprocedure` statement (see `RoutineCatalog::read`).
 pub(crate) const PIN_SEARCH_PATH_SQL: &str = "SET search_path TO pg_catalog, pg_temp";
 
+/// Bound how long a reconcile statement waits to acquire a lock.
+///
+/// A GRANT/REVOKE can block on a row or object lock held by another session;
+/// without a bound the statement waits indefinitely and pins the pooled
+/// connection. With it, a blocked statement fails and the object requeues
+/// instead of stalling.
+const SET_LOCK_TIMEOUT_SQL: &str = "SET lock_timeout = '30s'";
+
+/// Bound how long any single reconcile statement may run.
+///
+/// Generous on purpose: individual GRANT/REVOKE/catalog statements finish in
+/// well under a second, and retirement steps on a large schema are the only
+/// legitimately slow case, so this only trips on a genuinely stuck statement.
+const SET_STATEMENT_TIMEOUT_SQL: &str = "SET statement_timeout = '300s'";
+
 /// The client for the requests reconciles make — gets, lists, patches, status
 /// writes, Events, finalizer updates — and never for watches.
 ///
@@ -670,6 +685,14 @@ impl OperatorContext {
             database_target_from_url(&database_url)
                 .map_err(|detail| ContextError::InvalidDatabaseUrl { detail })?
         } else if let Some(ref params) = connection.params {
+            // The fingerprint is a stable identity for the target, compared
+            // against the value stored when a grant was resolved. Unlike the
+            // connect path (see resolve_connection_url_with_metadata), it does
+            // NOT trim the resolved host and database. Trimming would change the
+            // fingerprint of a grant resolved by an earlier release, so a
+            // pre-existing temporary grant whose Secret held trailing whitespace
+            // would fail its "same target" check and never be revoked at expiry.
+            // Whitespace-only values are still rejected below.
             let host = self
                 .resolve_param(namespace, &params.host, &params.host_secret)
                 .await?
@@ -685,7 +708,7 @@ impl OperatorContext {
                 .await?
             {
                 Some(value) => {
-                    value.parse::<u16>().map_err(|_| {
+                    value.trim().parse::<u16>().map_err(|_| {
                         // The value may be resolved from a Secret the policy
                         // author cannot read, so it is not recorded: debug logs
                         // and spans are exported to collectors whose readers may
@@ -747,9 +770,18 @@ impl OperatorContext {
             })
         } else if let Some(ref params) = connection.params {
             // Params mode — resolve each field and build the URL.
+            //
+            // Host, database and username are trimmed: a Secret value can carry
+            // a trailing newline (for example one written from a file produced
+            // by `echo value` without `-n`), and these identifiers never carry
+            // meaningful surrounding whitespace. Without trimming, the stricter
+            // URL building below would reject a value that worked before. The
+            // password is left untouched — surrounding whitespace there could be
+            // significant.
             let host = self
                 .resolve_param(namespace, &params.host, &params.host_secret)
                 .await?
+                .map(|value| value.trim().to_string())
                 .ok_or_else(|| ContextError::EmptyResolvedValue {
                     field: "host".to_string(),
                 })?;
@@ -758,21 +790,49 @@ impl OperatorContext {
                     field: "host".to_string(),
                 });
             }
+            // The host is interpolated into the URL authority unencoded (a
+            // hostname's dots and an IPv6 address's colons must survive), so
+            // reject the characters that would let a Secret-derived host inject
+            // extra authority, path, or query. The value may be resolved from a
+            // Secret the policy author cannot read, so it is not recorded: debug
+            // logs and spans are exported to collectors whose readers may not
+            // have Secret access. Only the field is named.
+            if host
+                .chars()
+                .any(|c| matches!(c, '/' | '@' | '?' | '#' | '\\') || c.is_whitespace())
+            {
+                tracing::debug!(
+                    field = "host",
+                    "connection param resolved to a value with characters not valid in a connection URL"
+                );
+                return Err(ContextError::InvalidDatabaseUrl {
+                    detail:
+                        "resolved host contains characters that are not valid in a connection URL"
+                            .to_string(),
+                });
+            }
 
             let port_str = params.port.map(|p| p.to_string());
-            let port = self
+            let resolved_port = self
                 .resolve_param(namespace, &port_str, &params.port_secret)
                 .await?
                 .unwrap_or_else(|| "5432".to_string());
-            if port.trim().is_empty() {
-                return Err(ContextError::EmptyResolvedValue {
-                    field: "port".to_string(),
-                });
-            }
+            // Parse to a u16 before it goes into the URL: a Secret-derived port
+            // could otherwise carry URL-structural characters into the
+            // authority. See InvalidResolvedPort for why the value is neither
+            // echoed in the error nor logged.
+            let port = resolved_port.trim().parse::<u16>().map_err(|_| {
+                tracing::debug!(
+                    field = "port",
+                    "connection param resolved to a value that is not a valid port number"
+                );
+                ContextError::InvalidResolvedPort
+            })?;
 
             let dbname = self
                 .resolve_param(namespace, &params.dbname, &params.dbname_secret)
                 .await?
+                .map(|value| value.trim().to_string())
                 .ok_or_else(|| ContextError::EmptyResolvedValue {
                     field: "dbname".to_string(),
                 })?;
@@ -785,6 +845,7 @@ impl OperatorContext {
             let username = self
                 .resolve_param(namespace, &params.username, &params.username_secret)
                 .await?
+                .map(|value| value.trim().to_string())
                 .ok_or_else(|| ContextError::EmptyResolvedValue {
                     field: "username".to_string(),
                 })?;
@@ -815,9 +876,14 @@ impl OperatorContext {
             use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
             let encoded_username = utf8_percent_encode(&username, NON_ALPHANUMERIC).to_string();
             let encoded_password = utf8_percent_encode(&password, NON_ALPHANUMERIC).to_string();
+            // Encode the database name as a path segment for the same reason the
+            // credentials are encoded: it can be Secret-derived and must not be
+            // able to open a query string or extra path on the URL. The URL
+            // parser decodes it back before connecting.
+            let encoded_dbname = utf8_percent_encode(&dbname, NON_ALPHANUMERIC).to_string();
 
             let mut url = format!(
-                "postgresql://{encoded_username}:{encoded_password}@{host}:{port}/{dbname}"
+                "postgresql://{encoded_username}:{encoded_password}@{host}:{port}/{encoded_dbname}"
             );
 
             let ssl_mode = self
@@ -968,6 +1034,15 @@ impl OperatorContext {
                     // session's search path and run it with this connection's
                     // privileges; see PIN_SEARCH_PATH_SQL.
                     sqlx::query(PIN_SEARCH_PATH_SQL).execute(&mut *conn).await?;
+                    // Bound lock waits and runaway statements so a held lock or
+                    // a stuck statement requeues the object instead of pinning a
+                    // pooled connection indefinitely.
+                    sqlx::query(SET_LOCK_TIMEOUT_SQL)
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query(SET_STATEMENT_TIMEOUT_SQL)
+                        .execute(&mut *conn)
+                        .await?;
                     Ok(())
                 })
             })
@@ -1263,6 +1338,77 @@ mod tests {
         serde_yaml::from_str(&format!("params:\n  host: localhost\n  dbname: postgres\n  username: executor\n  auth:\n    type: {provider}\n")).unwrap()
     }
 
+    fn password_connection(host: &str, dbname: &str) -> ConnectionSpec {
+        serde_yaml::from_str(&format!(
+            "params:\n  host: {host}\n  dbname: {dbname}\n  username: executor\n  password: secretpass\n"
+        ))
+        .unwrap()
+    }
+
+    fn no_token_context() -> OperatorContext {
+        context_with_provider(Arc::new(StubTokenProvider {
+            calls: 0.into(),
+            fail: false,
+        }))
+    }
+
+    #[tokio::test]
+    async fn params_url_rejects_host_with_url_structure() {
+        let context = no_token_context();
+        for host in ["evil.example.com/@real-host", "h o s t", "host?x=1"] {
+            match context
+                .resolve_connection_url_with_metadata("default", &password_connection(host, "app"))
+                .await
+            {
+                Ok(_) => panic!("host {host:?} with URL-structural characters must be rejected"),
+                Err(err) => {
+                    assert!(
+                        matches!(err, ContextError::InvalidDatabaseUrl { .. }),
+                        "expected InvalidDatabaseUrl, got {err:?}"
+                    );
+                    // The resolved host must never appear in the error that
+                    // reaches the policy status (it can be Secret-derived).
+                    assert!(
+                        !err.to_string().contains(host),
+                        "error must not echo the resolved host"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn params_url_encodes_dbname_and_blocks_query_injection() {
+        let context = no_token_context();
+        // A database name that, interpolated raw, would open a query string and
+        // downgrade TLS. Encoding keeps it a single path segment.
+        let resolved = context
+            .resolve_connection_url_with_metadata(
+                "default",
+                &password_connection("db.example.com", "app?sslmode=disable"),
+            )
+            .await
+            .expect("valid host with a special dbname should build a URL");
+        assert!(
+            !resolved.database_url.contains("sslmode=disable"),
+            "dbname must not be able to inject a query parameter: {}",
+            resolved.database_url
+        );
+        let options = PgConnectOptions::from_str(&resolved.database_url).unwrap();
+        assert_eq!(options.get_database(), Some("app?sslmode=disable"));
+
+        // A routine dbname still round-trips unchanged.
+        let resolved = context
+            .resolve_connection_url_with_metadata(
+                "default",
+                &password_connection("db.example.com", "app-db"),
+            )
+            .await
+            .unwrap();
+        let options = PgConnectOptions::from_str(&resolved.database_url).unwrap();
+        assert_eq!(options.get_database(), Some("app-db"));
+    }
+
     #[tokio::test]
     async fn both_providers_use_injected_token_and_keep_tls_defaults() {
         let provider = Arc::new(StubTokenProvider {
@@ -1470,6 +1616,46 @@ mod tests {
         assert_ne!(
             original,
             database_target_fingerprint("other.example", 5432, "inventory")
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_fingerprint_does_not_trim_host_or_database() {
+        // An earlier release did not trim resolved connection identifiers before
+        // fingerprinting the target. The fingerprint must stay byte-identical to
+        // that, so a temporary grant resolved by that release — for example from
+        // a Secret whose value ends in a trailing newline — still matches its
+        // target at expiry and is revoked. Trimming here would collapse the
+        // newline, change the fingerprint, and silently orphan the grant.
+        let context = no_token_context();
+
+        let mut with_newline = password_connection("db.example", "inventory");
+        if let Some(params) = with_newline.params.as_mut() {
+            params.host = Some("db.example\n".to_string());
+            params.dbname = Some("inventory\n".to_string());
+        }
+
+        let fingerprint_with_newline = context
+            .resolve_database_target_fingerprint("default", &with_newline)
+            .await
+            .expect("fingerprint with trailing newline");
+        let fingerprint_trimmed = context
+            .resolve_database_target_fingerprint(
+                "default",
+                &password_connection("db.example", "inventory"),
+            )
+            .await
+            .expect("fingerprint without newline");
+
+        assert_ne!(
+            fingerprint_with_newline, fingerprint_trimmed,
+            "the fingerprint must distinguish an untrimmed value, not collapse it"
+        );
+        // It equals the fingerprint computed straight from the untrimmed values
+        // (host lower-cased), i.e. exactly what the earlier release stored.
+        assert_eq!(
+            fingerprint_with_newline,
+            database_target_fingerprint("db.example\n", 5432, "inventory\n")
         );
     }
 
@@ -1685,6 +1871,37 @@ mod tests {
             message.contains("SQLSTATE"),
             "expected a redacted SQLSTATE message, got: {message}"
         );
+    }
+
+    #[tokio::test]
+    async fn connect_url_tolerates_a_trailing_newline_from_a_secret() {
+        // A Secret value can carry a trailing newline, for example one written
+        // from a file produced by `echo value` (without `-n`). The host,
+        // database and username are connection-target identifiers that never
+        // carry meaningful surrounding whitespace, so the connect path trims
+        // them and a trailing newline must not break resolution (it did not on
+        // 0.18.0, before the stricter URL building). The target fingerprint is
+        // kept untrimmed on purpose; see
+        // resolve_fingerprint_does_not_trim_host_or_database.
+        let context = context_with_provider(Arc::new(StubTokenProvider {
+            calls: 0.into(),
+            fail: false,
+        }));
+        let spec: ConnectionSpec = serde_yaml::from_str(
+            "params:\n  host: \"localhost\\n\"\n  port: 5432\n  dbname: \"postgres\\n\"\n  username: \"app\\n\"\n  password: secret\n",
+        )
+        .unwrap();
+
+        let resolved = context
+            .resolve_connection_url_with_metadata("default", &spec)
+            .await
+            .expect("a trailing newline on host/dbname/username must not break resolution");
+        let opts = PgConnectOptions::from_str(&resolved.database_url).unwrap();
+        assert_eq!(opts.get_host(), "localhost");
+        assert_eq!(opts.get_port(), 5432);
+        assert_eq!(opts.get_username(), "app");
+        // No percent-encoded newline survived into the URL authority or path.
+        assert!(!resolved.database_url.contains("%0A"));
     }
 
     #[tokio::test]
