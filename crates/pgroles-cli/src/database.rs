@@ -15,9 +15,13 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 /// database owner anywhere — can plant a look-alike (an `||(name, name)`
 /// operator, say) that then runs inside pgroles' privileged session. Pinning
 /// the path to `pg_catalog` (with `pg_temp` after it, never before) makes those
-/// names resolve only to the built-ins. User objects pgroles manages are always
-/// named schema-qualified, so this does not change what a well-formed manifest
-/// resolves to.
+/// names resolve only to the built-ins. User objects pgroles manages are named
+/// schema-qualified, so the object a grant targets is unchanged. A routine
+/// signature generated before the path was pinned can still carry an unqualified
+/// `public` argument type (`area(rvshape, integer)`); the catalog now renders the
+/// same type qualified, so the resolver matches the stored form on argument types
+/// with any schema stripped (see `RoutineCatalog::read`), resolving only on a
+/// unique match.
 pub(crate) const PIN_SEARCH_PATH_SQL: &str = "SET search_path TO pg_catalog, pg_temp";
 
 /// Where a password comes from when it is not in the connection string.

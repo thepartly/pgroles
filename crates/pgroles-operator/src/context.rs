@@ -35,8 +35,12 @@ pub const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// database owner) can plant a look-alike — an `||(name, name)` operator, say —
 /// that then runs inside the operator's privileged session. Pinning the path to
 /// `pg_catalog` (with `pg_temp` after it, never before) makes those names
-/// resolve only to the built-ins. Managed objects are always named
-/// schema-qualified, so a well-formed policy resolves unchanged.
+/// resolve only to the built-ins. Managed objects are named schema-qualified, so
+/// the object a grant targets is unchanged. A routine signature generated before
+/// the path was pinned can still carry an unqualified `public` argument type
+/// (`area(rvshape, integer)`); the catalog now renders the same type qualified,
+/// so the resolver matches the stored form on argument types with any schema
+/// stripped (see `RoutineCatalog::read`), resolving only on a unique match.
 pub(crate) const PIN_SEARCH_PATH_SQL: &str = "SET search_path TO pg_catalog, pg_temp";
 
 /// The client for the requests reconciles make — gets, lists, patches, status
@@ -153,6 +157,16 @@ fn wrap_set_role_failure(role: &str, source: sqlx::Error) -> sqlx::Error {
 /// its SQLSTATE and a `Configuration` error (which can echo the built URL, and
 /// so the embedded credentials) to a fixed description. Transport and pool
 /// errors carry no such identifier, so their own text is kept for diagnosis.
+/// A ` (SQLSTATE XXXXX)` suffix for a database error, or an empty string when the
+/// error carries no SQLSTATE. The code is a fixed PostgreSQL error class, so it is
+/// safe to show in a status message; the error's own text is not.
+fn sqlstate_suffix(err: &sqlx::Error) -> String {
+    match err.as_database_error().and_then(|db| db.code()) {
+        Some(code) => format!(" (SQLSTATE {code})"),
+        None => String::new(),
+    }
+}
+
 fn redact_connect_error(err: &sqlx::Error) -> String {
     match err {
         sqlx::Error::Database(db) => match db.code() {
@@ -1069,10 +1083,11 @@ pub enum ContextError {
     #[error("failed to connect to database: {detail}")]
     DatabaseConnect { detail: String },
 
-    // The underlying error quotes the role being set and so is kept out of
-    // Display (it reaches policy status); it remains available as the error
-    // source for operator-side diagnosis.
-    #[error("failed to apply SET ROLE \"{role}\" on pooled connection")]
+    // The role is not Secret-derived, so it is shown; the SQLSTATE is appended
+    // for diagnosis (it is a fixed PostgreSQL error class, never a Secret value),
+    // while the underlying error text — which could quote more than the SQLSTATE —
+    // is kept out of Display and remains available as the error source.
+    #[error("failed to apply SET ROLE \"{role}\" on pooled connection{}", sqlstate_suffix(.source))]
     SetRoleFailed {
         role: String,
         #[source]
@@ -1491,8 +1506,9 @@ mod tests {
         };
         assert!(e.to_string().contains("SQLSTATE 28P01"));
 
-        // SetRoleFailed keeps its source for diagnosis but never in Display,
-        // which reaches policy status.
+        // SetRoleFailed shows the role and (when present) the SQLSTATE, but never
+        // the source's own text, which reaches policy status. A Protocol error
+        // carries no SQLSTATE, so the suffix stays empty here.
         let role_err = ContextError::SetRoleFailed {
             role: "app".to_string(),
             source: sqlx::Error::Protocol("LEAK_SENTINEL_VALUE".to_string()),
@@ -1500,6 +1516,7 @@ mod tests {
         let shown = role_err.to_string();
         assert!(shown.contains("SET ROLE \"app\""));
         assert!(!shown.contains("LEAK_SENTINEL_VALUE"));
+        assert_eq!(sqlstate_suffix(&sqlx::Error::Protocol("x".into())), "");
     }
 
     #[tokio::test]
