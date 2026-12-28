@@ -19,9 +19,8 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 /// schema-qualified, so the object a grant targets is unchanged. A routine
 /// signature generated before the path was pinned can still carry an unqualified
 /// `public` argument type (`area(rvshape, integer)`); the catalog now renders the
-/// same type qualified, so the resolver matches the stored form on argument types
-/// with any schema stripped (see `RoutineCatalog::read`), resolving only on a
-/// unique match.
+/// same type qualified, so the resolver retries that one lookup with `public` on
+/// the path for a single `to_regprocedure` statement (see `RoutineCatalog::read`).
 pub(crate) const PIN_SEARCH_PATH_SQL: &str = "SET search_path TO pg_catalog, pg_temp";
 
 /// Where a password comes from when it is not in the connection string.

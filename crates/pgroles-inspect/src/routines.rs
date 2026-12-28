@@ -82,24 +82,32 @@ impl RoutineCatalog {
                 }
                 Ok(None) => {
                     // A routine signature generated before the operator pinned
-                    // search_path renders a `public` argument type with no schema
-                    // (`area(rvshape, integer)`), but the pinned catalog renders the
-                    // same type qualified (`area(public.rvshape, integer)`), so
-                    // to_regprocedure above cannot resolve the stored form. Recover by
-                    // matching the stored bare signature to a live routine on argument
-                    // types with any schema qualifier removed, resolving only on a
-                    // unique match so a grant is never silently applied to — or skipped
-                    // for — the wrong overload.
-                    match unique_bare_match(name, &candidates) {
-                        BareMatch::Unique(canonical) => {
+                    // search_path renders a `public` argument type without its
+                    // schema (`area(rvshape, integer)`), uses a built-in alias
+                    // such as `int`, or names an overload by its bare public type;
+                    // the pinned catalog renders the same type qualified, so
+                    // to_regprocedure above cannot resolve the stored form. Retry
+                    // the lookup once with `public` on the path for that single
+                    // statement (see resolve_with_public_on_path).
+                    match resolve_with_public_on_path(pool, schema, name).await {
+                        Ok(Some(canonical)) => {
                             aliases.insert(key, canonical);
                             continue;
                         }
-                        BareMatch::Ambiguous => RoutineResolutionFailure::Ambiguous,
-                        BareMatch::None if !name.ends_with(')') && !candidates.is_empty() => {
+                        Ok(None) if !name.ends_with(')') && !candidates.is_empty() => {
                             RoutineResolutionFailure::Ambiguous
                         }
-                        BareMatch::None => RoutineResolutionFailure::Missing,
+                        Ok(None) => RoutineResolutionFailure::Missing,
+                        Err(error) if is_syntax_error(&error) => {
+                            RoutineResolutionFailure::Unparseable
+                        }
+                        Err(source) => {
+                            return Err(InspectError::RoutineTarget {
+                                schema: schema.clone(),
+                                name: name.clone(),
+                                source,
+                            });
+                        }
                     }
                 }
                 Err(error) if is_syntax_error(&error) => RoutineResolutionFailure::Unparseable,
@@ -199,112 +207,48 @@ impl RoutineCatalog {
     }
 }
 
-enum BareMatch {
-    Unique(String),
-    Ambiguous,
-    None,
-}
-
-/// Match a stored routine signature to live `candidates` by comparing argument
-/// types with any schema qualifier stripped. This recovers signatures generated
-/// before search_path was pinned, where a `public` type was rendered without its
-/// schema. It applies only when the stored form carries no explicit schema on any
-/// argument type — an explicitly qualified type that failed to resolve is treated
-/// as genuinely missing — and resolves only when exactly one candidate matches.
-fn unique_bare_match(name: &str, candidates: &[String]) -> BareMatch {
-    let Some((base, args)) = signature_components(name) else {
-        return BareMatch::None;
+/// Resolve a routine signature the pinned search_path cannot, by retrying the
+/// lookup with `public` on the path for a single statement.
+///
+/// This recovers a signature generated before the path was pinned, where a
+/// `public` argument type was written without its schema (`area(rvshape, integer)`),
+/// a built-in alias such as `int` was used, or an overload was named by its bare
+/// public type. The retry runs in a transaction: `SET LOCAL search_path TO
+/// pg_catalog, public, pg_temp` keeps the change to that transaction, and only
+/// `pg_catalog.to_regprocedure` on a bound literal runs under it — no user-defined
+/// operators, and pg_catalog is first — so a planted look-alike has nothing to
+/// hook into. The canonical name for the resolved routine is then read back under
+/// the pinned path, so it matches the aliases built above. A database whose own
+/// default path adds another schema (for example `extensions`) is not consulted;
+/// a type from such a schema must still be named with its schema.
+async fn resolve_with_public_on_path(
+    pool: &PgPool,
+    schema: &str,
+    name: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let qualified = qualified_function_name(schema, name);
+    let mut transaction = pool.begin().await?;
+    sqlx::query("SET LOCAL search_path TO pg_catalog, public, pg_temp")
+        .execute(&mut *transaction)
+        .await?;
+    let oid: Option<i64> = sqlx::query_scalar("SELECT pg_catalog.to_regprocedure($1)::oid::bigint")
+        .bind(&qualified)
+        .fetch_one(&mut *transaction)
+        .await?;
+    transaction.rollback().await?;
+    let Some(oid) = oid else {
+        return Ok(None);
     };
-    if args.iter().any(|arg| has_unquoted_dot(arg)) {
-        return BareMatch::None;
-    }
-    let mut matched: Option<&String> = None;
-    for candidate in candidates {
-        let Some((candidate_base, candidate_args)) = signature_components(candidate) else {
-            continue;
-        };
-        if candidate_base != base || candidate_args.len() != args.len() {
-            continue;
-        }
-        let same = candidate_args
-            .iter()
-            .zip(&args)
-            .all(|(candidate_arg, arg)| {
-                type_without_schema(candidate_arg) == type_without_schema(arg)
-            });
-        if same {
-            if matched.is_some() {
-                return BareMatch::Ambiguous;
-            }
-            matched = Some(candidate);
-        }
-    }
-    match matched {
-        Some(canonical) => BareMatch::Unique(canonical.clone()),
-        None => BareMatch::None,
-    }
-}
-
-/// Split an oidvectortypes-style signature `name(type, type)` into its base name
-/// and trimmed argument types. Returns `None` when there is no argument list.
-fn signature_components(signature: &str) -> Option<(&str, Vec<&str>)> {
-    let base = routine_base_name(signature);
-    let args = signature.get(base.len()..)?;
-    let inner = args.strip_prefix('(')?.strip_suffix(')')?;
-    if inner.trim().is_empty() {
-        return Some((base, Vec::new()));
-    }
-    Some((
-        base,
-        split_top_level(inner).into_iter().map(str::trim).collect(),
-    ))
-}
-
-/// Remove a leading `schema.` qualifier from a type name, honoring double quotes.
-fn type_without_schema(type_name: &str) -> &str {
-    match unquoted_dot_index(type_name) {
-        Some(dot) => &type_name[dot + '.'.len_utf8()..],
-        None => type_name,
-    }
-}
-
-fn has_unquoted_dot(value: &str) -> bool {
-    unquoted_dot_index(value).is_some()
-}
-
-fn unquoted_dot_index(value: &str) -> Option<usize> {
-    let mut quoted = false;
-    for (index, character) in value.char_indices() {
-        match character {
-            '"' => quoted = !quoted,
-            '.' if !quoted => return Some(index),
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Split a type-argument list on top-level commas, honoring parentheses and
-/// double quotes so a modifier such as `numeric(10, 2)` stays intact.
-fn split_top_level(inner: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth: usize = 0;
-    let mut quoted = false;
-    let mut start = 0;
-    for (index, character) in inner.char_indices() {
-        match character {
-            '"' => quoted = !quoted,
-            '(' if !quoted => depth += 1,
-            ')' if !quoted => depth = depth.saturating_sub(1),
-            ',' if !quoted && depth == 0 => {
-                parts.push(&inner[start..index]);
-                start = index + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&inner[start..]);
-    parts
+    sqlx::query_scalar(
+        r#"
+        SELECT p.proname || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')'
+        FROM pg_catalog.pg_proc p
+        WHERE p.oid = $1
+        "#,
+    )
+    .bind(oid)
+    .fetch_optional(pool)
+    .await
 }
 
 fn is_syntax_error(error: &sqlx::Error) -> bool {
@@ -313,104 +257,4 @@ fn is_syntax_error(error: &sqlx::Error) -> bool {
         .and_then(|error| error.code())
         .as_deref()
         == Some(SQLSTATE_SYNTAX_ERROR)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn unique(name: &str, candidates: &[&str]) -> Option<String> {
-        let candidates: Vec<String> = candidates.iter().map(|c| c.to_string()).collect();
-        match unique_bare_match(name, &candidates) {
-            BareMatch::Unique(canonical) => Some(canonical),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn bare_public_type_resolves_to_the_qualified_live_signature() {
-        // A manifest generated before search_path was pinned stores the public
-        // type without its schema; the pinned catalog renders it qualified.
-        assert_eq!(
-            unique("area(rvshape, integer)", &["area(public.rvshape, integer)"]),
-            Some("area(public.rvshape, integer)".to_string())
-        );
-    }
-
-    #[test]
-    fn builtin_only_signature_still_matches() {
-        assert_eq!(
-            unique("f(integer, text)", &["f(integer, text)"]),
-            Some("f(integer, text)".to_string())
-        );
-    }
-
-    #[test]
-    fn two_overloads_differing_only_by_type_schema_are_ambiguous() {
-        let candidates = vec![
-            "area(public.rvshape, integer)".to_string(),
-            "area(geo.rvshape, integer)".to_string(),
-        ];
-        assert!(matches!(
-            unique_bare_match("area(rvshape, integer)", &candidates),
-            BareMatch::Ambiguous
-        ));
-    }
-
-    #[test]
-    fn distinct_overloads_resolve_each_to_their_own_signature() {
-        let candidates = [
-            "area(public.rvshape, integer)",
-            "area(public.rvshape, text)",
-        ];
-        assert_eq!(
-            unique("area(rvshape, integer)", &candidates),
-            Some("area(public.rvshape, integer)".to_string())
-        );
-        assert_eq!(
-            unique("area(rvshape, text)", &candidates),
-            Some("area(public.rvshape, text)".to_string())
-        );
-    }
-
-    #[test]
-    fn an_explicitly_qualified_but_missing_target_is_not_bare_matched() {
-        // The stored form names a schema that does not match the live routine;
-        // recovery must not silently redirect it to a different schema's type.
-        assert!(matches!(
-            unique_bare_match(
-                "area(other.rvshape, integer)",
-                &["area(public.rvshape, integer)".to_string()],
-            ),
-            BareMatch::None
-        ));
-    }
-
-    #[test]
-    fn a_bare_name_without_an_argument_list_is_left_to_the_overload_check() {
-        assert!(matches!(
-            unique_bare_match("area", &["area(public.rvshape, integer)".to_string()]),
-            BareMatch::None
-        ));
-    }
-
-    #[test]
-    fn no_live_routine_matches_the_stored_type() {
-        assert!(matches!(
-            unique_bare_match(
-                "area(widget, integer)",
-                &["area(public.rvshape, integer)".to_string()],
-            ),
-            BareMatch::None
-        ));
-    }
-
-    #[test]
-    fn array_and_quoted_schema_types_strip_their_schema() {
-        assert_eq!(type_without_schema("public.rvshape"), "rvshape");
-        assert_eq!(type_without_schema("public.rvshape[]"), "rvshape[]");
-        assert_eq!(type_without_schema("integer"), "integer");
-        assert_eq!(type_without_schema("integer[]"), "integer[]");
-        assert_eq!(type_without_schema(r#""Odd.Schema".thing"#), "thing");
-    }
 }
