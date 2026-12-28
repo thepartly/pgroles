@@ -524,3 +524,61 @@ async fn older_operators_and_this_one_never_overlap_under_churn() {
     );
     assert_eq!(overlaps.load(SeqCst), 0, "turns taken: {turns:?}");
 }
+
+/// A prepared transaction can hold the canonical key with no session behind it.
+/// pgroles never prepares transactions, so it must not count as a peer or leave
+/// the operator waiting. Needs `max_prepared_transactions` above PostgreSQL's
+/// default of 0; CI turns it on.
+#[tokio::test]
+#[ignore]
+async fn a_prepared_transaction_cannot_block_the_lock() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let admin = PgPool::connect(&database_url()).await.expect("admin");
+    let limit: String = sqlx::query_scalar("SHOW max_prepared_transactions")
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+    if limit == "0" {
+        eprintln!("not run: max_prepared_transactions is 0");
+        return;
+    }
+    let leftover: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM pg_prepared_xacts WHERE gid = 'pgroles_lock_test')",
+    )
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    if leftover {
+        run(&admin, "ROLLBACK PREPARED 'pgroles_lock_test'").await;
+    }
+    run(&admin, ROLES_SQL).await;
+
+    let hostile = pool_as("lk_mallory").await;
+    let mut session = hostile.acquire().await.expect("hostile session");
+    for statement in [
+        "BEGIN",
+        "SELECT pg_advisory_xact_lock(\
+            hashtextextended('pgroles-reconcile:' || current_database(), 0))",
+        "PREPARE TRANSACTION 'pgroles_lock_test'",
+    ] {
+        sqlx::raw_sql(statement)
+            .execute(&mut *session)
+            .await
+            .expect(statement);
+    }
+
+    let operator = pool_as("lk_exec").await;
+    let first = advisory::try_acquire(&operator, "ns/operator/KEY").await;
+    let second = advisory::try_acquire(&operator, "ns/peer/KEY").await;
+    run(&admin, "ROLLBACK PREPARED 'pgroles_lock_test'").await;
+
+    let lock = first
+        .expect("acquire")
+        .acquired()
+        .expect("a prepared transaction must be ignored");
+    assert!(
+        second.expect("acquire").acquired().is_none(),
+        "a real peer must still be excluded"
+    );
+    lock.release().await;
+}

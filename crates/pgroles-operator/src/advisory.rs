@@ -135,7 +135,14 @@ pub(crate) fn sanitize_identifier(raw: &str) -> String {
 ///
 /// `classid`/`objid` hold the two halves of an advisory key as unsigned values,
 /// so the bigint key is masked to match. The `CASE` skips the membership test
-/// for a login that was dropped while connected. Before PostgreSQL 16, which
+/// for a login that was dropped while connected.
+///
+/// A lock with no pid belongs to a prepared transaction. pgroles never prepares
+/// one, so it is reported as a holder that is not a peer. A pid with no activity
+/// row is left out instead: that session connected or left between the two reads
+/// and may be a peer, so the caller has to look again.
+///
+/// Before PostgreSQL 16, which
 /// introduced the `SET` option, any member could `SET ROLE`.
 const HOLDERS_SQL: &str = "\
     WITH me AS ( \
@@ -146,7 +153,7 @@ const HOLDERS_SQL: &str = "\
         FROM pg_database d WHERE d.datname = current_database() \
     ), holders AS ( \
         SELECT l.pid, a.usename::text AS role, a.usesysid, l.objsubid = 1 AS canonical, \
-               a.usesysid = me.login \
+               coalesce(a.usesysid = me.login, false) \
                  OR EXISTS (SELECT FROM unnest($2::int4[], $3::int4[]) AS own(pid, nonce) \
                             WHERE own.pid = l.pid AND l.objsubid = 2 \
                               AND l.objid::bigint = (own.nonce::bigint & 4294967295)) AS is_self, \
@@ -157,8 +164,8 @@ const HOLDERS_SQL: &str = "\
               OR (l.objsubid = 1 \
                   AND l.classid::bigint = ((me.key >> 32) & 4294967295) \
                   AND l.objid::bigint = (me.key & 4294967295))) \
-        JOIN pg_stat_activity a ON a.pid = l.pid \
-        WHERE l.pid <> pg_backend_pid() \
+        LEFT JOIN pg_stat_activity a ON a.pid = l.pid \
+        WHERE l.pid IS NULL OR (a.pid IS NOT NULL AND l.pid <> pg_backend_pid()) \
     ) \
     SELECT pid, role, bool_or(is_self), \
            bool_or(is_self) OR CASE WHEN EXISTS (SELECT FROM pg_roles r WHERE r.oid = usesysid) \
@@ -175,11 +182,16 @@ struct Holders {
     ignored: Vec<LockHolder>,
     /// Whether one of the ignored holders has the canonical key.
     canonical_ignored: bool,
+    /// Whether a prepared transaction holds either lock.
+    prepared_ignored: bool,
 }
+
+/// `pid`, `role`, `is_self`, `is_peer` and `canonical`, from [`HOLDERS_SQL`].
+type HolderRow = (Option<i32>, Option<String>, bool, bool, bool);
 
 async fn read_holders(conn: &mut PgConnection) -> Result<Holders, sqlx::Error> {
     let (own_pids, own_nonces): (Vec<i32>, Vec<i32>) = own_announcements().iter().copied().unzip();
-    let rows: Vec<(i32, Option<String>, bool, bool, bool)> = sqlx::query_as(HOLDERS_SQL)
+    let rows: Vec<HolderRow> = sqlx::query_as(HOLDERS_SQL)
         .bind(ANNOUNCE_CLASS)
         .bind(own_pids)
         .bind(own_nonces)
@@ -187,7 +199,13 @@ async fn read_holders(conn: &mut PgConnection) -> Result<Holders, sqlx::Error> {
         .await?;
     let (mut peers, mut ignored) = (Vec::new(), Vec::new());
     let mut canonical_ignored = false;
+    let mut prepared_ignored = false;
     for (pid, role, is_self, is_peer, canonical) in rows {
+        let Some(pid) = pid else {
+            prepared_ignored = true;
+            canonical_ignored |= canonical;
+            continue;
+        };
         let holder = LockHolder {
             pid,
             role: role.map(|r| sanitize_identifier(&r)),
@@ -204,6 +222,7 @@ async fn read_holders(conn: &mut PgConnection) -> Result<Holders, sqlx::Error> {
         peers,
         ignored,
         canonical_ignored,
+        prepared_ignored,
     })
 }
 
@@ -329,14 +348,20 @@ pub async fn try_acquire(
         canonical = canonical || lock.try_canonical().await?;
         holders = read_holders(lock.session()).await?;
         if holders.peers.is_empty() && (canonical || holders.canonical_ignored) {
-            if !holders.ignored.is_empty() {
-                let holder = &holders.ignored[0];
+            if let Some(holder) = holders.ignored.first() {
                 tracing::warn!(
                     database_identity,
                     holders = holders.ignored.len(),
                     holder_pid = holder.pid,
                     holder_role = holder.role.as_deref().unwrap_or("<unknown>"),
                     "ignoring a reconcile lock held by a session that is not a pgroles peer"
+                );
+            }
+            if holders.prepared_ignored {
+                tracing::warn!(
+                    database_identity,
+                    "ignoring a reconcile lock held by a prepared transaction; pg_prepared_xacts \
+                     lists its owner"
                 );
             }
             tracing::debug!(pid, database_identity, "acquired advisory lock");

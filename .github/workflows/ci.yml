@@ -304,6 +304,22 @@ jobs:
           docker exec ${{ job.services.postgres.id }} \
             createdb -U postgres pgroles_test
 
+      # Off by default in PostgreSQL. The reconcile-lock tests need it, and a
+      # service container takes no server arguments. Omni boots differently and
+      # is left alone; those tests report that they did not run.
+      - name: Enable prepared transactions
+        if: startsWith(matrix.database.image, 'postgres:')
+        run: |
+          pg() { docker exec ${{ job.services.postgres.id }} psql -h 127.0.0.1 -U postgres -tAc "$1"; }
+          pg "ALTER SYSTEM SET max_prepared_transactions = 10"
+          docker restart ${{ job.services.postgres.id }}
+          for _ in $(seq 30); do
+            [ "$(pg 'SHOW max_prepared_transactions' 2>/dev/null)" = 10 ] && exit 0
+            sleep 1
+          done
+          echo "PostgreSQL did not come back with prepared transactions on" >&2
+          exit 1
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
