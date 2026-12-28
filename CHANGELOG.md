@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **The operator's logs no longer quote parts of a connection URL.** An unsupported `sslmode` in a connection-URL Secret was logged with its value when an `EphemeralAccessRequest` was resolved, and the database driver logged any URL parameter it did not recognise with its value. The operator now logs only that the URL is invalid, or that it has a parameter that is ignored. This corrects the 0.18.1 note that said a resolved value is never logged. (CWE-532)
+
 ## [0.18.1] - 2026-12-28
 
 ### Upgrade notes

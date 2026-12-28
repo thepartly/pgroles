@@ -6,6 +6,7 @@
 pub mod advisory;
 pub mod candidate;
 pub mod concurrency;
+mod connection_url;
 pub mod context;
 pub mod controller_health;
 pub mod crd;
