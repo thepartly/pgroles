@@ -2234,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "pgroles-cli"
-version = "0.18.0"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -2264,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "pgroles-core"
-version = "0.18.0"
+version = "0.18.2"
 dependencies = [
  "base64 0.23.1",
  "hmac",
@@ -2281,7 +2281,7 @@ dependencies = [
 
 [[package]]
 name = "pgroles-inspect"
-version = "0.18.0"
+version = "0.18.2"
 dependencies = [
  "pgroles-core",
  "rand 0.10.4",
@@ -2294,11 +2294,12 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
 name = "pgroles-operator"
-version = "0.18.0"
+version = "0.18.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2337,12 +2338,13 @@ dependencies = [
  "tonic",
  "tower",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "pgroles-wasm"
-version = "0.18.0"
+version = "0.18.2"
 dependencies = [
  "console_error_panic_hook",
  "pgroles-core",
@@ -3798,6 +3800,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracing-opentelemetry"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a904802a1b902f43638b677ff2a650847e3b4404101b6c586d648e8c1e3e8fe"
+dependencies = [
+ "js-sys",
+ "opentelemetry",
+ "tracing",
+ "tracing-core",
+ "tracing-subscriber",
+ "web-time",
+]
+
+[[package]]
 name = "tracing-serde"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4089,6 +4105,16 @@ name = "web-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "web-time"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",

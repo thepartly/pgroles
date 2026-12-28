@@ -651,6 +651,7 @@ fn plan_base_pin(plan: &PostgresPolicyPlan) -> Option<&str> {
 /// 6. Updates the plan status
 /// 7. Marks any older Pending plans with a different hash as Superseded
 #[allow(clippy::too_many_arguments)]
+#[tracing::instrument(name = "create_plan", skip_all)]
 pub async fn create_or_update_plan(
     client: &Client,
     policy: &PostgresPolicy,
@@ -1388,6 +1389,7 @@ pub async fn recorded_plan_failure(client: &Client, namespace: &str, plan_name: 
 /// it in a transaction, and updates the plan status to Applied or Failed.
 /// Persisted SQL on the plan is a redacted review artifact only; apply must not
 /// read it because large plans may store only a truncated preview.
+#[tracing::instrument(name = "execute_plan", skip_all, fields(plan = %plan.name_any()))]
 pub async fn execute_plan(
     client: &Client,
     plan: &PostgresPolicyPlan,
@@ -1730,6 +1732,10 @@ pub(crate) async fn execute_changes_in_transaction(
     Ok(count)
 }
 
+#[tracing::instrument(
+    skip_all,
+    fields(otel.kind = "client", db.system.name = "postgresql", statements = tracing::field::Empty)
+)]
 pub(crate) async fn execute_statements(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     changes: &[pgroles_core::diff::Change],
@@ -1739,11 +1745,21 @@ pub(crate) async fn execute_statements(
 
     for statement in pgroles_core::sql::render_batch_with_context(changes, sql_context)? {
         tracing::debug!(sql = %statement.redacted_sql, "executing");
-        sqlx::query(sqlx::AssertSqlSafe(statement.sql.clone()))
-            .execute(transaction.as_mut())
-            .await?;
+        if let Err(error) =
+            pgroles_inspect::execute_statement(transaction.as_mut(), &statement).await
+        {
+            // The error that propagates holds only PostgreSQL's message, which
+            // rarely says which of the plan's statements it is about.
+            tracing::warn!(
+                sql = %statement.redacted_sql,
+                succeeded_before = statements_executed,
+                "statement failed, rolling back the transaction"
+            );
+            return Err(error.into());
+        }
         statements_executed += 1;
     }
+    tracing::Span::current().record("statements", statements_executed);
 
     Ok(statements_executed)
 }
@@ -1754,6 +1770,7 @@ pub(crate) async fn execute_statements(
 
 /// Best-effort cleanup wrapper used on hot reconciliation paths. Cleanup should
 /// reduce leaked resources, never block otherwise valid reconciliation.
+#[tracing::instrument(name = "clean_up_plans", skip_all)]
 pub async fn cleanup_old_plans_best_effort(
     client: &Client,
     policy: &PostgresPolicy,

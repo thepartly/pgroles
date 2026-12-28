@@ -50,7 +50,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams};
 use kube::{Resource, ResourceExt};
-use tracing::info;
+use tracing::{Instrument, info};
 
 use pgroles_core::model::MembershipEdge;
 use pgroles_core::overlap::{
@@ -438,6 +438,7 @@ fn needs_parent_invalidation(candidate: &PostgresPolicyCandidate) -> bool {
 /// Called from the parent's reconcile while its locks are still held. Failures
 /// planning one candidate are recorded on that candidate and never abort the
 /// parent's reconcile: a proposal is not allowed to break enforcement.
+#[tracing::instrument(name = "plan_candidates", skip_all)]
 pub async fn reconcile_candidates(
     ctx: &OperatorContext,
     policy: &PostgresPolicy,
@@ -827,7 +828,10 @@ async fn shared_inspection(
 
     let plannable = configs.len();
     let union = pgroles_inspect::InspectConfig::union_of(configs.iter());
-    match pgroles_inspect::RawInspection::read(planning.pool, &union).await {
+    match pgroles_inspect::RawInspection::read(planning.pool, &union)
+        .instrument(tracing::info_span!("inspect_database"))
+        .await
+    {
         Ok(raw) => SharedInspection {
             raw: Some(std::sync::Arc::new(raw)),
             inspections: std::sync::atomic::AtomicUsize::new(1),
@@ -847,6 +851,7 @@ async fn shared_inspection(
     }
 }
 
+#[tracing::instrument(name = "plan_candidate", skip_all, fields(candidate = %candidate.name_any()))]
 async fn plan_candidate(
     ctx: &OperatorContext,
     policy: &PostgresPolicy,
@@ -1222,8 +1227,8 @@ async fn resolve_target<'a>(
             )
         })?;
     let advisory_lock = match crate::advisory::try_acquire(&pool, identity.as_str()).await {
-        Ok(Some(lock)) => Some(lock),
-        Ok(None) => {
+        Ok(crate::advisory::LockAttempt::Acquired(lock)) => Some(lock),
+        Ok(crate::advisory::LockAttempt::Contended { .. }) => {
             return Err(ReconcileError::LockContention(
                 identity.as_str().to_string(),
                 "candidate target override advisory lock held by another session — this is also \

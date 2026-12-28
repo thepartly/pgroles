@@ -5,8 +5,8 @@ description: >-
   Define roles, memberships, grants, and default privileges in YAML
   and let the operator converge your database to the desired state.
 type: application
-version: 0.18.0
-appVersion: "0.18.0"
+version: 0.18.2
+appVersion: "0.18.2"
 icon: https://raw.githubusercontent.com/thepartly/pgroles/main/docs/public/logo.svg
 sources:
   - https://github.com/thepartly/pgroles
@@ -16,16 +16,8 @@ maintainers:
     url: https://hardbyte.nz
 annotations:
   artifacthub.io/changes: |
-    - kind: added
-      description: 'Policies can manage privileges on foreign tables, foreign servers and foreign-data wrappers, and the UndeclaredAccess condition reports roles outside every policy that hold access in managed schemas.'
-    - kind: changed
-      description: 'Additive policies enforce explicit ensure: absent grants and default privileges, so a policy with approval: auto can revoke on its first reconcile after the upgrade.'
-    - kind: changed
-      description: 'Policies that name an object of the wrong kind or that does not exist, or that grant to an undeclared role, stop with a reason instead of replanning the same change.'
     - kind: security
-      description: 'A pre-existing Secret can no longer choose a generated password. The operator uses only Secrets it recorded, or ones a policy adopts explicitly.'
-    - kind: changed
-      description: 'Apply the 0.18 CRDs before the controller, then the reference admission policies.'
+      description: 'The operator logs no longer quote parts of a connection URL when it is invalid or has a parameter the database driver does not recognise.'
   artifacthub.io/category: database
   artifacthub.io/operator: "true"
   artifacthub.io/prerelease: "false"

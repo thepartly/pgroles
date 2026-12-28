@@ -38,6 +38,25 @@ operator:
 
 Use a positive integer for bounded concurrency. `0` restores kube-rs's unbounded behavior and should be reserved for controlled troubleshooting. An invalid value prevents the operator from starting and names `RECONCILE_CONCURRENCY` in the error.
 
+### Restricting which hosts the operator connects to
+
+A `PostgresPolicy` names the database host, and the operator sends that host a credential: a password from a Secret, or a token for its own workload identity. By default any host is allowed, so anyone who can create a policy can choose where the credential goes. To limit that, list the permitted hosts in `PGROLES_ALLOWED_HOSTS`:
+
+```yaml
+operator:
+  env:
+    - name: PGROLES_ALLOWED_HOSTS
+      value: "db.internal,reader.db.internal"
+```
+
+- Each entry is a host name or IP address. Names are compared exactly, ignoring case. Ports, wildcards and suffixes are not supported. Write an internationalised name in its ASCII (`xn--`) form.
+- The list applies to every policy, whether it uses `params` or a connection URL.
+- While the list is set, a connection URL that uses `hostaddr` or a Unix socket is refused, because either one replaces the named host.
+- A refused policy has `Ready=False` with the reason `HostNotAllowed`. The host is left out of the message because it can come from a Secret.
+- Include every host that has active temporary access. The operator can't revoke that access when it expires while the host is missing from the list.
+- Don't set `PGHOSTADDR` on the operator together with this list. It redirects every connection, so every policy is refused.
+- If the variable is set but names no host, or has an entry that is not a host, the operator does not start. Unset it to allow every host.
+
 ### Measuring expensive policies
 
 Inspection metrics include raw `acl_rows`, final `grants`, and concrete

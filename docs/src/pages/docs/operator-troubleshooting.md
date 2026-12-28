@@ -45,6 +45,9 @@ kubectl logs --namespace pgroles-system \
   --all-containers --tail=200
 ```
 
+Each line names the object it is about, so you can
+[follow one policy](/docs/operator-monitoring#logs).
+
 Adjust `pgroles-system` and the instance label if you used different Helm
 release or namespace names.
 
@@ -55,6 +58,7 @@ release or namespace names.
 | No status, or the policy kind is unknown | CRD, operator Deployment, RBAC, or admission problem. [Diagnose no status](#no-status-or-no-reconcile). |
 | `SecretMissing`, `SecretFetchFailed` | A connection or role-password Secret cannot be read. [Check Secrets](#secret-errors). |
 | `InvalidConnectionParams` | A structured field or URL is empty or invalid. [Check the connection](#connection-and-authentication). |
+| `HostNotAllowed` | The host is not in the operator's `PGROLES_ALLOWED_HOSTS`. [Check the allowed hosts](/docs/operator-operations#restricting-which-hosts-the-operator-connects-to). |
 | `DatabaseConnectionFailed` | DNS, network, TLS, database, or PostgreSQL login failure. [Check the connection](#connection-and-authentication). |
 | `GcpAuthFailed`, `SetRoleFailed` | Workload Identity token or post-login role switch failed. [Check authentication](#connection-and-authentication). |
 | `InvalidSpec` | The object passed admission but is not a valid pgroles policy. [Check policy validation](#policy-validation). |

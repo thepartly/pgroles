@@ -66,6 +66,13 @@ impl Database {
                     .await
                     .context("the database did not answer")?
                     .context("failed to connect to the database")?;
+                // Pin search_path before any catalog query, so a planted
+                // operator cannot run in this session; see
+                // crate::database::PIN_SEARCH_PATH_SQL.
+                sqlx::query(crate::database::PIN_SEARCH_PATH_SQL)
+                    .execute(&mut connection)
+                    .await
+                    .context("failed to pin search_path")?;
                 let map = read_access_map(&mut connection)
                     .await
                     .context("failed to read who has access")?;

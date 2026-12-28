@@ -102,8 +102,9 @@ policy convergence, and cannot detect every stalled controller. Quiet watches
 and reconnects have no time-since-event timeout, since an unchanged collection
 can be healthy. `/livez` reports that the HTTP handler can respond.
 
-Metrics are exported via OpenTelemetry OTLP when standard OTel endpoint
-environment variables are set, for example:
+Metrics, [logs](/docs/operator-monitoring#logs) and
+[traces](/docs/operator-monitoring#traces) are exported via OpenTelemetry OTLP when
+standard OTel endpoint environment variables are set. For metrics, for example:
 
 ```yaml
 operator:

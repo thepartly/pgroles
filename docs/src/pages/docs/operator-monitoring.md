@@ -51,15 +51,77 @@ operator:
       value: none
 ```
 
-The reference Collector accepts metrics only. To export logs through OTLP, add a
-logs pipeline and backend exporter, then enable the operator's log endpoint.
-Choose one log path to avoid ingesting both stdout and OTLP copies. Lifecycle
+The reference Collector accepts metrics only. To export logs or traces through
+OTLP, add a pipeline and backend exporter for each, then enable the operator's
+endpoint for that signal. `OTEL_EXPORTER_OTLP_ENDPOINT` enables all three signals;
+set `OTEL_LOGS_EXPORTER` or `OTEL_TRACES_EXPORTER` to `none` if your Collector has
+no pipeline for one. Choose one log path to avoid ingesting both stdout and OTLP copies. Lifecycle
 audit events require external retention, access controls and a searchable backend;
 Kubernetes Events and pod logs alone are not a durable audit archive.
 
+## Logs
+
+The operator writes one JSON object per line to standard output. A line written
+during a reconcile has these keys, however deep in the operator it comes from:
+
+| Key | Content |
+| --- | --- |
+| `reconcile` | The object being reconciled: `object.kind`, `object.namespace`, `object.name`, `object.uid` and `object.generation` |
+| `target` | The module that wrote the line, which is what `RUST_LOG` matches |
+| `trace_id`, `span_id` | The trace the line belongs to, when traces are exported and this one is sampled |
+
+This follows one policy:
+
+```bash
+kubectl logs --namespace pgroles-system deployment/pgroles-operator --tail=-1 \
+  | jq -c 'select(.reconcile["object.name"] == "orders") | {timestamp, level, fields}'
+```
+
+OTLP log records carry the same `object.*` attributes and the trace context.
+
+A policy's reconcile ends with one `reconcile completed`, `reconcile deferred` or
+`reconcile failed` line. `reconcile deferred` means it is waiting for a database
+lock or for another object's cleanup, which is normal. `reconcile failed` is logged
+at `ERROR` with the whole error. A `requeuing` line then gives the delay before the
+next attempt.
+
+`RUST_LOG` sets the level, for example `info,pgroles_operator=debug`. Add
+`sqlx=debug` to log the text and timing of the queries the operator runs. A
+statement that sets a role's password is only ever logged with the password
+replaced by `[REDACTED]`.
+
+## Traces
+
+Each reconcile is one trace. Under its `reconcile` span, which records the object,
+`outcome` and `reason`, are spans for the phases:
+
+| Span | Work |
+| --- | --- |
+| `connect_database` | Read the connection Secret, and connect if there is no pool yet |
+| `acquire_advisory_lock` | Take the database's lock |
+| `resolve_target_identity`, `compose_ephemeral_access` | Identify the server, and add active temporary access |
+| `inspect_database` | Read the current roles and privileges |
+| `compute_changes`, `resolve_passwords`, `evaluate_execution_guards` | Work out the changes and check they are safe |
+| `recognize_promotion`, `create_plan` | Match a reviewed candidate, and write the plan |
+| `execute_plan`, `execute_statements` | Run the plan's SQL |
+| `plan_candidates`, `plan_candidate` | Plan the policy's open candidates |
+| `clean_up_plans` | Delete old plans |
+
+`RUST_LOG` applies to spans too. These are `INFO` spans, so a level of `warn` turns
+off traces and the `reconcile` key. Add `pgroles_inspect=debug` for a span per
+inspection query group, and `kube_client=debug` for a span per Kubernetes API
+request. Log lines written inside a span are attached to it as events. The Helm chart
+sets `pgroles_operator=debug`, so by default a trace includes the SQL pgroles runs,
+with role, schema and object names but with passwords redacted. Set `RUST_LOG=info` to
+leave it out; a statement that fails is still included. The query log of the database driver, `sqlx`, is
+left out of traces.
+
+`OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` choose which traces are
+exported. The default is all of them.
+
 ## Resource identity
 
-Metrics and logs share one process resource. Defaults are `service.name` =
+Metrics, logs and traces share one process resource. Defaults are `service.name` =
 `pgroles-operator`, the binary's `service.version`, and a random per-process
 `service.instance.id`. The resource also includes the SDK name, language and
 version as `telemetry.sdk.*`. `OTEL_RESOURCE_ATTRIBUTES` overrides defaults, then a

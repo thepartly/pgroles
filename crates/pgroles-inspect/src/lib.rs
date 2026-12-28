@@ -12,6 +12,7 @@ pub mod azure_auth;
 mod capabilities;
 pub mod cloud;
 mod defaults;
+mod execute;
 mod guards;
 mod identity;
 mod membership_options;
@@ -42,6 +43,7 @@ use pgroles_core::ownership::ManagedScope;
 // Re-export the sub-modules' public items for testing / advanced use.
 pub use access::{AccessError, AccessReader};
 pub use cloud::{CloudProvider, PrivilegeLevel, detect_privilege_level};
+pub use execute::execute_statement;
 pub use guards::{
     ExecutionBlocker, ExecutionGuard, ExecutionGuardFindings, ExecutionSettings,
     evaluate_execution_guards, refused_schema_owner_transfers,
@@ -1094,6 +1096,7 @@ pub async fn inspect(pool: &PgPool, config: &InspectConfig) -> Result<RoleGraph,
 /// Read-then-derive over a single config: exactly the shared path
 /// ([`RawInspection`]) with a scope of one, so a caller inspecting one config
 /// and a caller deriving it from a wider snapshot run the same code.
+#[tracing::instrument(name = "inspect_database", skip_all)]
 pub async fn inspect_with_diagnostics(
     pool: &PgPool,
     config: &InspectConfig,

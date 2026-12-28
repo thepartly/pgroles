@@ -7,11 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Added an opt-in allowlist of database hosts, `PGROLES_ALLOWED_HOSTS`.** A `PostgresPolicy` names the host the operator connects to and sends a credential to. Set the variable to a comma-separated list and the operator refuses any other host, with the reason `HostNotAllowed`. While it is set, connection URLs that use `hostaddr` or a Unix socket are refused too. Leave it unset and nothing changes. A value that names no host stops the operator from starting. See [Restricting which hosts the operator connects to](https://thepartly.github.io/pgroles/docs/operator-operations/#restricting-which-hosts-the-operator-connects-to).
+
 ### Fixed
 
 - Order revokes using each grant's `WITH GRANT OPTION` flag, including on databases, foreign tables, servers and wrappers. Reciprocal grants and privileges delegated in opposite directions can now be removed in one apply. Grantors keep shared schema `USAGE` until their object revokes run.
 - Block relation revokes that would also remove unmanaged column grants. `diff` reports `ColumnGrantOverlap` with the grantor, grantee, privilege and an example column. The CLI and operator stop before applying the plan.
 - Show explicit grant and default privilege revocations in the additive policy view of `pgroles ui`, including the schema name for schema revokes.
+
+## [0.18.2] - 2026-12-28
+
+### Security
+
+- **The operator's logs no longer quote parts of a connection URL.** An unsupported `sslmode` in a connection-URL Secret was logged with its value when an `EphemeralAccessRequest` was resolved, and the database driver logged any URL parameter it did not recognise with its value. The operator now logs only that the URL is invalid, or that it has a parameter that is ignored. Logs and span events exported over OTLP carried the same text. If any of these are widely readable, check them for such values. Affects pgroles-operator through 0.18.1. (CWE-532)
+
+## [0.18.1] - 2026-12-28
+
+### Upgrade notes
+
+- **The operator now exports traces wherever `OTEL_EXPORTER_OTLP_ENDPOINT` is set.** Set `OTEL_TRACES_EXPORTER=none` if your Collector has no traces pipeline. With the Helm chart's default `RUST_LOG`, traces include the SQL pgroles runs, with passwords redacted.
+- **Some operator log lines changed.** A failed reconcile was logged two to four times and is now one `reconcile failed` line at `ERROR`. Waiting for a database lock, or for temporary access to be revoked, is `reconcile deferred` at `INFO` and no longer an error. The requeue lines are at `INFO` and leave out the error. Check any alert that matches the old lines.
+
+### Added
+
+- **The operator traces each reconcile,** with a span for every phase from connecting to executing the plan. See [Monitoring the operator](https://thepartly.github.io/pgroles/docs/operator-monitoring/).
+- **Every line the operator logs during a reconcile names its object,** in a `reconcile` key, along with its `target` and trace. Before, lines such as `requeue with jitter` or `plan executed successfully` did not say which policy they were for.
+- The operator logs the outcome and duration of each policy reconcile, and which statement failed when an apply is rolled back.
+- **The operator raises a Warning Event (`ReconcileLockContention`) when a reconcile has been blocked on its advisory lock for over a minute,** naming the session currently holding the lock by pid and role. Brief contention during normal multi-replica operation, and a lock held by the operator's own replicas, stay silent.
+
+### Security
+
+- **Pinned `search_path` on every connection pgroles opens.** The operator and CLI run catalog introspection with unqualified operators and helpers; without a pinned `search_path` a role that can create objects in a schema on the session path could plant a look-alike that then ran inside pgroles' privileged session, escalating its own privileges. All connections now pin `pg_catalog, pg_temp` (the operator keeps its optional `SET ROLE`, pinning afterwards). A routine grant generated before this change can name a `public` argument type without its schema (`area(rvshape, integer)`), use a built-in alias such as `int`, or name an overload by its bare public type, none of which resolve under the pinned path; such a signature is recovered by retrying the lookup once with `public` on the path for a single `to_regprocedure` statement (in a transaction, no user operators, `pg_catalog` first), so an upgrade neither stops managing nor silently skips revoking it. A type from a schema the fixed retry path does not include (for example `extensions`) must still be named with its schema. Affects pgroles-operator and pgroles-cli through 0.18.0. (CWE-426)
+- **Kept Secret-derived connection values out of policy status, Events and logs.** Connection details such as the host, port, database name, username or `sslMode` can be resolved from a Secret that the policy author cannot read. A value that failed validation, and the database connection errors that can quote one, could reach `status.conditions` — and, with tracing enabled, operator logs and exported spans — where a reader without access to that Secret could see it. These paths now carry only the field name or the database SQLSTATE. Two log-only cases for connection-URL Secrets remained and are fixed in 0.18.2. Upgrading does not remove values already written: they may remain in `status.conditions` and `status.last_error`, in Events, in stored logs and in etcd backups, so rotate any Secret that could have been exposed. Affects pgroles-operator through 0.18.0. (CWE-209, CWE-532)
+- **Password verifiers no longer reach the log.** pgroles redacts them in its own log lines, but sqlx also logged the full `ALTER ROLE ... PASSWORD` statement: at `DEBUG`, and at the default level when it took longer than a second, for example while waiting for a lock. This affected the operator, `pgroles apply` and, for the operator, logs exported through OTLP. From 0.4.0 the logged value was a SCRAM-SHA-256 verifier, not the password itself, but it allows offline guessing. In 0.2.0 and 0.3.0 it was the password in cleartext. If your logs or saved `pgroles apply` output are widely readable, search them for `SCRAM-SHA-256$`, and for `ALTER ROLE` lines containing `PASSWORD` if you ran 0.2.0 or 0.3.0, and rotate the passwords you find. Affects pgroles-operator and pgroles-cli from 0.2.0 through 0.18.0. (CWE-532)
+- **Built the operator's connection URL from validated parts.** When a connection is given as individual params, the resolved host is rejected if it contains characters that are not valid in a URL authority, the port is parsed as a number, and the username and database name are percent-encoded. The connect path trims a host, database name or username resolved from a Secret, so a value with a trailing newline still connects. The target fingerprint that binds temporary access to its database is left untrimmed, matching earlier releases, so a grant resolved before this change still matches its target and is revoked at expiry.
+- **Bounded operator database work with `lock_timeout` and `statement_timeout`.** The operator sets `lock_timeout` (30s) and `statement_timeout` (300s) on every connection, so a single statement blocked on a lock can no longer stall a policy's reconcile indefinitely.
+- **The generated wildcard `REVOKE` SQL is safe to run under any PostgreSQL client.** pgroles wraps a wildcard `REVOKE ... ON ALL` in a PL/pgSQL `DO` block; the dollar-quote tag for that block is now chosen so it cannot occur in the block body, keeping schema and role names contained within their string literals rather than able to terminate the block. Emitted SQL and approval digests are unchanged for names that do not contain the tag. Affects pgroles-core through 0.18.0. (CWE-116)
 
 ## [0.18.0] - 2026-12-24
 
