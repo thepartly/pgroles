@@ -15,6 +15,7 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use tokio::sync::{Mutex, RwLock};
 use tracing::Instrument;
 
+use crate::allowed_hosts::AllowedHosts;
 use crate::crd::{ConnectionAuth, ConnectionSpec, GcpWorkloadIdentityAuth, SecretKeySelector};
 use crate::observability::OperatorObservability;
 use crate::plan::PlanRetention;
@@ -541,6 +542,9 @@ pub struct OperatorContext {
 
     /// Fetches short-lived provider-backed database passwords.
     token_provider: Arc<dyn ConnectionTokenProvider>,
+
+    /// Database hosts the operator may connect to.
+    allowed_hosts: AllowedHosts,
 }
 
 impl OperatorContext {
@@ -565,7 +569,16 @@ impl OperatorContext {
             database_locks: Arc::new(Mutex::new(HashMap::new())),
             lock_contention: Arc::new(crate::lock_contention::LockContentionTracker::default()),
             token_provider: Arc::new(DefaultConnectionTokenProvider::default()),
+            allowed_hosts: AllowedHosts::default(),
         }
+    }
+
+    /// Restrict which database hosts the operator connects to, typically with
+    /// the value [`AllowedHosts::from_env`] resolves at startup.
+    #[must_use]
+    pub fn with_allowed_hosts(mut self, allowed_hosts: AllowedHosts) -> Self {
+        self.allowed_hosts = allowed_hosts;
+        self
     }
 
     /// Record a contended reconcile-lock acquire for `database` by a session
@@ -1013,6 +1026,12 @@ impl OperatorContext {
             .resolve_connection_url_with_metadata(namespace, connection)
             .await?;
 
+        let connect_options = PgConnectOptions::from_str(&resolved.database_url)
+            .map_err(|err| classify_pool_connect_error(resolved.set_role.as_deref(), err))?;
+        if !self.allowed_hosts.permits(&connect_options) {
+            return Err(ContextError::HostNotAllowed);
+        }
+
         // Create pool with explicit sizing. Reconciliation holds one dedicated
         // connection for PostgreSQL advisory locking and needs additional pool
         // capacity for inspection/apply queries.
@@ -1046,7 +1065,7 @@ impl OperatorContext {
                     Ok(())
                 })
             })
-            .connect(&resolved.database_url)
+            .connect_with(connect_options)
             .await
             .map_err(|err| classify_pool_connect_error(resolved.set_role.as_deref(), err))?;
 
@@ -1201,6 +1220,13 @@ pub enum ContextError {
     #[error("connection param \"{field}\" resolved to an empty or whitespace-only value")]
     EmptyResolvedValue { field: String },
 
+    // The host can come from a Secret the policy author cannot read, so it is
+    // not named.
+    #[error(
+        "the connection's host is not in the operator's allowed hosts, or the connection URL sets hostaddr or a Unix socket"
+    )]
+    HostNotAllowed,
+
     #[error("connection URL is invalid: {detail}")]
     InvalidDatabaseUrl { detail: String },
 
@@ -1350,6 +1376,39 @@ mod tests {
             calls: 0.into(),
             fail: false,
         }))
+    }
+
+    #[tokio::test]
+    async fn a_host_outside_the_allowlist_is_never_contacted() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connection: ConnectionSpec = serde_yaml::from_str(&format!(
+            "params:\n  host: 127.0.0.1\n  port: {port}\n  dbname: app\n  username: executor\n  password: secretpass\n"
+        ))
+        .unwrap();
+        let allowing = |host: &str| {
+            no_token_context()
+                .with_allowed_hosts(AllowedHosts::Restricted([host.to_string()].into()))
+        };
+
+        let refused = allowing("db.internal");
+        let error = tokio::select! {
+            result = refused.get_or_create_pool("default", &connection) => {
+                result.expect_err("the host is not allowed")
+            }
+            _ = listener.accept() => panic!("a refused host was contacted"),
+        };
+        assert!(matches!(error, ContextError::HostNotAllowed), "{error:?}");
+        assert!(!error.to_string().contains("127.0.0.1"));
+
+        // The same connection is attempted once its host is listed.
+        let allowed = allowing("127.0.0.1");
+        tokio::select! {
+            result = allowed.get_or_create_pool("default", &connection) => {
+                panic!("the listener is not PostgreSQL: {:?}", result.err())
+            }
+            accepted = listener.accept() => assert!(accepted.is_ok()),
+        }
     }
 
     #[tokio::test]

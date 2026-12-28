@@ -1,111 +1,240 @@
 //! Operator-wide allowlist of database hosts the operator may connect to.
 
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 
-/// Hosts the operator is permitted to open connections to.
+use sqlx::ConnectOptions;
+use sqlx::postgres::PgConnectOptions;
+
+/// Hosts the operator is permitted to open database connections to.
 ///
-/// A `PostgresPolicy` chooses the database host it reconciles, and in `params`
-/// mode with workload-identity `auth` the operator mints a token — or resolves a
-/// namespace Secret — and sends it to that host. Without a bound, a policy
-/// author can point the operator at a host they control and harvest whatever
-/// credential it would send: a confused deputy. When set, this allowlist caps
-/// the hosts the operator will ever connect to, whichever namespace or policy
-/// asks.
+/// A `PostgresPolicy` names the host the operator connects to, and the operator
+/// sends that host a credential: a password from a Secret, or a token minted
+/// from its own workload identity. The allowlist lets whoever runs the operator
+/// decide which hosts can receive one, whichever policy asks.
 ///
-/// Opt-in: unset leaves the operator unrestricted, so an upgrade changes
-/// nothing until an allowlist is configured. Matching is an exact,
-/// case-insensitive comparison of the resolved host — deliberately no wildcard
-/// or suffix matching, which are easy to widen by accident.
+/// Matching is an exact, case-insensitive comparison. There is no wildcard or
+/// suffix matching, which is easy to widen by accident.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum AllowedHosts {
-    /// No allowlist configured — every host is permitted (the default).
+    /// No allowlist is configured, so every host is permitted.
     #[default]
     Unrestricted,
-    /// Only these hosts, compared case-insensitively, are permitted.
+    /// Only these hosts are permitted. Entries are normalised.
     Restricted(BTreeSet<String>),
 }
 
 impl AllowedHosts {
-    /// Comma-separated list of permitted hosts. Unset or empty leaves the
-    /// operator unrestricted.
+    /// Comma-separated list of permitted hosts.
     pub const ENV: &'static str = "PGROLES_ALLOWED_HOSTS";
 
     /// Resolve the allowlist from the process environment.
-    #[must_use]
-    pub fn from_env() -> Self {
-        Self::from_lookup(|variable| std::env::var(variable).ok())
+    ///
+    /// Unset means unrestricted. A value that is set but names no host is an
+    /// error: it usually comes from a template that rendered to nothing, and
+    /// treating it as unset would silently remove the restriction.
+    pub fn from_env() -> Result<Self, AllowedHostsConfigError> {
+        match std::env::var(Self::ENV) {
+            Ok(value) => Self::parse(&value),
+            Err(std::env::VarError::NotPresent) => Ok(Self::Unrestricted),
+            Err(std::env::VarError::NotUnicode(_)) => Err(AllowedHostsConfigError::NotUnicode {
+                variable: Self::ENV,
+            }),
+        }
     }
 
-    /// [`Self::from_env`] over an arbitrary lookup, so parsing is testable
-    /// without mutating process-global environment state.
-    fn from_lookup(lookup: impl Fn(&'static str) -> Option<String>) -> Self {
-        match lookup(Self::ENV) {
-            None => Self::Unrestricted,
-            Some(value) => {
-                let hosts: BTreeSet<String> = value
-                    .split(',')
-                    .map(|host| host.trim().to_ascii_lowercase())
-                    .filter(|host| !host.is_empty())
-                    .collect();
-                if hosts.is_empty() {
-                    // An all-whitespace value is treated as unset rather than an
-                    // allowlist that blocks every host, which is never a useful
-                    // configuration and would silently stall every reconcile.
-                    Self::Unrestricted
-                } else {
-                    Self::Restricted(hosts)
-                }
+    fn parse(value: &str) -> Result<Self, AllowedHostsConfigError> {
+        let mut hosts = BTreeSet::new();
+        for entry in value.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let host = normalize(entry);
+            // An entry that can never match, such as `db:5432` or `*.internal`,
+            // would otherwise only show up as policies that cannot connect.
+            let is_name = host
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
+            if !is_name && host.parse::<IpAddr>().is_err() {
+                return Err(AllowedHostsConfigError::NotAHost {
+                    variable: Self::ENV,
+                    entry: entry.to_string(),
+                });
+            }
+            hosts.insert(host);
+        }
+        if hosts.is_empty() {
+            return Err(AllowedHostsConfigError::Empty {
+                variable: Self::ENV,
+            });
+        }
+        Ok(Self::Restricted(hosts))
+    }
+
+    /// Whether a connection made with `options` stays within the allowlist.
+    ///
+    /// This takes the driver's parsed options, not the URL or params they came
+    /// from, so it judges the target the driver will use. A Unix socket or a
+    /// `hostaddr` replaces the named host as the target, so neither can be
+    /// vouched for by name and both are refused.
+    #[must_use]
+    pub fn permits(&self, options: &PgConnectOptions) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Restricted(hosts) => {
+                options.get_socket().is_none()
+                    && hosts.contains(&normalize(options.get_host()))
+                    && !has_hostaddr(options)
             }
         }
     }
+}
 
-    /// Whether the operator may connect to `host`.
-    #[must_use]
-    pub fn is_allowed(&self, host: &str) -> bool {
-        match self {
-            Self::Unrestricted => true,
-            Self::Restricted(hosts) => hosts.contains(&host.trim().to_ascii_lowercase()),
-        }
-    }
+/// Lowercase, and without the brackets a URL puts around an IPv6 address.
+fn normalize(host: &str) -> String {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+        .to_ascii_lowercase()
+}
 
-    /// Whether an allowlist is in force (as opposed to the unrestricted default).
-    #[must_use]
-    pub fn is_restricted(&self) -> bool {
-        matches!(self, Self::Restricted(_))
-    }
+/// Whether the parsed options carry a `hostaddr`. The driver has no accessor
+/// for it, but includes it when it renders the options as a URL.
+fn has_hostaddr(options: &PgConnectOptions) -> bool {
+    options
+        .clone()
+        // Rendering interpolates these unescaped and panics if the result is
+        // not a URL, and they can come from a Secret.
+        .username("user")
+        .host("localhost")
+        .to_url_lossy()
+        .query_pairs()
+        .any(|(key, _)| key == "hostaddr")
+}
+
+/// Why a `PGROLES_ALLOWED_HOSTS` value was refused at startup.
+#[derive(Debug, thiserror::Error)]
+pub enum AllowedHostsConfigError {
+    #[error("{variable} is set but names no host; unset it to allow every host")]
+    Empty { variable: &'static str },
+    #[error(
+        "{variable} entry {entry:?} is not a host name or IP address; ports and wildcards are not supported"
+    )]
+    NotAHost {
+        variable: &'static str,
+        entry: String,
+    },
+    #[error("{variable} is not valid unicode")]
+    NotUnicode { variable: &'static str },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::str::FromStr;
 
-    #[test]
-    fn unset_is_unrestricted_and_allows_any_host() {
-        let hosts = AllowedHosts::from_lookup(|_| None);
-        assert_eq!(hosts, AllowedHosts::Unrestricted);
-        assert!(hosts.is_allowed("anything.example.com"));
-        assert!(!hosts.is_restricted());
+    fn permits(allowed: &str, url: &str) -> bool {
+        AllowedHosts::parse(allowed)
+            .expect("valid allowlist")
+            .permits(&PgConnectOptions::from_str(url).expect("valid URL"))
     }
 
     #[test]
-    fn empty_or_whitespace_value_is_treated_as_unset() {
-        assert_eq!(
-            AllowedHosts::from_lookup(|_| Some("   ,  , ".to_string())),
-            AllowedHosts::Unrestricted
-        );
+    fn a_value_that_names_no_host_is_refused() {
+        for value in ["", "   ", " , ,"] {
+            assert!(
+                matches!(
+                    AllowedHosts::parse(value),
+                    Err(AllowedHostsConfigError::Empty { .. })
+                ),
+                "{value:?}"
+            );
+        }
     }
 
     #[test]
-    fn restricted_allows_only_listed_hosts_case_insensitively() {
-        let hosts =
-            AllowedHosts::from_lookup(|_| Some("db.internal, Reader.DB.Internal ".to_string()));
-        assert!(hosts.is_restricted());
-        assert!(hosts.is_allowed("db.internal"));
-        assert!(hosts.is_allowed("DB.INTERNAL"));
-        assert!(hosts.is_allowed(" reader.db.internal "));
-        assert!(!hosts.is_allowed("evil.example.com"));
-        // No suffix or substring matching.
-        assert!(!hosts.is_allowed("db.internal.evil.com"));
-        assert!(!hosts.is_allowed("notdb.internal"));
+    fn an_entry_that_could_never_match_is_refused() {
+        for value in [
+            "db.internal:5432",
+            "*.internal",
+            "db.internal, postgres://other",
+            "db one",
+        ] {
+            assert!(
+                matches!(
+                    AllowedHosts::parse(value),
+                    Err(AllowedHostsConfigError::NotAHost { .. })
+                ),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn listed_hosts_match_exactly_and_case_insensitively() {
+        let allowed = "db.internal, Reader.DB.Internal,10.0.0.7,";
+        for host in [
+            "db.internal",
+            "DB.INTERNAL",
+            "reader.db.internal",
+            "10.0.0.7",
+        ] {
+            assert!(
+                permits(allowed, &format!("postgres://u@{host}/app")),
+                "{host}"
+            );
+        }
+        for host in [
+            "other.internal",
+            "db.internal.other.com",
+            "notdb.internal",
+            "db.internal.",
+        ] {
+            assert!(
+                !permits(allowed, &format!("postgres://u@{host}/app")),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipv6_matches_with_or_without_brackets() {
+        for allowed in ["fd00::7", "[FD00::7]"] {
+            assert!(permits(allowed, "postgres://u@[fd00::7]:5432/app"));
+            assert!(!permits(allowed, "postgres://u@[fd00::8]:5432/app"));
+        }
+    }
+
+    #[test]
+    fn the_target_is_judged_after_the_driver_has_parsed_the_url() {
+        for url in [
+            "postgres://u@db.internal/app?host=other.internal",
+            "postgres://u@db.internal/app?%68ost=other.internal",
+            "postgres://u@db.internal/app?hostaddr=10.0.0.5",
+            "postgres://u@db.internal/app?%68ostaddr=10.0.0.5",
+            "postgres://u@db.internal/app?host=/run/postgresql",
+            "postgres://u@db.internal/app?host=/run/postgresql&host=db.internal",
+            "postgres://u@%2Frun%2Fpostgresql/app",
+            "postgres://u@other.internal,db.internal/app",
+            "postgres://u@db.internal,other.internal/app",
+        ] {
+            assert!(!permits("db.internal", url), "{url}");
+            assert!(
+                AllowedHosts::Unrestricted.permits(&PgConnectOptions::from_str(url).unwrap()),
+                "{url}"
+            );
+        }
+        // The last `host` is the one used.
+        assert!(permits(
+            "db.internal",
+            "postgres://u@other.internal/app?host=db.internal"
+        ));
+    }
+
+    #[test]
+    fn a_username_that_is_not_url_safe_is_handled() {
+        for user in ["a%3A99999999%40b", "%2F%2F%5B", "a%3Fhostaddr%3D10.0.0.5"] {
+            assert!(permits(
+                "db.internal",
+                &format!("postgres://{user}@db.internal/app")
+            ));
+        }
     }
 }

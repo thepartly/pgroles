@@ -40,7 +40,7 @@ Use a positive integer for bounded concurrency. `0` restores kube-rs's unbounded
 
 ### Restricting which hosts the operator connects to
 
-A `PostgresPolicy` names the database host it reconciles, and in `params` mode with workload-identity `auth` the operator mints a token for that host. By default any host a policy names is allowed, so a policy author who can create policies could point the operator at a host they control. Set `PGROLES_ALLOWED_HOSTS` to a comma-separated allowlist to cap the hosts the operator will ever connect to:
+A `PostgresPolicy` names the database host, and the operator sends that host a credential: a password from a Secret, or a token for its own workload identity. By default any host is allowed, so anyone who can create a policy can choose where the credential goes. To limit that, list the permitted hosts in `PGROLES_ALLOWED_HOSTS`:
 
 ```yaml
 operator:
@@ -49,7 +49,11 @@ operator:
       value: "db.internal,reader.db.internal"
 ```
 
-Matching is an exact, case-insensitive comparison of the resolved host — there is no wildcard or suffix matching. Leaving the variable unset (or empty) keeps the operator unrestricted, so adding it changes nothing until you list hosts. A policy whose resolved host is not on the list fails to reconcile with an invalid-connection error; the rejected host is not written to the policy status and is logged operator-side at debug level only.
+- Each entry is a host name or IP address, compared exactly and ignoring case. Ports, wildcards and suffixes are not supported.
+- The list applies to every policy, whether it uses `params` or a connection URL.
+- While the list is set, a connection URL that uses `hostaddr` or a Unix socket is refused, because either one replaces the named host.
+- A refused policy has `Ready=False` with the reason `HostNotAllowed`. The host is left out of the message because it can come from a Secret.
+- If the variable is set but names no host, or has an entry that is not a host, the operator does not start. Unset it to allow every host.
 
 ### Measuring expensive policies
 
