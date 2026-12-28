@@ -2687,31 +2687,14 @@ async fn apply_scoped_memberships_under_lock(
     {
         return Ok(retained);
     }
-    let result: Result<_, ReconcileError> = async {
-        let mut tx = database.pool.begin().await?;
-        let count = crate::plan::execute_statements(&mut tx, &changes, &sql_context).await?;
-        // Provider DDL does not take the operator's advisory lock. Roll back
-        // a name-based GRANT or REVOKE if it targeted a different login.
-        if let Some(oid) = resolved.subject_oid {
-            let valid = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT FROM pg_catalog.pg_roles
-                 WHERE oid::bigint = $1 AND rolname::text = $2 AND (rolcanlogin OR $3))",
-            )
-            .bind(oid)
-            .bind(subject)
-            .bind(operation == ScopedPlanOperation::Revoke)
-            .fetch_one(tx.as_mut())
-            .await?;
-            if !valid {
-                return Err(ReconcileError::InvalidSpec(
-                    "ephemeral login changed during execution".into(),
-                ));
-            }
-        }
-        database.lock.ensure_peer().await?;
-        tx.commit().await?;
-        Ok(count)
-    }
+    let result = execute_scoped_changes(
+        database.pool,
+        database.lock,
+        &changes,
+        &sql_context,
+        resolved.subject_oid.map(|oid| (oid, subject.as_str())),
+        operation,
+    )
     .await;
     match result {
         Ok(statements) => {
@@ -2730,6 +2713,42 @@ async fn apply_scoped_memberships_under_lock(
         }
     }
     Ok(retained)
+}
+
+/// Grant or revoke a request's memberships in one transaction, committing only
+/// if `login` still names the same role and `lock` still makes other operators
+/// wait.
+async fn execute_scoped_changes(
+    pool: &sqlx::PgPool,
+    lock: &mut crate::advisory::AdvisoryLock,
+    changes: &[pgroles_core::diff::Change],
+    sql_context: &pgroles_core::sql::SqlContext,
+    login: Option<(i64, &str)>,
+    operation: ScopedPlanOperation,
+) -> Result<usize, ReconcileError> {
+    let mut tx = pool.begin().await?;
+    let count = crate::plan::execute_statements(&mut tx, changes, sql_context).await?;
+    // Provider DDL does not take the operator's advisory lock. Roll back
+    // a name-based GRANT or REVOKE if it targeted a different login.
+    if let Some((oid, name)) = login {
+        let valid = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_catalog.pg_roles
+                 WHERE oid::bigint = $1 AND rolname::text = $2 AND (rolcanlogin OR $3))",
+        )
+        .bind(oid)
+        .bind(name)
+        .bind(operation == ScopedPlanOperation::Revoke)
+        .fetch_one(tx.as_mut())
+        .await?;
+        if !valid {
+            return Err(ReconcileError::InvalidSpec(
+                "ephemeral login changed during execution".into(),
+            ));
+        }
+    }
+    lock.ensure_peer().await?;
+    tx.commit().await?;
+    Ok(count)
 }
 
 fn active_owner_keys_from_resources(
@@ -3084,6 +3103,90 @@ async fn finish_scoped_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Neither a grant nor a revoke may commit once other operators have stopped
+    /// waiting for this one. Both must go through when the login has its role back.
+    #[tokio::test]
+    #[ignore = "requires live PostgreSQL"]
+    async fn scoped_changes_roll_back_when_the_login_loses_its_role() {
+        use pgroles_core::diff::Change;
+        use sqlx::Executor;
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let admin = sqlx::PgPool::connect(&url).await.unwrap();
+        admin
+            .execute(
+                "DROP ROLE IF EXISTS scoped_login, scoped_exec, scoped_app, scoped_user;
+                 CREATE ROLE scoped_login LOGIN PASSWORD 'batch_password';
+                 CREATE ROLE scoped_exec;
+                 CREATE ROLE scoped_app;
+                 CREATE ROLE scoped_user LOGIN;
+                 GRANT scoped_exec TO scoped_login;",
+            )
+            .await
+            .unwrap();
+        let oid: i64 = sqlx::query_scalar("SELECT 'scoped_user'::regrole::oid::bigint")
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+        let has_access = async || {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_auth_members
+                 WHERE roleid = 'scoped_app'::regrole AND member = 'scoped_user'::regrole)",
+            )
+            .fetch_one(&admin)
+            .await
+            .unwrap()
+        };
+        let ctx = pgroles_core::sql::SqlContext::default();
+        let mut lock =
+            crate::advisory::test_support::hold_reconcile_lock(&url, "scoped_login", "scoped_exec")
+                .await;
+
+        let grant = Change::AddMember {
+            role: "scoped_app".into(),
+            member: "scoped_user".into(),
+            inherit: true,
+            admin: false,
+        };
+        let revoke = Change::RemoveMember {
+            role: "scoped_app".into(),
+            member: "scoped_user".into(),
+            grantor: None,
+        };
+        for (operation, change, before) in [
+            (ScopedPlanOperation::Activate, grant, false),
+            (ScopedPlanOperation::Revoke, revoke, true),
+        ] {
+            let changes = [change];
+            let login = Some((oid, "scoped_user"));
+            admin
+                .execute("REVOKE scoped_exec FROM scoped_login")
+                .await
+                .unwrap();
+            let result =
+                execute_scoped_changes(&admin, &mut lock, &changes, &ctx, login, operation).await;
+            assert!(
+                matches!(result, Err(ReconcileError::LockStandingLost)),
+                "{operation:?}: {result:?}"
+            );
+            assert_eq!(has_access().await, before, "{operation:?} must roll back");
+
+            admin
+                .execute("GRANT scoped_exec TO scoped_login")
+                .await
+                .unwrap();
+            execute_scoped_changes(&admin, &mut lock, &changes, &ctx, login, operation)
+                .await
+                .expect("a login that has its role back must commit");
+            assert_eq!(has_access().await, !before, "{operation:?} must commit");
+        }
+
+        lock.release().await;
+        admin
+            .execute("DROP ROLE scoped_login, scoped_exec, scoped_app, scoped_user")
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn duration_parser_accepts_compound_values_and_canonicalizes() {

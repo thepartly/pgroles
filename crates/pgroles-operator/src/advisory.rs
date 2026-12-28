@@ -455,6 +455,30 @@ impl AdvisoryLock {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Take the reconcile lock as `login` acting as `role`, waiting for any other
+    /// test that has it.
+    pub(crate) async fn hold_reconcile_lock(url: &str, login: &str, role: &str) -> AdvisoryLock {
+        use std::str::FromStr;
+        let options = sqlx::postgres::PgConnectOptions::from_str(url)
+            .unwrap()
+            .username(login)
+            .password("batch_password")
+            .options([("role", role)]);
+        let pool = sqlx::PgPool::connect_with(options).await.unwrap();
+        for _ in 0..200 {
+            if let Some(lock) = try_acquire(&pool, "test").await.unwrap().acquired() {
+                return lock;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the reconcile lock never became free");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -4696,29 +4696,6 @@ mod tests {
         ));
     }
 
-    /// Take the reconcile lock as `login` acting as `role`, waiting for any other
-    /// test that has it.
-    async fn hold_reconcile_lock(url: &str, login: &str, role: &str) -> AdvisoryLock {
-        use std::str::FromStr;
-        let options = sqlx::postgres::PgConnectOptions::from_str(url)
-            .unwrap()
-            .username(login)
-            .password("batch_password")
-            .options([("role", role)]);
-        let pool = sqlx::PgPool::connect_with(options).await.unwrap();
-        for _ in 0..200 {
-            if let Some(lock) = crate::advisory::try_acquire(&pool, "test")
-                .await
-                .unwrap()
-                .acquired()
-            {
-                return lock;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("the reconcile lock never became free");
-    }
-
     /// Once the login has lost its right to the role it is using, other operators
     /// no longer wait for it, so its transaction must not commit. A transaction
     /// that removes that right itself is the operator's own work and must.
@@ -4763,7 +4740,12 @@ mod tests {
             grantor: None,
         };
 
-        let mut lock = hold_reconcile_lock(&url, "standing_login", "standing_exec").await;
+        let mut lock = crate::advisory::test_support::hold_reconcile_lock(
+            &url,
+            "standing_login",
+            "standing_exec",
+        )
+        .await;
         admin
             .execute("REVOKE standing_exec FROM standing_login")
             .await
@@ -4866,7 +4848,8 @@ mod tests {
         };
         let ctx =
             pgroles_core::sql::SqlContext::default().with_execution_role(Some(executor.clone()));
-        let mut lock = hold_reconcile_lock(&url, &login, &executor).await;
+        let mut lock =
+            crate::advisory::test_support::hold_reconcile_lock(&url, &login, &executor).await;
         let current = || sqlx::query_scalar::<_, String>("SELECT current_user::text");
         // The second statement fails inside the shared owner block: transaction
         // rollback must restore both the first ACL and the connection role.
