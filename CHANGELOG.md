@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
-- **The operator now exports traces wherever `OTEL_EXPORTER_OTLP_ENDPOINT` is set.** Set `OTEL_TRACES_EXPORTER=none` if your Collector has no traces pipeline.
+- **The operator now exports traces wherever `OTEL_EXPORTER_OTLP_ENDPOINT` is set.** Set `OTEL_TRACES_EXPORTER=none` if your Collector has no traces pipeline. With the Helm chart's default `RUST_LOG`, traces include the SQL pgroles runs, with passwords redacted.
 - **Some operator log lines changed.** A failed reconcile was logged two to four times and is now one `reconcile failed` line at `ERROR`. Waiting for a database lock, or for temporary access to be revoked, is `reconcile deferred` at `INFO` and no longer an error. The requeue lines are at `INFO` and leave out the error. Check any alert that matches the old lines.
 
 ### Added
@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The operator traces each reconcile,** with a span for every phase from connecting to executing the plan. See [Monitoring the operator](https://thepartly.github.io/pgroles/docs/operator-monitoring/).
 - **Every line the operator logs during a reconcile names its object,** in a `reconcile` key, along with its `target` and trace. Before, lines such as `requeue with jitter` or `plan executed successfully` did not say which policy they were for.
 - The operator logs the outcome and duration of each policy reconcile, and which statement failed when an apply is rolled back.
+- **The operator raises a Warning Event (`ReconcileLockContention`) when a reconcile has been blocked on its advisory lock for over a minute,** naming the session currently holding the lock by pid and role. Brief contention during normal multi-replica operation, and a lock held by the operator's own replicas, stay silent.
+
+### Security
+
+- **Pinned `search_path` on every connection pgroles opens.** The operator and CLI run catalog introspection with unqualified operators and helpers; without a pinned `search_path` a role that can create objects in a schema on the session path could plant a look-alike that then ran inside pgroles' privileged session, escalating its own privileges. All connections now pin `pg_catalog, pg_temp` (the operator keeps its optional `SET ROLE`, pinning afterwards). A routine grant generated before this change can name a `public` argument type without its schema (`area(rvshape, integer)`), use a built-in alias such as `int`, or name an overload by its bare public type, none of which resolve under the pinned path; such a signature is recovered by retrying the lookup once with `public` on the path for a single `to_regprocedure` statement (in a transaction, no user operators, `pg_catalog` first), so an upgrade neither stops managing nor silently skips revoking it. A type from a schema the fixed retry path does not include (for example `extensions`) must still be named with its schema. Affects pgroles-operator and pgroles-cli through 0.18.0. (CWE-426)
+- **Kept Secret-derived connection values out of policy status, Events and logs.** Connection details such as the host, port, database name, username or `sslMode` can be resolved from a Secret that the policy author cannot read. A value that failed validation, and the database connection errors that can quote one, could reach `status.conditions` — and, with tracing enabled, operator logs and exported spans — where a reader without access to that Secret could see it. These paths now carry only the field name or the database SQLSTATE, never the resolved value. Affects pgroles-operator through 0.18.0. (CWE-209, CWE-532)
 
 ### Security
 
