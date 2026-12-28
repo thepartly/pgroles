@@ -116,6 +116,7 @@ async fn describe_lock_holder(conn: &mut PgConnection, key: i64) -> Option<LockH
                  FROM pg_locks l \
                  LEFT JOIN pg_stat_activity a ON a.pid = l.pid \
                  WHERE l.locktype = 'advisory' \
+                   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
                    AND l.classid::bigint = (($1 >> 32) & 4294967295) \
                    AND l.objid::bigint = ($1 & 4294967295) \
                    AND l.objsubid = 1 \

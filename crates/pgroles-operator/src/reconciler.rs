@@ -1069,22 +1069,25 @@ fn mark_reconcile_failure_status(
     }
 }
 
-/// Surface a reconcile advisory lock that has stayed held by another session,
-/// as a Warning Event on the policy.
+/// Surface a reconcile advisory lock that has stayed unavailable to the
+/// operator, as a Warning Event on the policy.
 ///
 /// Lock contention has no status representation (it is routine during
 /// multi-replica operation), so a `kubectl describe` Event is how an operator
 /// sees that a reconcile is blocked on a lock someone else is holding. The
-/// note is stable-worded — it carries the holder's pid and role but not the
-/// live duration — so repeated observations aggregate into one Event instead
-/// of a stream. Best-effort: a failure to publish is logged, not propagated.
+/// contention is timed as the lock being continuously unavailable, which can
+/// span a change of holder, so the note attributes the duration to the lock
+/// and names only the current holder. It is stable-worded — the holder's pid
+/// and role but not the live duration — so repeated observations aggregate into
+/// one Event instead of a stream. Best-effort: a failure to publish is logged,
+/// not propagated.
 async fn emit_lock_contention_event(
     ctx: &OperatorContext,
     resource: &PostgresPolicy,
     database: &str,
     holder: Option<&crate::advisory::LockHolder>,
 ) {
-    let who = match holder {
+    let held_by = match holder {
         Some(h) => format!(
             "pid {}, role {}",
             h.pid,
@@ -1093,8 +1096,9 @@ async fn emit_lock_contention_event(
         None => "another session".to_string(),
     };
     let note = format!(
-        "{who} has held the reconcile advisory lock for {database} for over {threshold}s; \
-         this policy's reconcile is blocked until the lock is released.",
+        "The reconcile advisory lock for {database} has been unavailable for over \
+         {threshold}s; this policy's reconcile is blocked until it is released. It is \
+         currently held by {held_by}.",
         threshold = crate::lock_contention::LOCK_CONTENTION_EVENT_THRESHOLD.as_secs(),
     );
     if let Err(err) = crate::events::publish_policy_warning(

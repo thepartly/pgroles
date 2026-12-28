@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The operator traces each reconcile,** with a span for every phase from connecting to executing the plan. See [Monitoring the operator](https://thepartly.github.io/pgroles/docs/operator-monitoring/).
 - **Every line the operator logs during a reconcile names its object,** in a `reconcile` key, along with its `target` and trace. Before, lines such as `requeue with jitter` or `plan executed successfully` did not say which policy they were for.
 - The operator logs the outcome and duration of each policy reconcile, and which statement failed when an apply is rolled back.
+- **The operator raises a Warning Event (`ReconcileLockContention`) when a reconcile has been blocked on its advisory lock for over a minute,** naming the session currently holding the lock by pid and role. Brief contention during normal multi-replica operation, and a lock held by the operator's own replicas, stay silent.
 
 ## [0.18.0] - 2026-12-24
 

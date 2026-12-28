@@ -501,6 +501,7 @@ impl OperatorContext {
             database,
             std::time::Instant::now(),
             crate::lock_contention::LOCK_CONTENTION_EVENT_THRESHOLD,
+            crate::lock_contention::LOCK_CONTENTION_STALE_GAP,
         )
     }
 
