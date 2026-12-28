@@ -35,8 +35,12 @@ pub const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// database owner) can plant a look-alike — an `||(name, name)` operator, say —
 /// that then runs inside the operator's privileged session. Pinning the path to
 /// `pg_catalog` (with `pg_temp` after it, never before) makes those names
-/// resolve only to the built-ins. Managed objects are always named
-/// schema-qualified, so a well-formed policy resolves unchanged.
+/// resolve only to the built-ins. Managed objects are named schema-qualified, so
+/// the object a grant targets is unchanged. A routine signature generated before
+/// the path was pinned can still carry an unqualified `public` argument type
+/// (`area(rvshape, integer)`); the catalog now renders the same type qualified,
+/// so the resolver retries that one lookup with `public` on the path for a single
+/// `to_regprocedure` statement (see `RoutineCatalog::read`).
 pub(crate) const PIN_SEARCH_PATH_SQL: &str = "SET search_path TO pg_catalog, pg_temp";
 
 /// Bound how long a reconcile statement waits to acquire a lock.
@@ -149,12 +153,19 @@ pub fn build_set_role_stmt(role: &str) -> String {
 /// hook so they can be distinguished from other connect-time errors.
 const SET_ROLE_FAILURE_MARKER: &str = "pgroles:set-role-failed:";
 
-/// Wrap a SET-ROLE failure in [`sqlx::Error::Protocol`] with a marker so
-/// the outer `connect()` error can be classified as
-/// [`ContextError::SetRoleFailed`] instead of a generic database connect
-/// failure.
-fn wrap_set_role_failure(role: &str, source: sqlx::Error) -> sqlx::Error {
-    sqlx::Error::Protocol(format!("{SET_ROLE_FAILURE_MARKER}{role}: {source}"))
+/// Wrap a SET-ROLE failure in [`sqlx::Error::Protocol`] with a marker, carrying
+/// only the SQLSTATE, so the outer `connect()` error can be classified as
+/// [`ContextError::SetRoleFailed`] with that code instead of a generic database
+/// connect failure. The driver's own error text is not carried, so nothing it
+/// quotes can reach status; the role is added back from the pool's SET-ROLE
+/// target during classification.
+fn wrap_set_role_failure(source: &sqlx::Error) -> sqlx::Error {
+    let code = source
+        .as_database_error()
+        .and_then(|db| db.code())
+        .map(|code| code.into_owned())
+        .unwrap_or_default();
+    sqlx::Error::Protocol(format!("{SET_ROLE_FAILURE_MARKER}{code}"))
 }
 
 /// Render a connection-level `sqlx` error without any text that could carry a
@@ -181,15 +192,25 @@ fn redact_connect_error(err: &sqlx::Error) -> String {
     }
 }
 
+/// A ` (SQLSTATE XXXXX)` suffix for an optional SQLSTATE, or an empty string when
+/// there is none. The code is a fixed PostgreSQL error class, so it is safe to
+/// show in a status message; the error's own text is not.
+fn sqlstate_suffix(sqlstate: &Option<String>) -> String {
+    match sqlstate {
+        Some(code) => format!(" (SQLSTATE {code})"),
+        None => String::new(),
+    }
+}
+
 /// Classify a pool-level connect error, surfacing SET-ROLE hook failures
 /// distinctly from genuine database-connect failures.
 fn classify_pool_connect_error(set_role: Option<&str>, err: sqlx::Error) -> ContextError {
     if let (Some(role), sqlx::Error::Protocol(msg)) = (set_role, &err)
-        && msg.starts_with(SET_ROLE_FAILURE_MARKER)
+        && let Some(code) = msg.strip_prefix(SET_ROLE_FAILURE_MARKER)
     {
         return ContextError::SetRoleFailed {
             role: role.to_string(),
-            source: err,
+            sqlstate: (!code.is_empty()).then(|| code.to_string()),
         };
     }
     ContextError::DatabaseConnect {
@@ -499,6 +520,10 @@ pub struct OperatorContext {
     /// PostgreSQL advisory locks (see [`crate::advisory`]).
     database_locks: Arc<Mutex<HashMap<String, ()>>>,
 
+    /// Per-database timers for how long the reconcile advisory lock has stayed
+    /// held by another session, used to surface prolonged contention.
+    lock_contention: Arc<crate::lock_contention::LockContentionTracker>,
+
     /// Shared health/metrics state.
     pub observability: OperatorObservability,
 
@@ -516,9 +541,6 @@ pub struct OperatorContext {
 
     /// Fetches short-lived provider-backed database passwords.
     token_provider: Arc<dyn ConnectionTokenProvider>,
-
-    /// Hosts the operator is permitted to connect to. Unrestricted by default.
-    allowed_hosts: crate::allowed_hosts::AllowedHosts,
 }
 
 impl OperatorContext {
@@ -541,18 +563,27 @@ impl OperatorContext {
             plan_retention: PlanRetention::default(),
             entitlement_denial_retention: EntitlementDenialRetention::default(),
             database_locks: Arc::new(Mutex::new(HashMap::new())),
+            lock_contention: Arc::new(crate::lock_contention::LockContentionTracker::default()),
             token_provider: Arc::new(DefaultConnectionTokenProvider::default()),
-            allowed_hosts: crate::allowed_hosts::AllowedHosts::default(),
         }
     }
 
-    /// Restrict which database hosts the operator will connect to — typically
-    /// with the value [`crate::allowed_hosts::AllowedHosts::from_env`] resolves
-    /// at startup. The default is unrestricted.
-    #[must_use]
-    pub fn with_allowed_hosts(mut self, allowed_hosts: crate::allowed_hosts::AllowedHosts) -> Self {
-        self.allowed_hosts = allowed_hosts;
-        self
+    /// Record a contended reconcile-lock acquire for `database` by a session
+    /// that is not the operator's own, and report whether such contention has
+    /// now been continuous past the surfacing threshold.
+    pub fn note_lock_contention(&self, database: &str) -> bool {
+        self.lock_contention.observe(
+            database,
+            std::time::Instant::now(),
+            crate::lock_contention::LOCK_CONTENTION_EVENT_THRESHOLD,
+            crate::lock_contention::LOCK_CONTENTION_STALE_GAP,
+        )
+    }
+
+    /// Clear a database's reconcile-lock contention timer, after a successful
+    /// acquire or when the lock is held by one of the operator's own sessions.
+    pub fn clear_lock_contention(&self, database: &str) {
+        self.lock_contention.clear(database);
     }
 
     /// Replace the default plan retention bounds — typically with the
@@ -654,13 +685,17 @@ impl OperatorContext {
             database_target_from_url(&database_url)
                 .map_err(|detail| ContextError::InvalidDatabaseUrl { detail })?
         } else if let Some(ref params) = connection.params {
-            // Trim the same connection-target identifiers as the connect path
-            // (see resolve_connection_url_with_metadata), so the fingerprint
-            // and the connection agree on the target database.
+            // The fingerprint is a stable identity for the target, compared
+            // against the value stored when a grant was resolved. Unlike the
+            // connect path (see resolve_connection_url_with_metadata), it does
+            // NOT trim the resolved host and database. Trimming would change the
+            // fingerprint of a grant resolved by an earlier release, so a
+            // pre-existing temporary grant whose Secret held trailing whitespace
+            // would fail its "same target" check and never be revoked at expiry.
+            // Whitespace-only values are still rejected below.
             let host = self
                 .resolve_param(namespace, &params.host, &params.host_secret)
                 .await?
-                .map(|value| value.trim().to_string())
                 .ok_or_else(|| ContextError::EmptyResolvedValue {
                     field: "host".to_string(),
                 })?;
@@ -690,7 +725,6 @@ impl OperatorContext {
             let database = self
                 .resolve_param(namespace, &params.dbname, &params.dbname_secret)
                 .await?
-                .map(|value| value.trim().to_string())
                 .ok_or_else(|| ContextError::EmptyResolvedValue {
                     field: "dbname".to_string(),
                 })?;
@@ -715,69 +749,6 @@ impl OperatorContext {
         Ok(database_target_fingerprint(&host, port, &database))
     }
 
-    /// Reject a resolved host the operator is not configured to connect to.
-    ///
-    /// Enforces the opt-in [`crate::allowed_hosts::AllowedHosts`] allowlist. The
-    /// host can be resolved from a Secret the policy author cannot read, so it
-    /// stays out of the error that reaches policy status, and is not logged
-    /// either — debug logs and spans are exported to collectors whose readers
-    /// may not have Secret access.
-    fn ensure_host_allowed(&self, host: &str) -> Result<(), ContextError> {
-        if self.allowed_hosts.is_allowed(host) {
-            return Ok(());
-        }
-        tracing::debug!(
-            field = "host",
-            "connection host is not in the operator's allowed-hosts list"
-        );
-        Err(ContextError::InvalidDatabaseUrl {
-            detail: "connection host is not in the operator's configured allowed-hosts list"
-                .to_string(),
-        })
-    }
-
-    /// Reject a URL-mode connection target the host allowlist cannot vouch for.
-    ///
-    /// [`database_target_from_url`] reads the URL's *host*, but a PostgreSQL
-    /// connection URL can redirect the actual connection away from that host
-    /// without changing it: `hostaddr` fixes the IP connected to while the host
-    /// is used only for TLS and authentication; a `host` that is a filesystem
-    /// path connects over a Unix socket; and several comma-separated hosts are
-    /// each tried. When an allowlist is in force, any of these would let a
-    /// policy author's Secret reach a target the allowlist never approved, so
-    /// they are refused. With no allowlist the operator is unrestricted and the
-    /// URL is used as before.
-    fn ensure_url_target_allowed(&self, database_url: &str) -> Result<(), ContextError> {
-        let options = PgConnectOptions::from_str(database_url).map_err(|source| {
-            ContextError::InvalidDatabaseUrl {
-                detail: source.to_string(),
-            }
-        })?;
-        let host = options.get_host().to_string();
-        if self.allowed_hosts.is_restricted() {
-            let mut redirect: Option<&str> = None;
-            if options.get_socket().is_some() {
-                redirect = Some("unix-socket");
-            } else if url_query_has_hostaddr(database_url) {
-                redirect = Some("hostaddr");
-            } else if host.contains(',') {
-                redirect = Some("multiple-hosts");
-            }
-            if let Some(reason) = redirect {
-                tracing::debug!(
-                    reason,
-                    "URL-mode connection redirects past the allowed-hosts list"
-                );
-                return Err(ContextError::InvalidDatabaseUrl {
-                    detail:
-                        "connection URL redirects to a target the allowed-hosts list cannot restrict"
-                            .to_string(),
-                });
-            }
-        }
-        self.ensure_host_allowed(&host)
-    }
-
     async fn resolve_connection_url_with_metadata(
         &self,
         namespace: &str,
@@ -792,10 +763,6 @@ impl OperatorContext {
                     connection.effective_secret_key(),
                 )
                 .await?;
-            // Enforce the host allowlist on the URL's actual connection target,
-            // so a URL-mode Secret cannot reach a target the operator is not
-            // allowed to, whether by host, hostaddr, Unix socket or multi-host.
-            self.ensure_url_target_allowed(&database_url)?;
             Ok(ResolvedConnectionUrl {
                 database_url,
                 token_expires_at: None,
@@ -804,12 +771,13 @@ impl OperatorContext {
         } else if let Some(ref params) = connection.params {
             // Params mode — resolve each field and build the URL.
             //
-            // Host, database and username are trimmed: a Secret created with
-            // `--from-literal` or piped from `echo` carries a trailing newline,
-            // and these identifiers never carry meaningful surrounding
-            // whitespace. Without trimming, the stricter URL building below
-            // would reject a value that worked before. The password is left
-            // untouched — surrounding whitespace there could be significant.
+            // Host, database and username are trimmed: a Secret value can carry
+            // a trailing newline (for example one written from a file produced
+            // by `echo value` without `-n`), and these identifiers never carry
+            // meaningful surrounding whitespace. Without trimming, the stricter
+            // URL building below would reject a value that worked before. The
+            // password is left untouched — surrounding whitespace there could be
+            // significant.
             let host = self
                 .resolve_param(namespace, &params.host, &params.host_secret)
                 .await?
@@ -843,7 +811,6 @@ impl OperatorContext {
                             .to_string(),
                 });
             }
-            self.ensure_host_allowed(&host)?;
 
             let port_str = params.port.map(|p| p.to_string());
             let resolved_port = self
@@ -1058,7 +1025,7 @@ impl OperatorContext {
                         let stmt = build_set_role_stmt(&role);
                         sqlx::Executor::execute(&mut *conn, sqlx::AssertSqlSafe(stmt))
                             .await
-                            .map_err(|err| wrap_set_role_failure(&role, err))?;
+                            .map_err(|err| wrap_set_role_failure(&err))?;
                     }
                     // Pin search_path last, so neither the role default nor a
                     // SET ROLE can leave an attacker-controlled schema ahead of
@@ -1178,19 +1145,6 @@ fn close_unreachable_pool(cached: Option<CachedPool>) {
     });
 }
 
-/// Whether a PostgreSQL connection URL carries a `hostaddr` query parameter,
-/// which fixes the IP the connection is made to regardless of the host.
-fn url_query_has_hostaddr(database_url: &str) -> bool {
-    let Some((_, query)) = database_url.split_once('?') else {
-        return false;
-    };
-    let query = query.split('#').next().unwrap_or(query);
-    query
-        .split(['&', ';'])
-        .filter_map(|pair| pair.split('=').next())
-        .any(|key| key.trim().eq_ignore_ascii_case("hostaddr"))
-}
-
 fn database_target_from_url(database_url: &str) -> Result<(String, u16, String), String> {
     let options = PgConnectOptions::from_str(database_url).map_err(|source| source.to_string())?;
     Ok((
@@ -1234,14 +1188,14 @@ pub enum ContextError {
     #[error("failed to connect to database: {detail}")]
     DatabaseConnect { detail: String },
 
-    // The underlying error quotes the role being set and so is kept out of
-    // Display (it reaches policy status); it remains available as the error
-    // source for operator-side diagnosis.
-    #[error("failed to apply SET ROLE \"{role}\" on pooled connection")]
+    // The role is not Secret-derived, so it is shown; the SQLSTATE (captured
+    // from the SET ROLE failure before it is wrapped for classification) is a
+    // fixed PostgreSQL error class and is appended for diagnosis. The driver's
+    // own error text, which could quote more than the SQLSTATE, is not kept.
+    #[error("failed to apply SET ROLE \"{role}\" on pooled connection{}", sqlstate_suffix(.sqlstate))]
     SetRoleFailed {
         role: String,
-        #[source]
-        source: sqlx::Error,
+        sqlstate: Option<String>,
     },
 
     #[error("connection param \"{field}\" resolved to an empty or whitespace-only value")]
@@ -1456,90 +1410,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn params_connection_enforces_host_allowlist_when_configured() {
-        use crate::allowed_hosts::AllowedHosts;
-        let allowed: std::collections::BTreeSet<String> =
-            ["db.allowed".to_string()].into_iter().collect();
-        let context = no_token_context().with_allowed_hosts(AllowedHosts::Restricted(allowed));
-
-        // A host on the allowlist connects as usual.
-        let resolved = context
-            .resolve_connection_url_with_metadata(
-                "default",
-                &password_connection("db.allowed", "app"),
-            )
-            .await
-            .expect("allowed host should build a URL");
-        let options = PgConnectOptions::from_str(&resolved.database_url).unwrap();
-        assert_eq!(options.get_host(), "db.allowed");
-
-        // A host that is not on the allowlist is rejected, without echoing it.
-        match context
-            .resolve_connection_url_with_metadata(
-                "default",
-                &password_connection("db.forbidden", "app"),
-            )
-            .await
-        {
-            Ok(_) => panic!("a host off the allowlist must be rejected"),
-            Err(err) => {
-                assert!(
-                    matches!(err, ContextError::InvalidDatabaseUrl { .. }),
-                    "expected InvalidDatabaseUrl, got {err:?}"
-                );
-                assert!(
-                    !err.to_string().contains("db.forbidden"),
-                    "error must not echo the rejected host"
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn url_mode_allowlist_rejects_targets_that_redirect_past_the_host() {
-        use crate::allowed_hosts::AllowedHosts;
-        let allowed: std::collections::BTreeSet<String> =
-            ["db.allowed".to_string()].into_iter().collect();
-        let restricted = no_token_context().with_allowed_hosts(AllowedHosts::Restricted(allowed));
-
-        // A plain allowed host is accepted.
-        restricted
-            .ensure_url_target_allowed("postgresql://db.allowed:5432/app")
-            .expect("an allowed host must pass");
-
-        // hostaddr fixes the IP connected to while the host stays allowed.
-        for url in [
-            "postgresql://db.allowed:5432/app?hostaddr=10.0.0.5",
-            // Unix socket: get_host() is still db.allowed, but the connection
-            // goes to the socket path.
-            "postgresql://db.allowed:5432/app?host=/var/run/postgresql",
-            // Several hosts, only the first of which is allowed.
-            "postgresql://db.allowed,db.evil:5432/app",
-        ] {
-            let err = restricted
-                .ensure_url_target_allowed(url)
-                .expect_err("a redirecting URL must be rejected when an allowlist is set");
-            assert!(matches!(err, ContextError::InvalidDatabaseUrl { .. }));
-            assert!(
-                !err.to_string().contains("10.0.0.5")
-                    && !err.to_string().contains("/var/run/postgresql")
-                    && !err.to_string().contains("db.evil"),
-                "error must not echo the redirect target: {err}"
-            );
-        }
-
-        // With no allowlist, the operator is unrestricted and the same URLs are
-        // left alone — an upgrade changes nothing until an allowlist is set.
-        let unrestricted = no_token_context();
-        unrestricted
-            .ensure_url_target_allowed("postgresql://anywhere:5432/app?hostaddr=10.0.0.5")
-            .expect("hostaddr is allowed when no allowlist is configured");
-        unrestricted
-            .ensure_url_target_allowed("postgresql://anywhere:5432/app?host=/var/run/postgresql")
-            .expect("a socket is allowed when no allowlist is configured");
-    }
-
-    #[tokio::test]
     async fn both_providers_use_injected_token_and_keep_tls_defaults() {
         let provider = Arc::new(StubTokenProvider {
             calls: 0.into(),
@@ -1749,6 +1619,46 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn resolve_fingerprint_does_not_trim_host_or_database() {
+        // An earlier release did not trim resolved connection identifiers before
+        // fingerprinting the target. The fingerprint must stay byte-identical to
+        // that, so a temporary grant resolved by that release — for example from
+        // a Secret whose value ends in a trailing newline — still matches its
+        // target at expiry and is revoked. Trimming here would collapse the
+        // newline, change the fingerprint, and silently orphan the grant.
+        let context = no_token_context();
+
+        let mut with_newline = password_connection("db.example", "inventory");
+        if let Some(params) = with_newline.params.as_mut() {
+            params.host = Some("db.example\n".to_string());
+            params.dbname = Some("inventory\n".to_string());
+        }
+
+        let fingerprint_with_newline = context
+            .resolve_database_target_fingerprint("default", &with_newline)
+            .await
+            .expect("fingerprint with trailing newline");
+        let fingerprint_trimmed = context
+            .resolve_database_target_fingerprint(
+                "default",
+                &password_connection("db.example", "inventory"),
+            )
+            .await
+            .expect("fingerprint without newline");
+
+        assert_ne!(
+            fingerprint_with_newline, fingerprint_trimmed,
+            "the fingerprint must distinguish an untrimmed value, not collapse it"
+        );
+        // It equals the fingerprint computed straight from the untrimmed values
+        // (host lower-cased), i.e. exactly what the earlier release stored.
+        assert_eq!(
+            fingerprint_with_newline,
+            database_target_fingerprint("db.example\n", 5432, "inventory\n")
+        );
+    }
+
     #[test]
     fn build_set_role_stmt_quotes_identifier() {
         assert_eq!(
@@ -1759,10 +1669,7 @@ mod tests {
 
     #[test]
     fn classify_pool_connect_error_surfaces_set_role_failure_with_role() {
-        let raw = wrap_set_role_failure(
-            "cloudsqlsuperuser",
-            sqlx::Error::Protocol("permission denied".to_string()),
-        );
+        let raw = wrap_set_role_failure(&sqlx::Error::Protocol("permission denied".to_string()));
         let classified = classify_pool_connect_error(Some("cloudsqlsuperuser"), raw);
         assert!(matches!(
             classified,
@@ -1781,7 +1688,7 @@ mod tests {
     fn classify_pool_connect_error_without_set_role_is_database_connect() {
         // Even a Protocol error with our marker shouldn't be classified as
         // SetRoleFailed when no role was configured for this pool.
-        let raw = wrap_set_role_failure("ghost", sqlx::Error::Protocol("oops".to_string()));
+        let raw = wrap_set_role_failure(&sqlx::Error::Protocol("oops".to_string()));
         let classified = classify_pool_connect_error(None, raw);
         assert!(matches!(classified, ContextError::DatabaseConnect { .. }));
     }
@@ -1811,15 +1718,25 @@ mod tests {
         };
         assert!(e.to_string().contains("SQLSTATE 28P01"));
 
-        // SetRoleFailed keeps its source for diagnosis but never in Display,
-        // which reaches policy status.
-        let role_err = ContextError::SetRoleFailed {
+        // SetRoleFailed shows the role and, when present, the SQLSTATE; it never
+        // carries the driver's own error text, which can reach policy status.
+        let with_code = ContextError::SetRoleFailed {
             role: "app".to_string(),
-            source: sqlx::Error::Protocol("LEAK_SENTINEL_VALUE".to_string()),
+            sqlstate: Some("42501".to_string()),
         };
-        let shown = role_err.to_string();
+        let shown = with_code.to_string();
         assert!(shown.contains("SET ROLE \"app\""));
-        assert!(!shown.contains("LEAK_SENTINEL_VALUE"));
+        assert!(shown.contains("(SQLSTATE 42501)"));
+        let without_code = ContextError::SetRoleFailed {
+            role: "app".to_string(),
+            sqlstate: None,
+        };
+        assert!(!without_code.to_string().contains("SQLSTATE"));
+        assert_eq!(sqlstate_suffix(&None), "");
+        assert_eq!(
+            sqlstate_suffix(&Some("28P01".to_string())),
+            " (SQLSTATE 28P01)"
+        );
     }
 
     #[tokio::test]
@@ -1860,20 +1777,112 @@ mod tests {
             "expected a redacted SQLSTATE message, got: {redacted}"
         );
 
-        // And the full classified error that reaches status carries nothing more.
+        // And the full classified error that reaches status carries nothing
+        // more, through any rendering a sink might use.
         let classified = classify_pool_connect_error(None, err);
-        assert!(!classified.to_string().contains(SENTINEL));
+        assert!(
+            !classified.to_string().contains(SENTINEL),
+            "Display leaked it"
+        );
+        assert!(
+            !format!("{classified:?}").contains(SENTINEL),
+            "Debug (`{{:?}}`) leaked it"
+        );
+        assert!(
+            !format!("{classified:#}").contains(SENTINEL),
+            "alternate Display (`{{:#}}`) leaked it"
+        );
+        // Walk the error source chain the way a `&dyn Error` log field would.
+        let mut source = std::error::Error::source(&classified);
+        while let Some(err) = source {
+            assert!(
+                !err.to_string().contains(SENTINEL),
+                "an error in the source chain leaked it: {err}"
+            );
+            source = err.source();
+        }
+
+        // Capture what a tracing subscriber actually writes, including the
+        // `&dyn Error` field form that records the source chain.
+        #[derive(Clone)]
+        struct BufWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = BufWriter(sink.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(error = %classified, "reconcile failed");
+            tracing::error!(error = ?classified, "reconcile failed (debug)");
+            tracing::error!(
+                error = &classified as &dyn std::error::Error,
+                "reconcile failed (dyn error)"
+            );
+        });
+        let logged = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logged.contains(SENTINEL),
+            "tracing output leaked the username: {logged}"
+        );
     }
 
     #[tokio::test]
-    async fn resolved_target_values_tolerate_a_trailing_newline_from_a_secret() {
-        // A Secret created with `kubectl create secret ... --from-literal` or
-        // `echo value | ...` carries a trailing newline. The host, database and
-        // username are connection-target identifiers that never carry
-        // meaningful surrounding whitespace, so a trailing newline must not
-        // break resolution (it did not on 0.18.0, before the stricter URL
-        // building). The fingerprint and the connect URL must agree, or cleanup
-        // would target a different database.
+    #[ignore] // needs a live PostgreSQL (DATABASE_URL)
+    async fn pool_path_connect_failure_is_redacted_in_status() {
+        // The real reconcile connect path: a username resolved from a Secret
+        // is wrong, so PostgreSQL answers 28P01 quoting it. That SQLSTATE is
+        // non-transient, so sqlx returns the database error directly (it is not
+        // retried into a `PoolTimedOut`), and its Display is what reaches
+        // `status.conditions`. On an unpatched build this would read
+        // `... password authentication failed for user "POOLSENTINEL"`; here it
+        // must carry only the SQLSTATE.
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let opts = PgConnectOptions::from_str(&url).unwrap();
+        let spec: crate::crd::ConnectionSpec = serde_yaml::from_str(&format!(
+            "params:\n  host: {}\n  port: {}\n  dbname: postgres\n  username: POOLSENTINEL\n  password: wrongpw\n",
+            opts.get_host(),
+            opts.get_port()
+        ))
+        .unwrap();
+        let ctx = context_with_provider(Arc::new(StubTokenProvider {
+            calls: 0.into(),
+            fail: false,
+        }));
+        let err = ctx
+            .get_or_create_pool("default", &spec)
+            .await
+            .expect_err("bad credentials must fail");
+        let message = err.to_string();
+        assert!(
+            !message.contains("POOLSENTINEL"),
+            "pool-path connect error leaked the Secret-derivable username: {message}"
+        );
+        assert!(
+            message.contains("SQLSTATE"),
+            "expected a redacted SQLSTATE message, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_url_tolerates_a_trailing_newline_from_a_secret() {
+        // A Secret value can carry a trailing newline, for example one written
+        // from a file produced by `echo value` (without `-n`). The host,
+        // database and username are connection-target identifiers that never
+        // carry meaningful surrounding whitespace, so the connect path trims
+        // them and a trailing newline must not break resolution (it did not on
+        // 0.18.0, before the stricter URL building). The target fingerprint is
+        // kept untrimmed on purpose; see
+        // resolve_fingerprint_does_not_trim_host_or_database.
         let context = context_with_provider(Arc::new(StubTokenProvider {
             calls: 0.into(),
             fail: false,
@@ -1893,12 +1902,38 @@ mod tests {
         assert_eq!(opts.get_username(), "app");
         // No percent-encoded newline survived into the URL authority or path.
         assert!(!resolved.database_url.contains("%0A"));
+    }
 
-        // The fingerprint path must resolve the same identifiers.
-        context
-            .resolve_database_target_fingerprint("default", &spec)
+    #[tokio::test]
+    #[ignore] // needs a live PostgreSQL (DATABASE_URL)
+    async fn set_role_failure_surfaces_sqlstate_but_not_the_driver_text() {
+        // A real failed SET ROLE carries a SQLSTATE; the classified error shows
+        // it for diagnosis (the role is not Secret-derived) while dropping the
+        // driver's own message.
+        use sqlx::Connection as _;
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let mut conn = sqlx::postgres::PgConnection::connect(&url).await.unwrap();
+        let err = sqlx::query("SET ROLE \"pgroles_no_such_role_xyz\"")
+            .execute(&mut conn)
             .await
-            .expect("fingerprint resolution must tolerate the same trailing newline");
+            .expect_err("SET ROLE to a missing role must fail");
+        assert!(
+            matches!(err, sqlx::Error::Database(_)),
+            "precondition: a real SET ROLE failure is a database error, got: {err:?}"
+        );
+        let classified = classify_pool_connect_error(
+            Some("pgroles_no_such_role_xyz"),
+            wrap_set_role_failure(&err),
+        );
+        let shown = classified.to_string();
+        assert!(
+            shown.contains("(SQLSTATE 22023)"),
+            "expected the captured SQLSTATE, got: {shown}"
+        );
+        assert!(
+            !shown.contains("does not exist"),
+            "the driver's own error text leaked: {shown}"
+        );
     }
 
     #[test]

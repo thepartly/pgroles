@@ -13,6 +13,7 @@ pub mod crd;
 pub mod ephemeral;
 pub mod events;
 pub mod k8s_names;
+pub mod lock_contention;
 pub mod observability;
 pub mod password;
 pub mod plan;

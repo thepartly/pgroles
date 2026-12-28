@@ -871,8 +871,14 @@ fn render_wildcard_expanded(
     };
 
     let type_keyword = sql_object_type_keyword(object_type);
-    vec![format!(
-        "DO $pgroles$\nDECLARE obj record;\nBEGIN\n  FOR obj IN\n    SELECT n.nspname AS schema_name, c.relname AS object_name\n    FROM pg_class c\n    JOIN pg_namespace n ON n.oid = c.relnamespace\n    WHERE c.relkind IN ({})\n      AND n.nspname = {}\n      {}\n    ORDER BY c.relname\n  LOOP\n    EXECUTE format('{} {} ON {type_keyword} %I.%I {} {};', obj.schema_name, obj.object_name{});\n  END LOOP;\nEND\n$pgroles$;",
+    // Build the DO body first, then wrap it in a dollar-quote tag chosen so the
+    // tag cannot appear inside the body. A schema or role name embedded here via
+    // `quote_literal` can contain the literal `$pgroles$`, which would otherwise
+    // close a fixed `DO $pgroles$ ... $pgroles$` early — harmless under pgroles'
+    // own prepared-statement apply (the statement just errors), but injectable
+    // when the rendered SQL is run through a client that splits on `;` like psql.
+    let body = format!(
+        "DECLARE obj record;\nBEGIN\n  FOR obj IN\n    SELECT n.nspname AS schema_name, c.relname AS object_name\n    FROM pg_class c\n    JOIN pg_namespace n ON n.oid = c.relnamespace\n    WHERE c.relkind IN ({})\n      AND n.nspname = {}\n      {}\n    ORDER BY c.relname\n  LOOP\n    EXECUTE format('{} {} ON {type_keyword} %I.%I {} {};', obj.schema_name, obj.object_name{});\n  END LOOP;\nEND",
         relation_relkinds_sql(object_type),
         quote_literal(schema_name),
         owner_filter,
@@ -881,7 +887,32 @@ fn render_wildcard_expanded(
         subject_preposition,
         grantee_placeholder,
         grantee_argument,
-    )]
+    );
+    let tag = dollar_quote_tag(&body);
+    vec![format!("DO ${tag}$\n{body}\n${tag}$;")]
+}
+
+/// Pick a dollar-quote tag whose delimiter `$<tag>$` does not occur in `body`,
+/// so content embedded in the body (identifiers, string literals) cannot close
+/// the dollar-quoted block early.
+///
+/// Deterministic: it returns the base tag when that is already safe and
+/// otherwise counts upward from it, so the same inputs always render the same
+/// SQL and the approval digests derived from that SQL stay stable. `body` is
+/// finite, so a free tag always exists.
+fn dollar_quote_tag(body: &str) -> String {
+    const BASE: &str = "pgroles";
+    if !body.contains(concat!("$", "pgroles", "$")) {
+        return BASE.to_string();
+    }
+    let mut suffix: u32 = 1;
+    loop {
+        let tag = format!("{BASE}{suffix}");
+        if !body.contains(&format!("${tag}$")) {
+            return tag;
+        }
+        suffix += 1;
+    }
 }
 
 fn relation_relkinds_sql(object_type: ObjectType) -> &'static str {
@@ -1284,6 +1315,52 @@ mod tests {
     #[test]
     fn quote_literal_with_embedded_quotes() {
         assert_eq!(quote_literal("it's"), "'it''s'");
+    }
+
+    #[test]
+    fn dollar_quote_tag_is_stable_and_collision_free() {
+        // The base tag is used when it is safe, keeping rendered SQL stable.
+        assert_eq!(dollar_quote_tag("no tag here"), "pgroles");
+        // A body already containing $pgroles$ escalates deterministically.
+        assert_eq!(dollar_quote_tag("x $pgroles$ y"), "pgroles1");
+        // And keeps escalating past further collisions.
+        assert_eq!(
+            dollar_quote_tag("$pgroles$ $pgroles1$ $pgroles2$"),
+            "pgroles3"
+        );
+    }
+
+    #[test]
+    fn revoke_do_block_resists_dollar_quote_breakout() {
+        // A role name carrying the literal $pgroles$ must not be able to close
+        // the DO block early. Reproduces the F7 injection class at the render
+        // level: the chosen tag's delimiter must not appear inside the body.
+        let out = render_wildcard_expanded(
+            "REVOKE",
+            "FROM",
+            &Grantee::Role("evil$pgroles$; CREATE ROLE pwned SUPERUSER; --".to_string()),
+            "ALL",
+            ObjectType::Table,
+            Some("public"),
+            &SqlContext::default(),
+        );
+        let sql = out.join("\n");
+        // The DO opens with some $tag$; that exact delimiter must appear exactly
+        // twice (open and close) and nowhere inside the body.
+        let open = sql.find("DO $").expect("DO block");
+        let tag_end = sql[open + 4..].find('$').expect("tag close") + open + 4;
+        let delimiter = &sql[open + 3..tag_end + 1]; // "$...$"
+        assert_eq!(
+            sql.matches(delimiter).count(),
+            2,
+            "dollar-quote delimiter {delimiter} must bound the block exactly once"
+        );
+        // The injected statement stays inside the quoted body as inert text.
+        assert!(sql.contains("CREATE ROLE pwned SUPERUSER"));
+        assert!(
+            !delimiter.eq("$pgroles$"),
+            "tag should have escalated past the embedded $pgroles$"
+        );
     }
 
     #[test]

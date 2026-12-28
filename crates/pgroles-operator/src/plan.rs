@@ -1745,9 +1745,8 @@ pub(crate) async fn execute_statements(
 
     for statement in pgroles_core::sql::render_batch_with_context(changes, sql_context)? {
         tracing::debug!(sql = %statement.redacted_sql, "executing");
-        if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(statement.sql.clone()))
-            .execute(transaction.as_mut())
-            .await
+        if let Err(error) =
+            pgroles_inspect::execute_statement(transaction.as_mut(), &statement).await
         {
             // The error that propagates holds only PostgreSQL's message, which
             // rarely says which of the plan's statements it is about.
