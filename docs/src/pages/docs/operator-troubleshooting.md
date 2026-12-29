@@ -81,6 +81,7 @@ release or namespace names.
 | `ApplyFailed`, `DatabaseInspectionFailed` | A transient or uncategorized PostgreSQL operation failed. [Check transient failures](#transient-and-infrastructure-failures). |
 | `KubernetesApiError`, `PlanSqlStorageFailed` | Kubernetes state or large-plan storage failed. [Check infrastructure](#transient-and-infrastructure-failures). |
 | `LockContention` | Another reconcile owns the same database lock. [Check contention](#lock-contention). |
+| `LockStandingLost` | The operator's login lost its right to `SET ROLE` to `connection.params.setRole`. The operator stopped before inspection or rolled back the apply. Restore the membership or update the Secret; see [Per-database serialization](/docs/operator-architecture#per-database-serialization). |
 | `EphemeralAccessCleanupPending` | Deletion is waiting for attached ephemeral-access resources. [Check deletion](#deletion-is-stuck). |
 
 ## No status or no reconcile
@@ -463,6 +464,11 @@ after a short jittered delay; an occasional occurrence needs no intervention.
 If it persists, look for multiple policies or replicas targeting the same
 database and for slow inspection/apply cycles. Do not disable the lock: it is
 what prevents overlapping inspect/diff/apply transactions.
+
+The log line `ignoring a reconcile lock held by a session that is not a pgroles
+peer` means an unrelated login holds the lock. It does not block the operator,
+but find out what that login is doing. If it is another pgroles operator, make
+both [act as the same role](/docs/operator-architecture#per-database-serialization).
 
 ## Deletion is stuck
 

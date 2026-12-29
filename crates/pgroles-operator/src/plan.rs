@@ -19,6 +19,7 @@ use kube::{Client, Resource, ResourceExt};
 use sha2::{Digest, Sha256};
 use tracing::info;
 
+use crate::advisory::AdvisoryLock;
 use crate::crd::{
     ChangeSummary, CrdReconciliationMode, LABEL_CANDIDATE, LABEL_DATABASE_IDENTITY, LABEL_PLAN,
     LABEL_POLICY, PlanOrigin, PlanPhase, PlanReference, PolicyCondition, PolicyPlanRef,
@@ -1394,6 +1395,7 @@ pub async fn execute_plan(
     client: &Client,
     plan: &PostgresPolicyPlan,
     pool: &sqlx::PgPool,
+    lock: &mut AdvisoryLock,
     sql_context: &pgroles_core::sql::SqlContext,
     changes: &[pgroles_core::diff::Change],
 ) -> Result<(), ReconcileError> {
@@ -1423,7 +1425,7 @@ pub async fn execute_plan(
     // Execute the SQL in a transaction using the original changes (not stored SQL).
     // This ensures we use the actual executable SQL including real passwords,
     // not the redacted version stored in the plan.
-    let result = execute_changes_in_transaction(pool, changes, sql_context).await;
+    let result = execute_changes_in_transaction(pool, lock, changes, sql_context).await;
 
     match result {
         Ok(statements_executed) => {
@@ -1718,16 +1720,19 @@ fn validate_existing_sql_configmap(
     }
 }
 
-/// Execute SQL changes in a database transaction.
+/// Execute SQL changes in a database transaction, committing only while `lock`
+/// still makes other operators wait.
 ///
 /// Returns the number of statements executed on success.
 pub(crate) async fn execute_changes_in_transaction(
     pool: &sqlx::PgPool,
+    lock: &mut AdvisoryLock,
     changes: &[pgroles_core::diff::Change],
     sql_context: &pgroles_core::sql::SqlContext,
 ) -> Result<usize, ReconcileError> {
     let mut transaction = pool.begin().await?;
     let count = execute_statements(&mut transaction, changes, sql_context).await?;
+    lock.ensure_peer().await?;
     transaction.commit().await?;
     Ok(count)
 }
@@ -4691,6 +4696,86 @@ mod tests {
         ));
     }
 
+    /// Once the login has lost its right to the role it is using, other operators
+    /// no longer wait for it, so its transaction must not commit. A transaction
+    /// that removes that right itself is the operator's own work and must.
+    #[tokio::test]
+    #[ignore = "requires live PostgreSQL"]
+    async fn a_membership_revoked_during_an_apply_rolls_it_back() {
+        use pgroles_core::diff::Change;
+        use sqlx::Executor;
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let admin = sqlx::PgPool::connect(&url).await.unwrap();
+        admin
+            .execute(
+                "DROP ROLE IF EXISTS standing_login, standing_exec, standing_app;
+                 CREATE ROLE standing_login LOGIN PASSWORD 'batch_password';
+                 CREATE ROLE standing_exec SUPERUSER;
+                 CREATE ROLE standing_app;
+                 GRANT standing_exec TO standing_login;",
+            )
+            .await
+            .unwrap();
+        let is_member = async |role: &str, member: &str| {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_auth_members
+                 WHERE roleid = $1::regrole AND member = $2::regrole)",
+            )
+            .bind(role)
+            .bind(member)
+            .fetch_one(&admin)
+            .await
+            .unwrap()
+        };
+        let ctx = pgroles_core::sql::SqlContext::default();
+        let grant = Change::AddMember {
+            role: "standing_app".into(),
+            member: "standing_login".into(),
+            inherit: true,
+            admin: false,
+        };
+        let revoke_own = Change::RemoveMember {
+            role: "standing_exec".into(),
+            member: "standing_login".into(),
+            grantor: None,
+        };
+
+        let mut lock = crate::advisory::test_support::hold_reconcile_lock(
+            &url,
+            "standing_login",
+            "standing_exec",
+        )
+        .await;
+        admin
+            .execute("REVOKE standing_exec FROM standing_login")
+            .await
+            .unwrap();
+        let result =
+            execute_changes_in_transaction(&admin, &mut lock, std::slice::from_ref(&grant), &ctx)
+                .await;
+        assert!(
+            matches!(result, Err(ReconcileError::LockStandingLost)),
+            "{result:?}"
+        );
+        assert!(!is_member("standing_app", "standing_login").await);
+
+        admin
+            .execute("GRANT standing_exec TO standing_login")
+            .await
+            .unwrap();
+        execute_changes_in_transaction(&admin, &mut lock, &[grant, revoke_own], &ctx)
+            .await
+            .expect("the operator's own change must commit");
+        assert!(is_member("standing_app", "standing_login").await);
+        assert!(!is_member("standing_exec", "standing_login").await);
+
+        lock.release().await;
+        admin
+            .execute("DROP ROLE standing_login, standing_exec, standing_app")
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "requires live PostgreSQL"]
     async fn batch_execution_restores_role_and_rolls_back_on_failure() {
@@ -4763,13 +4848,20 @@ mod tests {
         };
         let ctx =
             pgroles_core::sql::SqlContext::default().with_execution_role(Some(executor.clone()));
+        let mut lock =
+            crate::advisory::test_support::hold_reconcile_lock(&url, &login, &executor).await;
         let current = || sqlx::query_scalar::<_, String>("SELECT current_user::text");
         // The second statement fails inside the shared owner block: transaction
         // rollback must restore both the first ACL and the connection role.
         assert!(
-            execute_changes_in_transaction(&pool, &[revoke("a"), revoke("missing")], &ctx)
-                .await
-                .is_err()
+            execute_changes_in_transaction(
+                &pool,
+                &mut lock,
+                &[revoke("a"), revoke("missing")],
+                &ctx
+            )
+            .await
+            .is_err()
         );
         assert_eq!(current().fetch_one(&pool).await.unwrap(), executor);
         let check = format!(
@@ -4788,7 +4880,7 @@ mod tests {
             render_redacted_sql(&changes, &ctx).unwrap()
         );
         assert_eq!(
-            execute_changes_in_transaction(&pool, &changes, &ctx)
+            execute_changes_in_transaction(&pool, &mut lock, &changes, &ctx)
                 .await
                 .unwrap(),
             4
@@ -4806,6 +4898,7 @@ mod tests {
                     .unwrap()
             );
         }
+        lock.release().await;
         pool.close().await;
         admin
             .execute(sqlx::AssertSqlSafe(format!(

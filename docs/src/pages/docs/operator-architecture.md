@@ -119,7 +119,21 @@ Detection has three limits:
 Reconciliation is serialized per database target in two layers:
 
 1. in-process locking to prevent concurrent reconciles in one operator replica
-2. PostgreSQL advisory locking to prevent concurrent reconciles across replicas. The key is computed on the server from `current_database()`, so every policy reaching the database contends on it, whichever Secret or namespace it connects through
+2. PostgreSQL advisory locking to prevent concurrent reconciles across replicas. The lock belongs to the connected database, whichever address or Secret a policy reaches it through
+
+PostgreSQL lets any login take an advisory lock, so the operator checks who holds it. It waits for a session that:
+
+- uses the same login
+- uses a login that can `SET ROLE` to the role the operator acts as, which includes superusers
+- belongs to the same operator process
+
+It ignores any other holder and logs a warning naming it.
+
+Every operator process that manages a database must therefore act as the same role there. That includes replicas of one Deployment, separate installs, and an old and a new install during a migration. Either connect them all with the same login, or set the same `connection.params.setRole` on all of them. Other combinations can exclude in one direction only: an operator that logs in as a superuser does not wait for one that uses an ordinary login.
+
+Keep a login in that role until no operator uses it. At lock acquisition the operator checks that its pooled session can still assume the role. If the check fails, it discards that connection and stops before inspection with `LockStandingLost`. An operator whose login loses the role partway through an apply stops counting for operators with other logins, so it checks just before it commits and rolls back with `LockStandingLost`. A change that lands in the moment between that check and the commit is not caught. To rotate logins, add the new one to the role, move every operator to it, then remove the old one.
+
+Any login that can `SET ROLE` to that role can hold up reconciles. Use a role dedicated to pgroles, not one that application logins belong to.
 
 This is the core safety boundary for production use. It ensures one database target has one active inspect/diff/apply cycle at a time.
 

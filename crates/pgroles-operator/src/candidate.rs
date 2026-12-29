@@ -57,6 +57,7 @@ use pgroles_core::overlap::{
     EffectPair, describe_pair, effect_pairs, intersecting_pairs, membership_overlay_pairs,
 };
 
+use crate::advisory::try_acquire_checked;
 use crate::context::OperatorContext;
 use crate::crd::{
     CandidateExecutionPreflight, CandidatePhase, CandidateTarget, ConnectionSpec, DatabaseIdentity,
@@ -1226,9 +1227,9 @@ async fn resolve_target<'a>(
                 "candidate target override lock held by another reconcile".to_string(),
             )
         })?;
-    let advisory_lock = match crate::advisory::try_acquire(&pool, identity.as_str()).await {
-        Ok(crate::advisory::LockAttempt::Acquired(lock)) => Some(lock),
-        Ok(crate::advisory::LockAttempt::Contended { .. }) => {
+    let advisory_lock = match try_acquire_checked(&pool, identity.as_str()).await? {
+        crate::advisory::LockAttempt::Acquired(lock) => Some(lock),
+        crate::advisory::LockAttempt::Contended { .. } => {
             return Err(ReconcileError::LockContention(
                 identity.as_str().to_string(),
                 "candidate target override advisory lock held by another session — this is also \
@@ -1237,7 +1238,6 @@ async fn resolve_target<'a>(
                     .to_string(),
             ));
         }
-        Err(err) => return Err(ReconcileError::SqlExec(err)),
     };
 
     tracing::info!(

@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Every operator process that manages a database must act as the same role there.** Otherwise they may not exclude each other. This affects separate installs that share a database and Deployments patched to run several replicas. Use the same login, or set the same `connection.params.setRole` on every policy for the database. A single replica needs no change. See [Upgrading the operator](https://thepartly.github.io/pgroles/docs/operator-upgrades/).
+
 ### Security
 
+- **The reconcile lock now yields only to other pgroles sessions.** The operator checks which login holds the lock, waits only for sessions that can act as its database role, and logs a warning about any other holder. If its own login loses that role during an apply, it rolls back with the reason `LockStandingLost`.
 - **Added an opt-in allowlist of database hosts, `PGROLES_ALLOWED_HOSTS`.** A `PostgresPolicy` names the host the operator connects to and sends a credential to. Set the variable to a comma-separated list and the operator refuses any other host, with the reason `HostNotAllowed`. While it is set, connection URLs that use `hostaddr` or a Unix socket are refused too. Leave it unset and nothing changes. A value that names no host stops the operator from starting. See [Restricting which hosts the operator connects to](https://thepartly.github.io/pgroles/docs/operator-operations/#restricting-which-hosts-the-operator-connects-to).
 
 ### Fixed

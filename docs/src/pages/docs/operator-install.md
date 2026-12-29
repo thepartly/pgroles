@@ -83,7 +83,9 @@ CRDs out of band entirely, install with `--skip-crds`.
 The Deployment is fixed at a single replica with a `Recreate` strategy and the
 chart exposes no replica count. Per-database advisory locks make the operator
 safe to run with more than one replica, but running multiple replicas today
-requires patching the Deployment.
+requires patching the Deployment. The locks work between replicas, and between
+separate installs, only when every policy for a database
+[acts as the same role](/docs/operator-architecture#per-database-serialization).
 
 ## Operational guidance
 
