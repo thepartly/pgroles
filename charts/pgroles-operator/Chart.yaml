@@ -5,8 +5,8 @@ description: >-
   Define roles, memberships, grants, and default privileges in YAML
   and let the operator converge your database to the desired state.
 type: application
-version: 0.18.2
-appVersion: "0.18.2"
+version: 0.19.0
+appVersion: "0.19.0"
 icon: https://raw.githubusercontent.com/thepartly/pgroles/main/docs/public/logo.svg
 sources:
   - https://github.com/thepartly/pgroles
@@ -17,7 +17,13 @@ maintainers:
 annotations:
   artifacthub.io/changes: |
     - kind: security
-      description: 'The operator logs no longer quote parts of a connection URL when it is invalid or has a parameter the database driver does not recognise.'
+      description: 'The reconcile lock yields only to other pgroles sessions. Every operator process that manages a database must act as the same role there.'
+    - kind: added
+      description: 'PGROLES_ALLOWED_HOSTS limits which database hosts the operator connects to.'
+    - kind: changed
+      description: 'A plan is not applied if a table-level revoke would also remove an unmanaged column grant (ColumnGrantOverlap).'
+    - kind: fixed
+      description: 'Revokes of delegated privileges run in an order PostgreSQL accepts, so more of them succeed in one apply.'
   artifacthub.io/category: database
   artifacthub.io/operator: "true"
   artifacthub.io/prerelease: "false"

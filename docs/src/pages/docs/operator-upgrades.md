@@ -11,10 +11,10 @@ Read the target release's upgrade notes. Save your current chart version, values
 and policy manifests in your deployment repository. Keep database recovery
 procedures separate: rolling back a controller does not reverse committed SQL.
 
-Set the exact release you reviewed, for example `VERSION=0.18.0`. Render and review its resources using your existing values:
+Set the exact release you reviewed, for example `VERSION=0.19.0`. Render and review its resources using your existing values:
 
 ```bash
-VERSION=0.18.0
+VERSION=0.19.0
 helm template pgroles-operator oci://ghcr.io/thepartly/charts/pgroles-operator \
   --version "$VERSION" --namespace pgroles-system --include-crds \
   --values values.yaml > operator-rendered.yaml
@@ -45,11 +45,19 @@ helm upgrade pgroles-operator oci://ghcr.io/thepartly/charts/pgroles-operator \
   --version "$VERSION" --namespace pgroles-system --values values.yaml --wait
 ```
 
-## Moving from 0.18.2 to the next release
+## Moving from 0.18 to 0.19
+
+There are no CRD changes. Upgrade the operator image in place, and the CLI if you
+run `pgroles apply`. Review these first:
 
 - **Every operator process that manages a database must act as the same role there.** The reconcile lock now ignores sessions that are not pgroles, and it recognises pgroles by its database role. Check this if you run separate installs against one database, or patched the Deployment to run several replicas. Use the same login everywhere, or set the same `connection.params.setRole` on every policy for the database. A single replica needs no change, whichever logins its policies use. When you rotate logins, remove the old one from the role only after every operator has moved to the new one.
 - **Use a dedicated role for `setRole`.** Any login that can `SET ROLE` to it can hold up reconciles, so application logins should not be members.
 - **Do not run the old and new versions side by side.** They normally wait for each other when they act as the same role, but not in every case. The chart's `Recreate` strategy already stops the old operator first.
+- **A policy can stop with `ColumnGrantOverlap`.** Revoking a privilege on a whole table also removes matching column grants, which pgroles does not manage. Earlier versions removed them silently. Now the operator applies nothing for that policy until the overlap is [resolved](/docs/limitations). The condition reason is `ExecutorAuthority`, and its message names the table and column. To find these policies before upgrading, run `pgroles diff` from the new version against each database.
+
+Plans waiting for approval stay valid unless their changes differ. To roll back,
+stop the new operator before starting the old one. Older versions ignore
+`PGROLES_ALLOWED_HOSTS`, so they connect to any host a policy names.
 
 ## Moving from 0.18.1 to 0.18.2
 
