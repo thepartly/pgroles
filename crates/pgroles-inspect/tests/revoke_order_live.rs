@@ -74,7 +74,7 @@ impl Database {
         let manifest = parse_manifest(manifest).expect("a manifest");
         let expanded = expand_manifest(&manifest).expect("an expanded manifest");
         let desired = RoleGraph::from_expanded(&expanded, None).expect("a graph");
-        let config = InspectConfig::from_expanded(&expanded, false);
+        let config = InspectConfig::from_expanded(&expanded, true);
         let current = inspect(&self.pool, &config).await.expect("inspection");
         let changes = filter_changes(diff(&current, &desired), ReconciliationMode::Authoritative);
         let issues = preflight_authority_issues(&self.pool, &changes, &current).await;
@@ -120,6 +120,8 @@ async fn revokes_that_postgresql_refuses_are_ordered_or_reported() {
     database.apply(&changes).await.expect("an ordered plan");
     let (changes, _) = database.plan(NOTHING_ALLOWED).await;
     assert_eq!(changes, []);
+
+    reciprocal_grants(&database).await;
 
     // The plan can't revoke what it doesn't manage.
     run(
@@ -195,5 +197,105 @@ async fn revokes_that_postgresql_refuses_are_ordered_or_reported() {
     assert!(issues.is_empty(), "{issues:?}");
     database.apply(&changes).await.expect("USAGE for the owner");
 
+    shared_schema_usage(&database).await;
     database.close().await;
+}
+
+// Each role passes the same privilege to the other. The two ordinary
+// entries must go before the independent grant options that back them.
+// On t, SELECT and INSERT form opposite chains even within each ACL entry.
+async fn reciprocal_grants(database: &Database) {
+    run(
+        &database.pool,
+        r#"
+        GRANT USAGE ON SCHEMA rvo TO rvo_a;
+        GRANT CREATE ON DATABASE rvo_test TO rvo_a, rvo_b WITH GRANT OPTION;
+        GRANT USAGE ON FOREIGN DATA WRAPPER rvo_w TO rvo_a, rvo_b WITH GRANT OPTION;
+        GRANT USAGE ON FOREIGN SERVER rvo_srv TO rvo_a, rvo_b WITH GRANT OPTION;
+        SET ROLE rvo_owner;
+        GRANT SELECT ON rvo.ft TO rvo_a, rvo_b WITH GRANT OPTION;
+        GRANT SELECT ON rvo.t TO rvo_a WITH GRANT OPTION;
+        GRANT INSERT ON rvo.t TO rvo_b WITH GRANT OPTION;
+        SET ROLE rvo_a;
+        GRANT CREATE ON DATABASE rvo_test TO rvo_b;
+        GRANT USAGE ON FOREIGN DATA WRAPPER rvo_w TO rvo_b;
+        GRANT USAGE ON FOREIGN SERVER rvo_srv TO rvo_b;
+        GRANT SELECT ON rvo.ft TO rvo_b;
+        GRANT SELECT ON rvo.t TO rvo_b WITH GRANT OPTION;
+        SET ROLE rvo_b;
+        GRANT CREATE ON DATABASE rvo_test TO rvo_a;
+        GRANT USAGE ON FOREIGN DATA WRAPPER rvo_w TO rvo_a;
+        GRANT USAGE ON FOREIGN SERVER rvo_srv TO rvo_a;
+        GRANT SELECT ON rvo.ft TO rvo_a;
+        GRANT INSERT ON rvo.t TO rvo_a WITH GRANT OPTION;
+        GRANT SELECT ON rvo.t TO rvo_a;
+        SET ROLE rvo_a;
+        GRANT INSERT ON rvo.t TO rvo_b;
+        RESET ROLE;
+    "#,
+    )
+    .await;
+    let (changes, issues) = database.plan(NOTHING_ALLOWED).await;
+    assert!(issues.is_empty(), "{issues:?}");
+    database.apply(&changes).await.expect("both directions");
+    assert!(database.plan(NOTHING_ALLOWED).await.0.is_empty());
+    let still_held: bool = sqlx::query_scalar(
+        "SELECT bool_or(has_database_privilege(oid, current_database(), 'CREATE')
+                     OR has_foreign_data_wrapper_privilege(oid, 'rvo_w', 'USAGE')
+                     OR has_server_privilege(oid, 'rvo_srv', 'USAGE')
+                     OR has_table_privilege(oid, 'rvo.ft', 'SELECT')
+                     OR has_table_privilege(oid, 'rvo.t', 'SELECT,INSERT'))
+         FROM pg_roles WHERE rolname IN ('rvo_a', 'rvo_b')",
+    )
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert!(!still_held);
+}
+
+// The owner can look up each foreign table only through a shared grant.
+// The transitive membership in rvo_other is outside the inspection scope.
+async fn shared_schema_usage(database: &Database) {
+    run(
+        &database.pool,
+        r#"
+        CREATE SCHEMA via_group;
+        CREATE SCHEMA via_public;
+        GRANT rvo_a TO rvo_other;
+        GRANT rvo_other TO rvo_owner;
+        GRANT USAGE ON SCHEMA via_group TO rvo_a;
+        GRANT USAGE ON SCHEMA via_public TO PUBLIC;
+        CREATE FOREIGN TABLE via_group.ft (x int) SERVER rvo_srv;
+        CREATE FOREIGN TABLE via_public.ft (x int) SERVER rvo_srv;
+        ALTER FOREIGN TABLE via_group.ft OWNER TO rvo_owner;
+        ALTER FOREIGN TABLE via_public.ft OWNER TO rvo_owner;
+        SET ROLE rvo_owner;
+        GRANT SELECT ON via_group.ft, via_public.ft TO rvo_b;
+        RESET ROLE;
+    "#,
+    )
+    .await;
+    let policy = "
+roles: [{name: rvo_a}, {name: rvo_b}]
+schemas: [{name: via_group}, {name: via_public}]
+grants:
+  - {role: rvo_a, privileges: [USAGE], object: {type: schema, name: via_group}, ensure: absent}
+  - {role: PUBLIC, privileges: [USAGE], object: {type: schema, name: via_public}, ensure: absent}
+  - {role: rvo_b, privileges: [SELECT], object: {type: foreign_table, schema: via_group, name: ft}, ensure: absent}
+  - {role: rvo_b, privileges: [SELECT], object: {type: foreign_table, schema: via_public, name: ft}, ensure: absent}
+";
+    let (changes, issues) = database.plan(policy).await;
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_eq!(
+        changes
+            .iter()
+            .filter(|c| matches!(c, Change::Revoke { .. }))
+            .count(),
+        4
+    );
+    database
+        .apply(&changes)
+        .await
+        .expect("revoke before losing USAGE");
+    assert!(database.plan(policy).await.0.is_empty());
 }

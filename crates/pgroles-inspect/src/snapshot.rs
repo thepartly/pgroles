@@ -36,15 +36,13 @@ use tracing::{Instrument, debug};
 
 use pgroles_core::manifest::{ObjectType, Privilege};
 use pgroles_core::model::{
-    DefaultPrivKey, DefaultPrivState, DefaultPrivilegeScope, GrantKey, GrantState, Grantee,
-    MembershipEdge, RoleGraph, SchemaState,
+    DefaultPrivKey, DefaultPrivState, DefaultPrivilegeScope, Grantee, MembershipEdge, RoleGraph,
+    SchemaState,
 };
 
 use crate::defaults::fetch_default_privileges;
 use crate::memberships::{MembershipRow, fetch_memberships};
-use crate::privileges::{
-    self, RawGrantability, RawPrivilegeState, fetch_column_level_grants, fetch_database_privileges,
-};
+use crate::privileges::{self, RawGrantability, RawPrivilegeState, fetch_column_level_grants};
 use crate::roles::{RoleRow, fetch_roles};
 use crate::{
     ColumnLevelGrantDiagnostic, DefaultPrivScopePattern, InspectConfig, InspectError,
@@ -86,9 +84,6 @@ pub struct RawInspection {
     schemas: Vec<SchemaRow>,
     privileges: RawPrivilegeState,
     column_level_grants: Vec<ColumnLevelGrantDiagnostic>,
-    database_grants: BTreeMap<GrantKey, GrantState>,
-    /// Owner-grantee keys among `database_grants` (see `AclRow::owner_name`).
-    database_inherent_grants: BTreeSet<GrantKey>,
     default_privileges: BTreeMap<DefaultPrivKey, DefaultPrivState>,
     undeclared: Vec<crate::undeclared::UndeclaredRow>,
     /// Durations of the shared read's phases, copied into every derived
@@ -189,7 +184,7 @@ impl RawInspection {
         // database has PUBLIC state to read with no privilege schemas at all.
         // Foreign servers and wrappers belong to no schema either, and roles
         // may hold privileges on them that no rule mentions.
-        let (privileges, column_level_grants) = if privilege_schema_refs.is_empty()
+        let (mut privileges, column_level_grants) = if privilege_schema_refs.is_empty()
             && scope.public_object_scopes.is_empty()
             && role_refs.is_empty()
         {
@@ -250,16 +245,14 @@ impl RawInspection {
                 default_privileges
             };
 
-        let (database_grants, database_inherent_grants) = if scope.include_database_privileges {
+        if scope.include_database_privileges {
             let started = Instant::now();
-            let (grants, inherent) = fetch_database_privileges(pool, &role_refs)
+            let rows = privileges::read_database_acl(pool, &role_refs)
                 .instrument(phase("database_privileges"))
                 .await?;
+            privileges.acl_rows.extend(rows);
             record("database_privileges", started);
-            (grants, inherent)
-        } else {
-            (BTreeMap::new(), BTreeSet::new())
-        };
+        }
 
         let undeclared = if let Some(accounted) = &scope.accounted_roles {
             let started = Instant::now();
@@ -287,8 +280,6 @@ impl RawInspection {
             schemas,
             privileges,
             column_level_grants,
-            database_grants,
-            database_inherent_grants,
             default_privileges,
             undeclared,
             phase_durations,
@@ -621,6 +612,7 @@ impl RawInspection {
                         &config.wildcard_grants,
                         &config.public_object_scopes,
                         &config.foreign_scope,
+                        config.include_database_privileges,
                     )
                 })
                 .await??
@@ -632,6 +624,7 @@ impl RawInspection {
                     &config.wildcard_grants,
                     &config.public_object_scopes,
                     &config.foreign_scope,
+                    config.include_database_privileges,
                 )?
             };
             stats
@@ -663,6 +656,7 @@ impl RawInspection {
             }
             graph.inherent_grants.extend(result.inherent);
             graph.grant_entry_grantors = result.entry_grantors;
+            graph.grant_entry_options = Some(result.entry_options);
             stats.grantor_keys = graph.grant_entry_grantors.len();
             remove_redundant_schema_owner_grants(&mut graph);
             stats.grants = graph.grants.len();
@@ -673,21 +667,6 @@ impl RawInspection {
                 .filter(|diagnostic| privilege_schemas.contains(&diagnostic.schema))
                 .cloned()
                 .collect();
-        }
-
-        // --- Database-level privileges ---
-        if config.include_database_privileges {
-            for (key, state) in &self.database_grants {
-                if let Grantee::Role(role) = &key.role
-                    && managed_roles.contains(role)
-                {
-                    graph.grants.insert(key.clone(), state.clone());
-                    if self.database_inherent_grants.contains(key) {
-                        graph.inherent_grants.insert(key.clone());
-                    }
-                }
-            }
-            stats.grants = graph.grants.len();
         }
 
         // --- Default privileges ---
@@ -882,6 +861,10 @@ mod tests {
         assert_eq!(actual.graph.grants, expected.graph.grants);
         assert_eq!(actual.graph.inherent_grants, expected.graph.inherent_grants);
         assert_eq!(
+            actual.graph.grant_entry_options,
+            expected.graph.grant_entry_options
+        );
+        assert_eq!(
             actual.graph.grant_entry_grantors,
             expected.graph.grant_entry_grantors
         );
@@ -893,6 +876,7 @@ mod tests {
 
     fn table_acl(schema: &str, table: &str, grantee: &str, privilege: &str) -> AclRow {
         AclRow {
+            is_grantable: false,
             grantor: None,
             grantee: Some(grantee.to_string()),
             privilege_type: privilege.to_string(),
@@ -905,6 +889,7 @@ mod tests {
 
     fn public_table_acl(schema: &str, table: &str, privilege: &str) -> AclRow {
         AclRow {
+            is_grantable: false,
             grantor: None,
             grantee: None,
             privilege_type: privilege.to_string(),
@@ -930,6 +915,7 @@ mod tests {
 
     fn schema_acl(schema: &str, grantee: &str, privilege: &str) -> AclRow {
         AclRow {
+            is_grantable: false,
             grantor: None,
             grantee: Some(grantee.to_string()),
             privilege_type: privilege.to_string(),
@@ -973,32 +959,18 @@ mod tests {
     }
 
     /// A snapshot over `{alice, bob} × {app, ops}` with a table grant to each
-    /// role in each schema, plus one database grant to alice.
+    /// role in each schema, plus a database grant to each.
     fn snapshot() -> RawInspection {
-        let mut database_grants = BTreeMap::new();
-        database_grants.insert(
-            GrantKey {
-                role: Grantee::Role("alice".to_string()),
-                object_type: ObjectType::Database,
-                schema: None,
-                name: Some("mydb".to_string()),
-            },
-            GrantState {
-                privileges: BTreeSet::from([Privilege::Connect]),
-            },
-        );
-        database_grants.insert(
-            GrantKey {
-                role: Grantee::Role("bob".to_string()),
-                object_type: ObjectType::Database,
-                schema: None,
-                name: Some("mydb".to_string()),
-            },
-            GrantState {
-                privileges: BTreeSet::from([Privilege::Connect]),
-            },
-        );
-
+        let database_acl = |role: &str| AclRow {
+            obj_type: "database".to_string(),
+            schema_name: None,
+            object_name: "mydb".to_string(),
+            grantor: Some("owner".to_string()),
+            is_grantable: true,
+            grantee: Some(role.to_string()),
+            privilege_type: "CONNECT".to_string(),
+            owner_name: Some("owner".to_string()),
+        };
         let mut default_privileges = BTreeMap::new();
         for (schema, grantee) in [("app", "alice"), ("ops", "bob")] {
             default_privileges.insert(
@@ -1069,6 +1041,8 @@ mod tests {
                     public_table_acl("app", "widgets", "w"),
                 ],
                 acl_rows: vec![
+                    database_acl("alice"),
+                    database_acl("bob"),
                     table_acl("app", "widgets", "alice", "r"),
                     table_acl("app", "widgets", "bob", "r"),
                     table_acl("ops", "gadgets", "bob", "r"),
@@ -1104,8 +1078,6 @@ mod tests {
                     privileges: BTreeSet::from([Privilege::Select]),
                 },
             ],
-            database_grants,
-            database_inherent_grants: BTreeSet::new(),
             default_privileges,
             phase_durations: BTreeMap::new(),
             grantability: Mutex::new(None),
@@ -1213,7 +1185,24 @@ mod tests {
             "a config that asks for database privileges must get them"
         );
 
+        let options = with.graph.grant_entry_options.as_ref().unwrap();
+        assert_eq!(options.len(), 1);
+        let (key, grantors) = options.first_key_value().unwrap();
+        assert_eq!(key.role.as_str(), "alice");
+        assert_eq!(key.object_type, ObjectType::Database);
+        assert_eq!(grantors["owner"], BTreeSet::from([Privilege::Connect]));
+        assert_eq!(&with.graph.grant_entry_grantors[key], grantors);
+
         let without = derive_pure(&snapshot, &config(&["alice"], &["app"], false, vec![]));
+        assert!(
+            without
+                .graph
+                .grant_entry_options
+                .as_ref()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!without.graph.grant_entry_grantors.contains_key(key));
         assert!(
             !without
                 .graph
@@ -1386,6 +1375,7 @@ mod tests {
             &wildcard("bob", "ops"),
             &[],
             &privileges::ForeignScope::default(),
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -1476,8 +1466,6 @@ mod tests {
                 inventory: BTreeMap::new(),
             },
             column_level_grants: Vec::new(),
-            database_grants: BTreeMap::new(),
-            database_inherent_grants: BTreeSet::new(),
             default_privileges: BTreeMap::new(),
             undeclared: Vec::new(),
             phase_durations: BTreeMap::new(),

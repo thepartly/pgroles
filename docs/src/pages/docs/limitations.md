@@ -16,7 +16,24 @@ hold direct access in the managed schemas; see
 
 ## Column-level grants
 
-`GRANT SELECT (col) ON table` remains unmanaged by pgroles: column-level grants are not diffed, not revoked, and `pgroles generate` does not export them — manifests only describe table-level access. pgroles does, however, detect column-level grants during `diff` and `apply` — in schemas whose privileges it manages (schemas referenced by grants or default privileges in the manifest): if any are found, it prints a warning (schema, table, grantee, affected columns, and privileges) so the gap is visible instead of silent. The warning does not block `diff`/`apply` and the grants themselves are still not managed — you must review and, if needed, revoke them manually.
+The manifest describes relation privileges. `pgroles generate` omits grants
+on individual columns. In schemas whose privileges the policy manages,
+`diff` and `apply` report these grants as `ColumnLevelGrant` warnings.
+
+PostgreSQL also removes matching column grants when it revokes a privilege
+on the whole relation, even without `CASCADE`. For example, revoking
+`SELECT ON app.orders` from a reader also removes `SELECT (id)` granted to
+that reader by the same grantor. This applies to foreign tables and to
+`PUBLIC` as well.
+
+When a planned revoke would do this, `diff` reports `ColumnGrantOverlap`
+and `apply` stops before executing the plan. The check uses the live column
+ACLs, including columns omitted from the warning summary. If the reader
+should keep the relation privilege, declare it in the policy. To narrow
+access to specific columns, have the grantor revoke the relation privilege
+and grant the intended columns in one transaction, then run `diff` again.
+A column grant from a different grantor or for another privilege does not
+block the revoke.
 
 ## MAINTAIN privilege
 
@@ -52,10 +69,16 @@ Preflight reports `UnsatisfiableRevoke` when that authority is missing: `diff`
 warns and `apply` blocks. It checks authority against the plan's execution order,
 so removing a membership cannot silently invalidate a later statement's authority.
 
-When a role passed its access on, pgroles revokes what it granted before its own
-access. It never uses `CASCADE`. If the plan leaves such a grant in place, for
-example because the grantee isn't in the manifest, PostgreSQL would refuse the
-revoke, and preflight names the grant. Grants on single columns are not checked.
+pgroles reads grant options to order revokes. It removes downstream grants
+before the grant options they depend on and keeps schema `USAGE` available
+for the grantors that need it, including through groups and `PUBLIC`. If two
+privileges were delegated in opposite directions, the plan can split their
+revokes into separate statements.
+
+pgroles never uses `CASCADE`. If the plan would remove a grant option and
+leave a dependent object grant in place, PostgreSQL would refuse the revoke.
+Preflight names the dependent grant. See [column-level grants](#column-level-grants)
+for the separate check on implicit removal of column privileges.
 
 Wildcard revocations expand to concrete changes because different objects may
 have different owners and grantors. pgroles preserves existing owner-grantee
