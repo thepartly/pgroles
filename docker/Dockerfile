@@ -6,7 +6,7 @@
 # ---------------------------------------------------------------------------
 # Stage 1: Shared build base
 # ---------------------------------------------------------------------------
-FROM rust:1.100-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS base
+FROM rust:1.100-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS base
 
 RUN apk add --no-cache musl-dev openssl-dev openssl-libs-static pkgconf
 
@@ -37,7 +37,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ---------------------------------------------------------------------------
 # Stage 2: Runtime — CLI
 # ---------------------------------------------------------------------------
-FROM cgr.dev/chainguard/static@sha256:60582b2ae6074f641094af0f370d4ab241aab271858a66223dcde7eee9f51638 AS cli
+FROM cgr.dev/chainguard/static@sha256:9616212efb30553fb3426d2ce6dc82ff0c0199b209052683a76401331b654b80 AS cli
 
 COPY --from=builder-cli /out/pgroles /usr/local/bin/pgroles
 
@@ -48,7 +48,7 @@ ENTRYPOINT ["pgroles"]
 # ---------------------------------------------------------------------------
 # Stage 3: Runtime — Operator
 # ---------------------------------------------------------------------------
-FROM cgr.dev/chainguard/static@sha256:60582b2ae6074f641094af0f370d4ab241aab271858a66223dcde7eee9f51638 AS operator
+FROM cgr.dev/chainguard/static@sha256:9616212efb30553fb3426d2ce6dc82ff0c0199b209052683a76401331b654b80 AS operator
 
 COPY --from=builder-operator /out/pgroles-operator /usr/local/bin/pgroles-operator
 
