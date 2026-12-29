@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The reconcile lock now yields only to other pgroles sessions.** The operator checks which login holds the lock, waits only for sessions that can act as its database role, and logs a warning about any other holder. If its own login loses that role during an apply, it rolls back with the reason `LockStandingLost`.
 - **Added an opt-in allowlist of database hosts, `PGROLES_ALLOWED_HOSTS`.** A `PostgresPolicy` names the host the operator connects to and sends a credential to. Set the variable to a comma-separated list and the operator refuses any other host, with the reason `HostNotAllowed`. While it is set, connection URLs that use `hostaddr` or a Unix socket are refused too. Leave it unset and nothing changes. A value that names no host stops the operator from starting. See [Restricting which hosts the operator connects to](https://thepartly.github.io/pgroles/docs/operator-operations/#restricting-which-hosts-the-operator-connects-to).
 
+### Fixed
+
+- Order revokes using each grant's `WITH GRANT OPTION` flag, including on databases, foreign tables, servers and wrappers. Reciprocal grants and privileges delegated in opposite directions can now be removed in one apply. Grantors keep shared schema `USAGE` until their object revokes run.
+- Block relation revokes that would also remove unmanaged column grants. `diff` reports `ColumnGrantOverlap` with the grantor, grantee, privilege and an example column. The CLI and operator stop before applying the plan.
+- Show explicit grant and default privilege revocations in the additive policy view of `pgroles ui`, including the schema name for schema revokes.
+
 ## [0.18.2] - 2026-12-28
 
 ### Security

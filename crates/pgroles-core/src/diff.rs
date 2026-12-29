@@ -858,7 +858,7 @@ pub fn diff(current: &RoleGraph, desired: &RoleGraph) -> Vec<Change> {
     // revoke becomes its grantor via `SET ROLE`, and the preflight verifies
     // that against the *current* membership graph — an earlier membership
     // removal in the same plan could strip that path mid-transaction.
-    changes.extend(in_revocable_order(revokes));
+    changes.extend(in_revocable_order(current, revokes));
     changes.extend(remove_members);
     changes.extend(add_members);
     changes.extend(revoke_defaults);
@@ -1380,85 +1380,201 @@ fn push_revokes_split_by_grantor(
     }
 }
 
-/// Puts revokes in an order that PostgreSQL accepts, and otherwise leaves them
-/// where they are.
-///
-/// A role's privilege can't be revoked while a grant it made with it exists, so
-/// that grant goes first. And a revoke that runs as its grantor needs that role
-/// to still have `USAGE` on the schema.
-fn in_revocable_order(revokes: Vec<Change>) -> Vec<Change> {
-    type Target<'a> = (ObjectType, Option<&'a str>, Option<&'a str>, &'a str);
+/// Each edge points to a revoke that must run later. Indices beyond the
+/// statements represent shared schema lookups, one per affected schema.
+fn revoke_dependencies(current: &RoleGraph, revokes: &[Change]) -> Vec<Vec<usize>> {
+    type Target<'a> = (ObjectType, Option<&'a str>, &'a str, &'a str, Privilege);
     let mut from_role: BTreeMap<Target<'_>, Vec<usize>> = BTreeMap::new();
+    let mut direct_usage: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
+    let mut shared_usage: BTreeMap<&str, usize> = BTreeMap::new();
+    let groups: BTreeSet<_> = current
+        .memberships
+        .iter()
+        .filter(|edge| edge.inherit)
+        .map(|edge| edge.role.as_str())
+        .collect();
+    let mut later: Vec<Vec<usize>> = vec![Vec::new(); revokes.len()];
     for (index, change) in revokes.iter().enumerate() {
-        if let Change::Revoke {
+        let Change::Revoke {
             role,
             object_type,
             schema,
-            name,
-            ..
+            name: Some(name),
+            privileges,
+            grantor,
         } = change
-            && !role.is_public()
-        {
+        else {
+            continue;
+        };
+        if *object_type == ObjectType::Schema && privileges.contains(&Privilege::Usage) {
+            if role.is_public()
+                || role.as_str() == "pg_database_owner"
+                || groups.contains(role.as_str())
+            {
+                // The grantor might inherit USAGE through an unmanaged role.
+                // One extra node per schema keeps all its object revokes ahead
+                // of all shared USAGE revokes without a quadratic edge list.
+                let barrier = *shared_usage.entry(name).or_insert_with(|| {
+                    later.push(Vec::new());
+                    later.len() - 1
+                });
+                later[barrier].push(index);
+            } else {
+                direct_usage
+                    .entry((name, role.as_str()))
+                    .or_default()
+                    .push(index);
+            }
+        }
+        if role.is_public() {
+            continue;
+        }
+        // Only a grant option can support a downstream grant. Ordinary
+        // reciprocal grants therefore don't create a cycle.
+        let grantable = match (&current.grant_entry_options, grantor) {
+            (Some(options), Some(by)) => {
+                if options.is_empty() {
+                    continue;
+                }
+                let key = GrantKey {
+                    role: role.clone(),
+                    object_type: *object_type,
+                    schema: schema.clone(),
+                    name: Some(name.clone()),
+                };
+                let Some(options) = options.get(&key).and_then(|entries| entries.get(by)) else {
+                    continue;
+                };
+                options
+            }
+            // Preserve conservative ordering for graphs without ACL metadata.
+            _ => privileges,
+        };
+        for &privilege in privileges.intersection(grantable) {
             let target = (
                 *object_type,
                 schema.as_deref(),
-                name.as_deref(),
+                name.as_str(),
                 role.as_str(),
+                privilege,
             );
             from_role.entry(target).or_default().push(index);
         }
     }
-    let mut later: Vec<Vec<usize>> = vec![Vec::new(); revokes.len()];
-    let mut waits_for = vec![0_usize; revokes.len()];
     for (index, change) in revokes.iter().enumerate() {
         let Change::Revoke {
             privileges,
             object_type,
             schema,
-            name,
+            name: Some(name),
             grantor: Some(grantor),
             ..
         } = change
         else {
             continue;
         };
-        let same_object = (*object_type, schema.as_deref(), name.as_deref(), &**grantor);
-        let its_schema = (ObjectType::Schema, None, schema.as_deref(), &**grantor);
-        let usage = BTreeSet::from([Privilege::Usage]);
-        for (target, shared) in [(same_object, privileges), (its_schema, &usage)] {
-            if target.2.is_none() {
-                continue;
+        let mut before = |other: usize| {
+            if other != index {
+                later[index].push(other);
             }
+        };
+        for &privilege in privileges {
+            let target = (
+                *object_type,
+                schema.as_deref(),
+                name.as_str(),
+                grantor.as_str(),
+                privilege,
+            );
             for &other in from_role.get(&target).into_iter().flatten() {
-                if other != index
-                    && matches!(&revokes[other], Change::Revoke { privileges, .. }
-                        if !privileges.is_disjoint(shared))
-                {
-                    later[index].push(other);
-                    waits_for[other] += 1;
-                }
+                before(other);
             }
         }
+        if let Some(schema) = schema {
+            for &other in direct_usage.get(&(schema, grantor)).into_iter().flatten() {
+                before(other);
+            }
+            if let Some(&barrier) = shared_usage.get(schema.as_str()) {
+                before(barrier);
+            }
+        }
+    }
+    later
+}
+
+/// Different privileges can have opposite delegation chains. If grouping
+/// them caused a cycle, split only the blocked groups, keeping each grantor.
+fn split_blocked_revokes(revokes: Vec<Change>, waits_for: &[usize]) -> Vec<Change> {
+    let mut split = Vec::with_capacity(revokes.len());
+    for (index, change) in revokes.into_iter().enumerate() {
+        if waits_for[index] > 0
+            && let Change::Revoke {
+                role,
+                object_type,
+                schema,
+                name,
+                privileges,
+                grantor,
+            } = &change
+            && privileges.len() > 1
+        {
+            split.extend(privileges.iter().map(|&privilege| Change::Revoke {
+                role: role.clone(),
+                object_type: *object_type,
+                schema: schema.clone(),
+                name: name.clone(),
+                privileges: BTreeSet::from([privilege]),
+                grantor: grantor.clone(),
+            }));
+        } else {
+            split.push(change);
+        }
+    }
+    split
+}
+
+/// Puts revokes in an order that PostgreSQL accepts, and otherwise leaves them
+/// where they are.
+fn in_revocable_order(current: &RoleGraph, mut revokes: Vec<Change>) -> Vec<Change> {
+    if revokes.len() < 2 {
+        return revokes;
+    }
+    let later = revoke_dependencies(current, &revokes);
+    let mut waits_for = vec![0_usize; later.len()];
+    for &next in later.iter().flatten() {
+        waits_for[next] += 1;
     }
     if waits_for.iter().all(|&count| count == 0) {
         return revokes;
     }
-    let mut ready: BTreeSet<usize> = (0..revokes.len())
+    // Open a schema barrier immediately when its last prerequisite completes.
+    // Among real statements the original order breaks ties.
+    let priority = |i: usize| (i < revokes.len(), i);
+    let mut ready: BTreeSet<_> = (0..waits_for.len())
         .filter(|&index| waits_for[index] == 0)
+        .map(priority)
         .collect();
     let mut order = Vec::with_capacity(revokes.len());
-    while let Some(index) = ready.pop_first() {
-        order.push(index);
+    while let Some((statement, index)) = ready.pop_first() {
+        if statement {
+            order.push(index);
+        }
         for &other in &later[index] {
             waits_for[other] -= 1;
             if waits_for[other] == 0 {
-                ready.insert(other);
+                ready.insert(priority(other));
             }
         }
     }
-    // One revoke can cover privileges that were passed around in different
-    // directions. No order suits those, so they stay as they were.
-    order.extend((0..revokes.len()).filter(|&index| waits_for[index] > 0));
+    if order.len() < revokes.len() {
+        let count = revokes.len();
+        revokes = split_blocked_revokes(revokes, &waits_for);
+        if revokes.len() > count {
+            return in_revocable_order(current, revokes);
+        }
+        // Never discard a statement on an incomplete or cyclic input graph.
+        order.extend((0..count).filter(|&index| waits_for[index] > 0));
+    }
     let mut revokes: Vec<Option<Change>> = revokes.into_iter().map(Some).collect();
     order
         .into_iter()
@@ -1856,8 +1972,41 @@ mod tests {
             third.clone(),
         ];
         assert_eq!(
-            in_revocable_order(given),
+            in_revocable_order(&RoleGraph::default(), given),
             [unrelated, third, second, usage, first]
+        );
+    }
+
+    #[test]
+    fn only_the_entry_with_the_grant_option_waits_for_downstream_grants() {
+        let mut current = RoleGraph::default();
+        let options = current.grant_entry_options.get_or_insert_default();
+        let select = Privilege::Select;
+        for role in ["a", "b"] {
+            let key = GrantKey {
+                role: Grantee::parse(role),
+                object_type: ObjectType::Table,
+                schema: Some("app".to_string()),
+                name: Some("t".to_string()),
+            };
+            options.insert(
+                key,
+                BTreeMap::from([("owner".to_string(), BTreeSet::from([select]))]),
+            );
+        }
+        let owner_a = revoke_by("a", select, "t", "owner");
+        let owner_b = revoke_by("b", select, "t", "owner");
+        let ordinary_a = revoke_by("a", select, "t", "b");
+        let ordinary_b = revoke_by("b", select, "t", "a");
+        let given = vec![
+            owner_a.clone(),
+            owner_b.clone(),
+            ordinary_a.clone(),
+            ordinary_b.clone(),
+        ];
+        assert_eq!(
+            in_revocable_order(&current, given),
+            [ordinary_a, owner_b, ordinary_b, owner_a]
         );
     }
 
@@ -1870,11 +2019,17 @@ mod tests {
             revoke_by("b", Privilege::Select, "t", "owner"),
             revoke_by("PUBLIC", Privilege::Select, "t", "owner"),
         ];
-        assert_eq!(in_revocable_order(given.clone()), given);
+        assert_eq!(
+            in_revocable_order(&RoleGraph::default(), given.clone()),
+            given
+        );
         // `a` can't have made this grant with SELECT.
         let mut given = given.split_off(1);
         given.push(revoke_by("c", Privilege::Insert, "t", "a"));
-        assert_eq!(in_revocable_order(given.clone()), given);
+        assert_eq!(
+            in_revocable_order(&RoleGraph::default(), given.clone()),
+            given
+        );
     }
 
     #[test]
@@ -1884,7 +2039,7 @@ mod tests {
             revoke_by("a", Privilege::Select, "t", "b"),
         ];
         given.push(revoke_by("c", Privilege::Select, "u", "a"));
-        assert_eq!(in_revocable_order(given).len(), 3);
+        assert_eq!(in_revocable_order(&RoleGraph::default(), given).len(), 3);
     }
 
     #[test]

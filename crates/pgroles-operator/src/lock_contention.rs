@@ -59,7 +59,13 @@ pub const LOCK_CONTENTION_STALE_GAP: Duration = Duration::from_secs(300);
 /// foreign contention for that database.
 #[derive(Default)]
 pub struct LockContentionTracker {
-    runs: Mutex<HashMap<String, Run>>,
+    timers: Mutex<Timers>,
+}
+
+#[derive(Default)]
+struct Timers {
+    runs: HashMap<String, Run>,
+    last_sweep: Option<Instant>,
 }
 
 /// One database's current run of foreign reconcile-lock contention.
@@ -89,8 +95,18 @@ impl LockContentionTracker {
         threshold: Duration,
         max_gap: Duration,
     ) -> bool {
-        let mut runs = self.runs.lock().expect("lock-contention map poisoned");
-        let run = runs.entry(database.to_string()).or_insert(Run {
+        let mut timers = self.timers.lock().expect("lock-contention map poisoned");
+        // A deleted or retargeted policy may never clear its old timer.
+        // Sweep on contention, at most once per gap, to avoid scanning
+        // every database on each retry. A gap equal to max_gap still counts.
+        let last_sweep = *timers.last_sweep.get_or_insert(now);
+        if now.saturating_duration_since(last_sweep) > max_gap {
+            timers
+                .runs
+                .retain(|_, run| now.saturating_duration_since(run.last_seen) <= max_gap);
+            timers.last_sweep = Some(now);
+        }
+        let run = timers.runs.entry(database.to_string()).or_insert(Run {
             since: now,
             last_seen: now,
         });
@@ -104,9 +120,10 @@ impl LockContentionTracker {
     /// End a database's contention run; call after the operator acquires the
     /// lock, or when the lock is held by one of the operator's own sessions.
     pub fn clear(&self, database: &str) {
-        self.runs
+        self.timers
             .lock()
             .expect("lock-contention map poisoned")
+            .runs
             .remove(database);
     }
 }
@@ -179,6 +196,19 @@ mod tests {
         // Continuous from there (within GAP) crosses the threshold as normal.
         assert!(!tracker.observe("db", later + STEP, T, GAP));
         assert!(tracker.observe("db", later + STEP * 2, T, GAP));
+    }
+
+    #[test]
+    fn sweep_removes_abandoned_timers_but_keeps_the_gap_boundary() {
+        let tracker = LockContentionTracker::default();
+        let t0 = Instant::now();
+        assert!(!tracker.observe("deleted", t0, T, GAP));
+        assert!(!tracker.observe("active", t0 + STEP, T, GAP));
+
+        let later = t0 + STEP + GAP;
+        assert!(!tracker.observe("other", later, T, GAP));
+        assert!(!tracker.timers.lock().unwrap().runs.contains_key("deleted"));
+        assert!(tracker.observe("active", later, T, GAP));
     }
 
     #[test]
