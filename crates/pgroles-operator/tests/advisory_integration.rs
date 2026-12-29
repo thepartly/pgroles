@@ -505,6 +505,30 @@ async fn a_holder_that_loses_its_membership_is_told() {
     lock.release().await;
 }
 
+/// The pool keeps the effective role after a membership change. The next
+/// reconcile must stop before inspection, even when no one else holds a lock.
+#[tokio::test]
+#[ignore]
+async fn a_stale_pooled_role_cannot_start_a_reconcile() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let admin = PgPool::connect(&database_url()).await.expect("admin");
+    run(&admin, ROLES_SQL).await;
+    let pool = pool_acting_as("lk_login", "lk_exec").await;
+    advisory::try_acquire_checked(&pool, "ns/operator/KEY")
+        .await
+        .expect("valid membership")
+        .acquired()
+        .expect("free")
+        .release()
+        .await;
+
+    run(&admin, "REVOKE lk_exec FROM lk_login").await;
+    assert!(matches!(
+        advisory::try_acquire_checked(&pool, "ns/operator/KEY").await,
+        Err(ReconcileError::LockStandingLost)
+    ));
+}
+
 /// The lock turns off a session timeout on a connection the pool will reuse.
 #[tokio::test]
 #[ignore]
@@ -520,9 +544,11 @@ async fn release_restores_the_session_timeout() {
         .connect_with(options)
         .await
         .expect("connect");
+    // The active value can differ from the startup value restored by RESET.
+    run(&pool, "SET idle_session_timeout = '3min'").await;
     let session = "SELECT pg_backend_pid(), current_setting('idle_session_timeout')";
     let before: (i32, String) = sqlx::query_as(session).fetch_one(&pool).await.unwrap();
-    assert_eq!(before.1, "7min");
+    assert_eq!(before.1, "3min");
     advisory::try_acquire(&pool, "ns/operator/KEY")
         .await
         .expect("acquire")

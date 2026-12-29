@@ -14,6 +14,7 @@ use kube::runtime::finalizer::{self, Event as FinalizerEvent};
 use kube::{Api, Resource, ResourceExt};
 use tracing::Instrument;
 
+use crate::advisory::try_acquire_checked;
 use crate::context::{ContextError, OperatorContext};
 use crate::crd::{
     ChangeSummary, DatabaseIdentity, DecisionActor, ENTITLEMENT_DENIAL_ACTOR,
@@ -2402,9 +2403,8 @@ async fn apply_scoped_memberships(
                 "in-process lock held by another reconcile".to_string(),
             )
         })?;
-    let mut advisory_lock = crate::advisory::try_acquire(&pool, identity.as_str())
-        .await
-        .map_err(ReconcileError::from)?
+    let mut advisory_lock = try_acquire_checked(&pool, identity.as_str())
+        .await?
         .acquired()
         .ok_or_else(|| {
             ReconcileError::LockContention(

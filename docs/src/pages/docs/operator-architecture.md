@@ -131,7 +131,7 @@ It ignores any other holder and logs a warning naming it.
 
 Every operator process that manages a database must therefore act as the same role there. That includes replicas of one Deployment, separate installs, and an old and a new install during a migration. Either connect them all with the same login, or set the same `connection.params.setRole` on all of them. Other combinations can exclude in one direction only: an operator that logs in as a superuser does not wait for one that uses an ordinary login.
 
-Keep a login in that role until no operator uses it. An operator whose login loses the role partway through an apply stops counting for operators with other logins, so it checks just before it commits and rolls back with `LockStandingLost`. A change that lands in the moment between that check and the commit is not caught. To rotate logins, add the new one to the role, move every operator to it, then remove the old one.
+Keep a login in that role until no operator uses it. At lock acquisition the operator checks that its pooled session can still assume the role. If the check fails, it discards that connection and stops before inspection with `LockStandingLost`. An operator whose login loses the role partway through an apply stops counting for operators with other logins, so it checks just before it commits and rolls back with `LockStandingLost`. A change that lands in the moment between that check and the commit is not caught. To rotate logins, add the new one to the role, move every operator to it, then remove the old one.
 
 Any login that can `SET ROLE` to that role can hold up reconciles. Use a role dedicated to pgroles, not one that application logins belong to.
 

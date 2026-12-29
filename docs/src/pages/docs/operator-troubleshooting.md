@@ -81,7 +81,7 @@ release or namespace names.
 | `ApplyFailed`, `DatabaseInspectionFailed` | A transient or uncategorized PostgreSQL operation failed. [Check transient failures](#transient-and-infrastructure-failures). |
 | `KubernetesApiError`, `PlanSqlStorageFailed` | Kubernetes state or large-plan storage failed. [Check infrastructure](#transient-and-infrastructure-failures). |
 | `LockContention` | Another reconcile owns the same database lock. [Check contention](#lock-contention). |
-| `LockStandingLost` | The operator's login lost its right to `SET ROLE` to `connection.params.setRole` during an apply, which was rolled back. Restore the membership or update the Secret; see [Per-database serialization](/docs/operator-architecture#per-database-serialization). |
+| `LockStandingLost` | The operator's login lost its right to `SET ROLE` to `connection.params.setRole`. The operator stopped before inspection or rolled back the apply. Restore the membership or update the Secret; see [Per-database serialization](/docs/operator-architecture#per-database-serialization). |
 | `EphemeralAccessCleanupPending` | Deletion is waiting for attached ephemeral-access resources. [Check deletion](#deletion-is-stuck). |
 
 ## No status or no reconcile

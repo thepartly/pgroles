@@ -77,6 +77,7 @@ static OWN_ANNOUNCEMENTS: LazyLock<Mutex<HashSet<(i32, i32)>>> = LazyLock::new(D
 pub struct AdvisoryLock {
     pid: i32,
     nonce: i32,
+    idle_timeout: String,
     /// `None` once [`AdvisoryLock::release`] has taken the connection, which
     /// is what tells [`Drop`] there is nothing left to make safe.
     conn: Option<PoolConnection<Postgres>>,
@@ -251,9 +252,13 @@ impl AdvisoryLock {
         // Until this succeeds `self.conn` stays set, so a failure or a cancelled
         // release falls through to `Drop`, which closes the session instead of
         // returning it to the pool with locks held.
-        match sqlx::raw_sql("SELECT pg_advisory_unlock_all(); RESET idle_session_timeout")
-            .execute(&mut **conn)
-            .await
+        // RESET would discard a session override made after connection startup.
+        match sqlx::query(
+            "SELECT pg_advisory_unlock_all(), set_config('idle_session_timeout', $1, false)",
+        )
+        .bind(&self.idle_timeout)
+        .execute(&mut **conn)
+        .await
         {
             Ok(_) => {
                 self.conn = None;
@@ -310,8 +315,23 @@ impl Drop for AdvisoryLock {
     }
 }
 
+/// Acquire for a reconcile, checking that other replicas will recognise us.
+/// A pooled session can still be acting as a role its login has since lost.
+/// Discard that session on error rather than starting work under a stale role.
+/// The check before commit remains necessary for changes during the reconcile.
+pub async fn try_acquire_checked(
+    pool: &PgPool,
+    database_identity: &str,
+) -> Result<LockAttempt, ReconcileError> {
+    let mut attempt = try_acquire(pool, database_identity).await?;
+    if let LockAttempt::Acquired(lock) = &mut attempt {
+        lock.ensure_peer().await?;
+    }
+    Ok(attempt)
+}
+
 /// Attempt to acquire the reconcile lock on the connected database, without
-/// waiting for a peer to finish.
+/// waiting for a peer to finish. Reconcile paths use [`try_acquire_checked`].
 ///
 /// `database_identity` is logging context only: the server's own
 /// `current_database()` decides what is locked.
@@ -330,15 +350,17 @@ pub async fn try_acquire(
         return Ok(contended(holders, database_identity));
     }
 
-    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *conn)
-        .await?;
+    let (pid, idle_timeout) =
+        sqlx::query_as("SELECT pg_backend_pid(), current_setting('idle_session_timeout')")
+            .fetch_one(&mut *conn)
+            .await?;
 
     // Built before anything is locked, so that an error or a cancelled reconcile
     // from here on closes the session rather than pooling it with locks held.
     let mut lock = AdvisoryLock {
         pid,
         nonce: 0,
+        idle_timeout,
         conn: Some(conn),
     };
     // A database's owner can set this timeout, and the lock's connection is idle

@@ -23,6 +23,7 @@ use kube::runtime::controller::Action;
 use kube::runtime::finalizer::{self, Event as FinalizerEvent};
 use tracing::{Instrument, info};
 
+use crate::advisory::try_acquire_checked;
 use crate::context::{ContextError, OperatorContext};
 use crate::crd::{
     ChangeSummary, DatabaseIdentity, PolicyMode, PostgresPolicy, PostgresPolicyPlan,
@@ -191,7 +192,7 @@ pub enum ReconcileError {
 
     #[error(
         "the operator's login can no longer SET ROLE to the role it is using, so other operators \
-         have stopped waiting for it; the transaction was rolled back"
+         may no longer wait for it. Reconciliation stopped without committing"
     )]
     LockStandingLost,
 
@@ -1381,13 +1382,13 @@ async fn reconcile_apply_inner(
     };
 
     // 6. Acquire PostgreSQL advisory lock for cross-replica safety.
-    let mut advisory_lock = match crate::advisory::try_acquire(&pool, identity.as_str()).await {
-        Ok(crate::advisory::LockAttempt::Acquired(lock)) => {
+    let mut advisory_lock = match try_acquire_checked(&pool, identity.as_str()).await? {
+        crate::advisory::LockAttempt::Acquired(lock) => {
             // Progress on this database: any prior contention run has ended.
             ctx.clear_lock_contention(identity.as_str());
             lock
         }
-        Ok(crate::advisory::LockAttempt::Contended { holder }) => {
+        crate::advisory::LockAttempt::Contended { holder } => {
             // Contention is routine during multi-replica operation, so it is not
             // raised to status. Time it on the operator's own clock and surface
             // a Warning Event once the lock has been continuously held past the
@@ -1409,9 +1410,6 @@ async fn reconcile_apply_inner(
                 None => "PostgreSQL advisory lock held by another session".to_string(),
             };
             return Err(ReconcileError::LockContention(db.to_string(), reason));
-        }
-        Err(err) => {
-            return Err(ReconcileError::SqlExec(err));
         }
     };
 
