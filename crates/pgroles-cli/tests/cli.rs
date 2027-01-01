@@ -3619,7 +3619,11 @@ roles:
             artifact_json["recorded"]["sql_preview"]["status"],
             "available"
         );
-        assert_eq!(artifact_json["recorded"]["sql_preview"]["sql"], stdout);
+        // stdout is the recorded SQL plus the newline that ends terminal output.
+        let recorded = artifact_json["recorded"]["sql_preview"]["sql"]
+            .as_str()
+            .expect("recorded SQL");
+        assert_eq!(stdout, format!("{recorded}\n"));
     }
 
     #[test]
