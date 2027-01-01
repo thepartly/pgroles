@@ -15,15 +15,42 @@ Terraform is great at creating infrastructure — the database instance, VPC, IA
 
 **Where they differ:**
 
-- **Convergence** — Terraform manages what's in your `.tf` files. If someone manually adds a `GRANT` via psql, Terraform doesn't know about it and won't revoke it. pgroles treats the manifest as the entire desired state and revokes anything not declared.
+- **Convergence** — Terraform manages what's in your `.tf` files. A manual `GRANT` shows up as drift only when a `postgresql_grant` resource already covers that role, schema, and object type. Otherwise Terraform doesn't see it. pgroles compares everything a declared role holds in the schemas it manages, revokes what the manifest doesn't declare, and [reports roles the manifest doesn't name](/docs/adoption#undeclared-roles).
 - **Profiles vs combinatorial resources** — 3 schemas × 2 profiles requires 18+ Terraform resources with `depends_on` wiring. In pgroles, define profiles once and bind them to schemas.
-- **Default privileges** — Terraform's `postgresql_grant` only covers *existing* tables at plan time. pgroles pairs wildcard grants with default privileges so future tables are covered too.
-- **Role removal** — Terraform's `postgresql_role` can't cleanly drop a role that owns objects. pgroles has explicit [retirements](/docs/manifest-reference#retirements) with `reassign_owned_to`, `drop_owned`, and `terminate_sessions`.
+- **Default privileges** — Terraform needs a separate `postgresql_default_privileges` resource beside each `postgresql_grant` to cover future tables. A pgroles profile declares both once, and applies them to every schema that uses it.
+- **Role removal** — Removing a `postgresql_role` gives everything the role owns to the user Terraform connects as, and covers one database per provider. pgroles has explicit [retirements](/docs/manifest-reference#retirements), where you choose the new owner with `reassign_owned_to`, or set `drop_owned` and `terminate_sessions`.
 - **Managed PostgreSQL awareness** — Terraform's PostgreSQL provider doesn't know about cloud provider limitations. pgroles detects `rds_superuser`, `cloudsqlsuperuser`, and `azure_pg_admin` and warns when your manifest requests unsupported attributes.
 
 **Choose Terraform alone if:** you manage a handful of roles with straightforward grants and no repeating schema patterns.
 
 **Choose both if:** you have multiple schemas with repeating privilege patterns, need convergent enforcement, or want a CI drift gate for database access control.
+
+## pgschema
+
+[pgschema](https://www.pgschema.com/) brings Terraform-style plan and apply to a whole PostgreSQL schema: tables, indexes, functions, row-level security policies, and the grants on them. Since version 3.0 it also manages [roles and memberships](https://www.pgschema.com/cli/roles-memberships). It is free, open source, and PostgreSQL-only.
+
+Both tools catch a manual grant. We ran `GRANT SELECT ON customers TO intern` against a database that each tool considered up to date, and both pgschema 3.0.1 and pgroles planned the matching `REVOKE`.
+
+**Where pgschema does more:**
+
+- **The rest of your schema** — pgschema manages tables, functions, and row-level security policies. pgroles manages access only, and needs another tool for the rest.
+- **Column-level grants** — pgschema manages them. pgroles [reports them](/docs/limitations#column-level-grants) but can't declare them.
+- **Grants to roles you haven't declared** — pgschema plans a revoke for any table grant missing from your schema file, whoever holds it. pgroles warns about roles the manifest doesn't name, and leaves their grants alone. That is safer on a shared database, but the cleanup is up to you.
+
+**Where pgroles does more:**
+
+- **Grants on schemas and databases** — pgschema [skips these](https://www.pgschema.com/syntax/unsupported) with a warning. pgroles manages both.
+- **Many schemas** — pgschema works on one schema per run, and each grant is its own SQL statement. In pgroles, one [profile](/docs/profiles) applies to any number of schemas.
+- **Adopting existing roles** — `pgschema dump` doesn't write roles, so you write those sections by hand, and anything a section omits returns to its default. `pgroles generate` writes them for you, and [additive mode](/docs/adoption) lets you start without revoking anything undeclared.
+- **Removing roles** — pgschema never plans `DROP ROLE`. pgroles has explicit [retirements](/docs/manifest-reference#retirements).
+- **Passwords and expiry** — pgschema doesn't manage passwords or `VALID UNTIL`. pgroles does.
+- **Running continuously** — pgroles has a [Kubernetes operator](/docs/operator), and [temporary access](/docs/ephemeral-access) that someone approves and that expires.
+
+**Choose pgschema if:** you want one tool for tables and access, or you need column-level grants or row-level security in the same plan.
+
+**Choose pgroles if:** you already have a way to change tables, and want access managed on its own.
+
+If you use both, give each grant one owner. pgschema plans to revoke table grants that its schema file doesn't mention, including those pgroles made. List the roles pgroles manages under [`[ignore]` in `pgschema.toml`](https://www.pgschema.com/cli/ignore#privileges).
 
 ## Atlas
 
@@ -40,7 +67,7 @@ Atlas covers roles, grants, and permissions via its HCL schema format, and has g
 
 **Where pgroles differs:**
 
-- **Role retirement** — pgroles has explicit retirement declarations with `reassign_owned_to`, `drop_owned`, and `terminate_sessions` preflight checks. Atlas has no ownership management.
+- **Role retirement** — pgroles has explicit retirement declarations with `reassign_owned_to`, `drop_owned`, and `terminate_sessions` preflight checks.
 - **Pricing** — Atlas's role and permission management is a Pro feature (paid subscription). pgroles is open source.
 - **Composability** — pgroles is deliberately narrow in scope. It manages what lives in `pg_roles` and `pg_catalog` — nothing else. This makes it easy to drop in alongside an existing DDL migration workflow without conflict.
 
@@ -54,7 +81,7 @@ Atlas covers roles, grants, and permissions via its HCL schema format, and has g
 
 **How it compares:**
 
-Both pgroles and ldap2pg are convergent — they treat the config as desired state and revoke access the config does not declare. Both use YAML. Both manage roles, grants, and privileges.
+Both pgroles and ldap2pg are convergent — they treat the config as desired state and revoke access the config does not declare; pgroles does so for the roles its manifest names. Both use YAML. Both manage roles, grants, and privileges.
 
 The key difference is focus. ldap2pg is built around enterprise directory integration. If your organisation uses LDAP or Active Directory to manage who gets database access, ldap2pg is purpose-built for that workflow and pgroles is not.
 

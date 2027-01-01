@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { access } from 'node:fs/promises'
 
-import { withBasePath } from '../src/lib/routing.mjs'
+import { canonicalUrl, withBasePath } from '../src/lib/routing.mjs'
 import { chapters } from '../src/components/AcmeStoryData.mjs'
 
 test('every course transition points to an existing documentation page', async () => {
@@ -32,4 +32,12 @@ test('leaves links outside the docs site unchanged', () => {
   ]) {
     assert.equal(withBasePath('/pgroles', href), href)
   }
+})
+
+test('canonical links name the published page', () => {
+  assert.equal(canonicalUrl('/'), 'https://thepartly.github.io/pgroles/')
+  assert.equal(
+    canonicalUrl('/docs/quick-start'),
+    'https://thepartly.github.io/pgroles/docs/quick-start/'
+  )
 })

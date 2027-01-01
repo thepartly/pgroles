@@ -13,11 +13,34 @@
 
 </div>
 
-Declarative PostgreSQL access control. Define roles, schema ownership, grants, and memberships in YAML — pgroles diffs against your live database and generates the exact SQL to converge it.
+**Terraform-style roles and grants for PostgreSQL.** Declare who can access what in YAML, review the exact SQL, then apply it. When someone grants access by hand, the next diff shows it and how to undo it.
 
-For simple setups, use a single manifest. For larger teams, the CLI also supports bundle composition: shared profiles plus multiple scoped policy fragments merged into one desired plan with conflict checks before any database diff or apply.
+![pgroles reports that the database matches its manifest. Someone then grants an intern access to the customers table by hand. The next diff shows the REVOKE that undoes it, and apply runs it.](docs/demo/demo.gif)
 
-The default authoritative mode revokes access that declared roles hold beyond the manifest, and drops the roles listed under `retirements`. Roles the manifest does not declare are never changed; pgroles reports the ones that hold access in the schemas it manages. PUBLIC privileges require explicit rules. For incremental adoption, use `--mode additive` to preserve undeclared access and enforce explicit `ensure: absent` grants and default privileges, or `--mode adopt` to manage declared roles fully without dropping any. In additive mode, pgroles also leaves attributes, comments, and config defaults unchanged on pre-existing roles.
+<sub>A real run against PostgreSQL 16. [Record it yourself](docs/demo/record.sh).</sub>
+
+```bash
+cargo install pgroles-cli
+
+# Write a manifest from the roles your database already has
+pgroles generate --database-url postgres://... > pgroles.yaml
+
+# See what has drifted from it, as SQL
+pgroles diff --database-url postgres://...
+
+# Run that SQL
+pgroles apply --database-url postgres://...
+```
+
+Set `DATABASE_URL` to leave out `--database-url`.
+
+Run it from your terminal or CI, or let the [Kubernetes operator](https://thepartly.github.io/pgroles/docs/operator/) keep databases in line continuously. There are also [pre-built binaries and a Docker image](#install).
+
+## What it changes, and what it leaves alone
+
+By default, pgroles revokes access that declared roles hold beyond the manifest, and drops the roles listed under `retirements`. It never revokes grants from roles the manifest does not declare; it reports the ones that hold access in the schemas it manages. `PUBLIC` privileges require explicit rules.
+
+To adopt it gradually on an existing database, start with `--mode additive`. It preserves undeclared access, enforces only explicit `ensure: absent` grants and default privileges, and leaves attributes, comments, and config defaults unchanged on pre-existing roles. `--mode adopt` manages declared roles fully without dropping any.
 
 ## How it works
 
@@ -111,23 +134,23 @@ printing or applying repeated wildcard SQL.
 
 Then `pgroles apply` to execute it.
 
-## Quick start
+## How it compares
 
-```bash
-# Already have a database with roles? Generate a manifest from it:
-pgroles generate --database-url postgres://... > pgroles.yaml
+| | pgroles | [pgschema](https://www.pgschema.com/) 3.0 | [Terraform PostgreSQL provider](https://github.com/cyrilgdn/terraform-provider-postgresql) |
+|---|---|---|---|
+| Manages | Access: roles, memberships, grants, default privileges, schema owners | The whole schema, including tables, functions, and row-level security, plus roles and grants | Roles, grants, and default privileges, beside the rest of your infrastructure |
+| You write | YAML, with profiles reused across schemas | SQL files, plus TOML for roles | HCL |
+| Manual table grant to a declared role | Plans a revoke | Plans a revoke | Seen only if a `postgresql_grant` covers that role, schema, and object type |
+| Manual table grant to an undeclared role | Warns, never revokes | Plans a revoke | Not seen |
+| Grants on schemas and databases | Yes | No | Yes |
+| Column grants | Reported, not managed | Yes | Yes |
+| Row-level security policies | No | Yes | No |
+| Role passwords | Yes | No | Yes |
+| Runs as | CLI or Kubernetes operator | CLI | Terraform |
 
-# See what SQL pgroles would run:
-pgroles diff -f pgroles.yaml --database-url postgres://...
+**Choose pgschema** if you want tables and access in one tool, or need column grants or row-level security. **Choose Terraform** if you have a few roles with simple grants and already run it. **Choose pgroles** if access is its own concern: many schemas with repeating patterns, an existing database to adopt step by step, or temporary access that someone approves. It works beside whichever tool manages your tables; with pgschema, [ignore the roles pgroles manages](https://www.pgschema.com/cli/ignore#privileges) so the two do not undo each other.
 
-# Apply the changes:
-pgroles apply -f pgroles.yaml --database-url postgres://...
-
-# Write the generated manifest directly to a file:
-pgroles generate --database-url postgres://... --output pgroles.yaml
-```
-
-`--database-url` can also be set via the `DATABASE_URL` environment variable.
+pgschema 3.0.1 was tested on the manual grants above; the rest comes from each project's documentation and source, checked in January 2027. [Related tools](https://thepartly.github.io/pgroles/docs/alternatives/) covers these in more depth, along with Atlas, ldap2pg, and CloudNativePG.
 
 ## Install
 

@@ -1,0 +1,22 @@
+profiles:
+  viewer:
+    grants:
+      - privileges: [USAGE]
+        object: { type: schema }
+      - privileges: [SELECT]
+        object: { type: table, name: "*" }
+
+schemas:
+  - name: public
+    profiles: [viewer]
+
+roles:
+  - name: reporting
+    login: true
+  - name: intern
+    login: true
+
+memberships:
+  - role: public-viewer
+    members:
+      - name: reporting
