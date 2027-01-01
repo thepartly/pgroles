@@ -1,6 +1,6 @@
 [package]
 name = "pgroles-cli"
-description = "CLI for pgroles — validate, diff, apply, inspect, and generate role policies"
+description = "Terraform-style roles and grants for PostgreSQL: declare access in YAML, review the SQL, catch manual grants"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

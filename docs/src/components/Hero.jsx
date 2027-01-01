@@ -49,11 +49,11 @@ export function Hero() {
             </div>
 
             <h1 className="mt-5 max-w-2xl font-display text-[2.8rem] leading-[1.02] tracking-[-0.04em] text-stone-950 sm:text-[3.35rem] dark:text-stone-50">
-              Treat PostgreSQL access like a control plane, not a pile of grants.
+              Terraform-style roles and grants for PostgreSQL.
             </h1>
 
             <p className="mt-5 max-w-xl text-lg leading-8 text-stone-700 dark:text-stone-300">
-              Define roles, memberships, schema profiles, and default privileges once. Review the exact SQL plan, then let pgroles converge the database and keep drift visible.
+              Declare who can access what in YAML, review the exact SQL, then apply it. When someone grants access by hand, the next diff shows it and how to undo it.
             </p>
 
             <div className="mt-8 flex flex-wrap gap-4">

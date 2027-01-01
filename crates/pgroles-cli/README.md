@@ -1,6 +1,9 @@
 # pgroles-cli
 
-CLI package for `pgroles`.
+Terraform-style roles and grants for PostgreSQL. Declare who can access what in
+YAML, review the exact SQL, then apply it. When someone grants access by hand,
+the next diff shows it and how to undo it. See the
+[project README](https://github.com/thepartly/pgroles#readme) for a demo.
 
 Installing this crate provides the `pgroles` binary for declarative PostgreSQL
 role management, and the `kubectl pgroles` plugin for deciding the operator's

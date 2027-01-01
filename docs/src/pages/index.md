@@ -1,7 +1,7 @@
 ---
 title: Choose your path
-pageTitle: pgroles - Declarative PostgreSQL role management
-description: "Declarative PostgreSQL role management: define access in YAML, review planned changes, and reconcile the scope you manage."
+pageTitle: pgroles - Terraform-style roles and grants for PostgreSQL
+description: "Declare PostgreSQL roles and grants in YAML, review the exact SQL, and catch access that someone granted by hand."
 ---
 
 ## Try pgroles

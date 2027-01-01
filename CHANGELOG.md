@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`pgroles diff` and `apply --dry-run` end their SQL with a newline.** In a terminal, the last statement used to appear after the plan summary.
+
 ## [0.19.0] - 2026-12-30
 
 ### Upgrade notes

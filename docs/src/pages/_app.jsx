@@ -5,7 +5,7 @@ import { slugifyWithCounter } from '@sindresorhus/slugify'
 import { RouterProvider } from 'react-aria-components'
 
 import { Layout } from '@/components/Layout'
-import { withBasePath } from '@/lib/routing.mjs'
+import { canonicalUrl, withBasePath } from '@/lib/routing.mjs'
 
 import '@/styles/tailwind.css'
 
@@ -102,6 +102,7 @@ export default function App({ Component, pageProps }) {
           <title>{pageTitle}</title>
           <link rel="icon" href={`${basePath}/logo.svg`} type="image/svg+xml" />
           {description && <meta name="description" content={description} />}
+          <link rel="canonical" href={canonicalUrl(router.pathname)} />
         </Head>
         <Layout title={title} tableOfContents={tableOfContents}>
           <Component {...pageProps} />

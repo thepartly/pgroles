@@ -1659,7 +1659,8 @@ fn render_diff_report(
                         .into();
             } else {
                 let sql_context = sql_context.expect("SQL output requested SQL context");
-                report.stdout = format_plan_sql_with_context(changes, sql_context)?;
+                report.stdout =
+                    format!("{}\n", format_plan_sql_with_context(changes, sql_context)?);
                 report.stderr = format!("\n{summary}\n{drop_safety_note}");
             }
         }
@@ -2110,7 +2111,7 @@ async fn cmd_apply(
 
         if dry_run {
             println!("-- DRY RUN: the following SQL would be executed:\n");
-            print!("{sql_output}");
+            println!("{sql_output}");
             eprintln!("\n{}", summary.format_plan());
             warn_authority_issues(&guards.authority);
             if !drop_safety.is_empty() {
@@ -2217,7 +2218,7 @@ async fn cmd_apply(
 
     if dry_run {
         println!("-- DRY RUN: the following SQL would be executed:\n");
-        print!("{sql_output}");
+        println!("{sql_output}");
         eprintln!("\n{}", summary.format_plan());
         warn_authority_issues(&guards.authority);
         if !drop_safety.is_empty() {
@@ -3482,6 +3483,30 @@ mod tests {
             render(&OutputFormat::Sql, None).stdout,
             "-- No changes needed. The roles this manifest declares match the database.\n"
         );
+    }
+
+    #[test]
+    fn diff_sql_ends_with_a_newline() {
+        let changes = [pgroles_core::diff::Change::DropRole {
+            name: "old-reader".to_string(),
+        }];
+        let summary = PlanSummary::from_changes(&changes);
+        let report = render_diff_report(
+            DiffReportInput {
+                format: &OutputFormat::Sql,
+                changes: &changes,
+                summary: &summary,
+                drop_safety: &Default::default(),
+                sql_context: Some(&Default::default()),
+                review_fingerprint: None,
+            },
+            || unreachable!("SQL output does not render Markdown"),
+            || unreachable!("SQL output does not render JSON"),
+        )
+        .unwrap();
+        // Without it, a terminal shows the last statement after the summary,
+        // which goes to stderr.
+        assert_eq!(report.stdout, "DROP ROLE IF EXISTS \"old-reader\";\n");
     }
 
     #[test]
